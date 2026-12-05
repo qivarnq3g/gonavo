@@ -2,6 +2,7 @@ pub mod actions;
 pub mod broker;
 pub mod calc;
 pub mod catalog;
+pub mod content;
 pub mod fuzzy;
 pub mod glass;
 pub mod i18n;

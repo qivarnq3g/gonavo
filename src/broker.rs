@@ -14,6 +14,8 @@ use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
 
 const RESULT_LIMIT: usize = 20;
 const DRIVE_LIMIT: usize = 26;
+const CONTENT_PREFIX: &str = "\x01content\t";
+const CONTENT_LIMIT: usize = 320;
 
 fn compact_heap() {
     unsafe {
@@ -100,7 +102,7 @@ pub fn serve(log: bool) -> io::Result<()> {
         server.accept(|pipe| {
             let request = read_frame(pipe, REQUEST_LIMIT)?;
             let query = std::str::from_utf8(&request).map_err(io::Error::other)?;
-            if !valid_query(query) {
+            if !valid_request(query) {
                 return Err(invalid_request());
             }
             drop(endpoint.impersonate(pipe)?);
@@ -114,6 +116,46 @@ pub fn serve(log: bool) -> io::Result<()> {
             let mut response = Vec::new();
             let mut journal = Duration::ZERO;
             let mut access_time = Duration::ZERO;
+            if let Some(ext_spec) = query.strip_prefix(CONTENT_PREFIX) {
+                let extensions: Vec<String> = ext_spec
+                    .split(',')
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_ascii_lowercase())
+                    .collect();
+                let per_drive = (CONTENT_LIMIT / drives.len().max(1)).max(80);
+                for drive in drives.iter_mut() {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    if refresh(drive).is_err() {
+                        continue;
+                    }
+                    let Some((catalog, _)) = drive.state.as_ref() else {
+                        continue;
+                    };
+                    let slots = catalog.content_slots(&extensions, per_drive);
+                    if slots.is_empty() {
+                        continue;
+                    }
+                    let _identity = endpoint.impersonate(pipe)?;
+                    if let Ok(mut root) = Root::open(&drive.volume.key) {
+                        visible_response_limit(
+                            &mut root,
+                            catalog,
+                            &slots,
+                            &format!("{}\\", drive.name()),
+                            deadline,
+                            per_drive,
+                            false,
+                            &mut access_time,
+                            &mut response,
+                        );
+                    }
+                }
+                write_frame(pipe, &response)?;
+                read_frame(pipe, 0)?;
+                return Ok(());
+            }
             for drive in drives.iter_mut() {
                 let began = Instant::now();
                 let refreshed = refresh(drive);
@@ -232,6 +274,31 @@ fn visible_response(
     access_time: &mut Duration,
     response: &mut Vec<u8>,
 ) {
+    visible_response_limit(
+        root,
+        catalog,
+        slots,
+        prefix,
+        deadline,
+        RESULT_LIMIT,
+        measure_access,
+        access_time,
+        response,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn visible_response_limit(
+    root: &mut Root,
+    catalog: &Catalog,
+    slots: &[crate::catalog::Slot],
+    prefix: &str,
+    deadline: Instant,
+    limit: usize,
+    measure_access: bool,
+    access_time: &mut Duration,
+    response: &mut Vec<u8>,
+) {
     let mut returned = 0;
     for &slot in slots {
         if Instant::now() >= deadline {
@@ -263,10 +330,32 @@ fn visible_response(
             response.extend_from_slice(&unit.to_le_bytes());
         }
         returned += 1;
-        if returned == RESULT_LIMIT {
+        if returned == limit {
             break;
         }
     }
+}
+
+pub fn content_candidates(extensions: &[String]) -> io::Result<Vec<PathBuf>> {
+    let request = format!("{CONTENT_PREFIX}{}", extensions.join(","));
+    if request.len() > REQUEST_LIMIT {
+        return Err(invalid_request());
+    }
+    let mut pipe = Endpoint::new().connect()?;
+    write_frame(&mut pipe, request.as_bytes())?;
+    let response = read_frame(&mut pipe, RESPONSE_LIMIT)?;
+    write_frame(&mut pipe, &[])?;
+    let mut paths = decode_paths(&response)?;
+    prioritize_content_paths(&mut paths);
+    Ok(paths)
+}
+
+fn prioritize_content_paths(paths: &mut Vec<PathBuf>) {
+    paths.retain(|p| !crate::content::is_ignored_path(&p.to_string_lossy().to_ascii_lowercase()));
+    paths.sort_by_key(|p| {
+        let lower = p.to_string_lossy().to_ascii_lowercase();
+        (crate::content::path_priority(&lower), lower.len())
+    });
 }
 
 pub fn query(query: &str) -> io::Result<Vec<PathBuf>> {
@@ -338,12 +427,51 @@ impl LocalIndex {
         }
         Ok(paths)
     }
+
+    pub fn content_candidates(&mut self, extensions: &[String]) -> io::Result<Vec<PathBuf>> {
+        let current = fixed_drives();
+        if current != self.mask || self.drives.is_empty() {
+            self.mask = current;
+            sync_drives(&mut self.drives, self.mask, false);
+        }
+        if self.drives.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "No accessible NTFS drives",
+            ));
+        }
+        let per_drive = (CONTENT_LIMIT / self.drives.len().max(1)).max(80);
+        let mut paths = Vec::new();
+        for drive in self.drives.iter_mut() {
+            if refresh(drive).is_err() {
+                continue;
+            }
+            let Some((catalog, _)) = drive.state.as_ref() else {
+                continue;
+            };
+            let prefix = format!("{}\\", drive.name());
+            let slots = catalog.content_slots(extensions, per_drive);
+            append_local_paths_limit(catalog, &slots, &prefix, per_drive, &mut paths);
+        }
+        prioritize_content_paths(&mut paths);
+        Ok(paths)
+    }
 }
 
 fn append_local_paths(
     catalog: &Catalog,
     slots: &[crate::catalog::Slot],
     prefix: &str,
+    out: &mut Vec<PathBuf>,
+) {
+    append_local_paths_limit(catalog, slots, prefix, RESULT_LIMIT, out);
+}
+
+fn append_local_paths_limit(
+    catalog: &Catalog,
+    slots: &[crate::catalog::Slot],
+    prefix: &str,
+    limit: usize,
     out: &mut Vec<PathBuf>,
 ) {
     let mut returned = 0;
@@ -360,7 +488,7 @@ fn append_local_paths(
         }
         out.push(PathBuf::from(OsString::from_wide(&path)));
         returned += 1;
-        if returned == RESULT_LIMIT {
+        if returned == limit {
             break;
         }
     }
@@ -388,6 +516,13 @@ fn decode_paths(mut response: &[u8]) -> io::Result<Vec<PathBuf>> {
         response = rest;
     }
     Ok(paths)
+}
+
+fn valid_request(query: &str) -> bool {
+    if let Some(rest) = query.strip_prefix(CONTENT_PREFIX) {
+        return query.len() <= REQUEST_LIMIT && !rest.contains('\0');
+    }
+    valid_query(query)
 }
 
 fn valid_query(query: &str) -> bool {

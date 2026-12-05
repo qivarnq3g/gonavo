@@ -403,6 +403,50 @@ impl Catalog {
         &self.names[entry.start as usize..entry.start as usize + usize::from(entry.length)]
     }
 
+    pub fn content_slots(&self, extensions: &[String], limit: usize) -> Vec<Slot> {
+        let mut out = Vec::with_capacity(limit.min(256));
+        let mut noise_cache = HashMap::new();
+        let mut ext_buf = [0u8; 10];
+        for (position, entry) in self.entries.iter().enumerate() {
+            if entry.id == FREE || entry.directory {
+                continue;
+            }
+            let raw = self.name(entry);
+            let Some(dot) = raw.iter().rposition(|&b| b == b'.') else {
+                continue;
+            };
+            let ext_raw = &raw[dot + 1..];
+            if ext_raw.is_empty()
+                || ext_raw.len() > ext_buf.len()
+                || !ext_raw.iter().all(u8::is_ascii_alphanumeric)
+            {
+                continue;
+            }
+            for (dst, &src) in ext_buf.iter_mut().zip(ext_raw.iter()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            let Ok(ext) = std::str::from_utf8(&ext_buf[..ext_raw.len()]) else {
+                continue;
+            };
+            let matched = if extensions.is_empty() {
+                crate::content::is_supported_extension(ext)
+            } else {
+                extensions.iter().any(|wanted| wanted == ext)
+            };
+            if !matched {
+                continue;
+            }
+            if self.dir_noise(entry.parent, &mut noise_cache) != 0 {
+                continue;
+            }
+            out.push(Slot(position as u32));
+            if out.len() >= limit {
+                break;
+            }
+        }
+        out
+    }
+
     fn dir_noise(&self, mut parent: u64, cache: &mut HashMap<u32, u8>) -> u8 {
         let mut chain = [(0u32, 0u8); 16];
         let mut depth = 0usize;

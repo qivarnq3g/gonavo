@@ -1,10 +1,12 @@
 use crate::broker;
 use crate::calc;
 use crate::catalog::fold;
+use crate::content;
 use crate::fuzzy;
 use crate::glass::{Scene, Shape};
 use crate::i18n::{
-    Language, format_hotkey_busy_keep, format_hotkey_busy_start, format_tray_update, strings,
+    Language, format_content_action, format_hotkey_busy_keep, format_hotkey_busy_start,
+    format_tray_update, strings,
 };
 use crate::icons::{self, Image, Request, Source};
 use crate::launcher::{self, Candidate, Hotkey, Kind};
@@ -23,7 +25,8 @@ use std::mem::{ManuallyDrop, size_of};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -373,6 +376,7 @@ struct Ui {
     settings_hover: Cell<bool>,
     dpi: Cell<u32>,
     generation: Cell<u64>,
+    latest_generation: Arc<AtomicU64>,
     searching: Cell<bool>,
     message: RefCell<String>,
     chip: Cell<Option<usize>>,
@@ -490,6 +494,8 @@ fn run_window(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
         .map(|path| OpenOptions::new().append(true).create(true).open(path))
         .transpose()?;
     let initial_style = settings.glass_style;
+    let latest_generation = Arc::new(AtomicU64::new(0));
+    let worker_generation = latest_generation.clone();
     let ui = Box::new(Ui {
         hotkey: RefCell::new(hotkey),
         fixed_hotkey,
@@ -508,6 +514,7 @@ fn run_window(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
         settings_hover: Cell::new(false),
         dpi: Cell::new(96),
         generation: Cell::new(0),
+        latest_generation,
         searching: Cell::new(false),
         message: RefCell::new(String::new()),
         chip: Cell::new(None),
@@ -650,16 +657,38 @@ fn run_window(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
                 continue;
             }
             let start = Instant::now();
-            let raw = match broker::query(&job.query) {
-                Ok(paths) => Ok(paths),
-                Err(error) if crate::pipe::process_elevated().unwrap_or(false) => local_index
-                    .get_or_insert_with(broker::LocalIndex::new)
-                    .query(&job.query)
-                    .or(Err(error)),
-                Err(error) => Err(error),
+            let response = if let Some(content_query) = content::ContentQuery::parse(&job.query) {
+                if !content_query.ready() {
+                    Ok(Vec::new())
+                } else {
+                    let candidates = match broker::content_candidates(&content_query.extensions) {
+                        Ok(paths) if !paths.is_empty() => paths,
+                        _ if crate::pipe::process_elevated().unwrap_or(false) => local_index
+                            .get_or_insert_with(broker::LocalIndex::new)
+                            .content_candidates(&content_query.extensions)
+                            .unwrap_or_else(|_| {
+                                content::fallback_user_files(&content_query.extensions)
+                            }),
+                        _ => content::fallback_user_files(&content_query.extensions),
+                    };
+                    Ok(content::search_paths(
+                        &candidates,
+                        &content_query,
+                        &worker_generation,
+                        job.generation,
+                    ))
+                }
+            } else {
+                let raw = match broker::query(&job.query) {
+                    Ok(paths) => Ok(paths),
+                    Err(error) if crate::pipe::process_elevated().unwrap_or(false) => local_index
+                        .get_or_insert_with(broker::LocalIndex::new)
+                        .query(&job.query)
+                        .or(Err(error)),
+                    Err(error) => Err(error),
+                };
+                raw.map(|paths| paths.into_iter().filter_map(launcher::from_path).collect())
             };
-            let response =
-                raw.map(|paths| paths.into_iter().filter_map(launcher::from_path).collect());
             if updates
                 .send(Update::Results(job, start.elapsed(), response))
                 .is_err()
@@ -1455,6 +1484,7 @@ impl Ui {
             && self.settings.borrow().web_suggestions
             && self.chip.get().is_none()
             && !query.is_empty()
+            && !content::is_content_query(query)
             && crate::catalog::Query::parse(query).extensions.is_empty()
             && calc::evaluate(query).is_none()
             && direct_path_candidate(query).is_none()
@@ -1492,6 +1522,7 @@ impl Ui {
         self.sync_field();
         let generation = self.generation.get().wrapping_add(1);
         self.generation.set(generation);
+        self.latest_generation.store(generation, Ordering::Relaxed);
         let query = self.query();
         let query = query.trim();
         if query.is_empty() {
@@ -1648,41 +1679,43 @@ impl Ui {
                         Ok(files) => (files, false),
                         Err(_) => (Vec::new(), true),
                     };
-                    let apps = self.apps.borrow();
-                    let actions = self.actions.borrow();
-                    let pool: Vec<&Candidate> = if self.mode.get() == Mode::Files {
-                        Vec::new()
-                    } else {
-                        apps.iter().chain(actions.iter()).collect()
-                    };
                     let settings = self.settings.borrow();
                     let mut files: Vec<Candidate> = files
                         .into_iter()
                         .filter(|file| settings.searches(Path::new(&file.target)))
                         .collect();
-                    let learned = self.learned.borrow();
-                    for saved in learned.targets_for(&job.query) {
-                        let path = Path::new(&saved);
-                        if path.is_absolute()
-                            && settings.searches(path)
-                            && !files.iter().any(|file| file.target == saved.as_str())
-                            && std::fs::symlink_metadata(path).is_ok()
-                            && let Some(candidate) = launcher::from_path(path.to_path_buf())
-                        {
-                            files.push(candidate);
+                    let found = if content::is_content_query(&job.query) {
+                        drop(settings);
+                        files
+                    } else {
+                        let apps = self.apps.borrow();
+                        let actions = self.actions.borrow();
+                        let pool: Vec<&Candidate> = if self.mode.get() == Mode::Files {
+                            Vec::new()
+                        } else {
+                            apps.iter().chain(actions.iter()).collect()
+                        };
+                        let learned = self.learned.borrow();
+                        for saved in learned.targets_for(&job.query) {
+                            let path = Path::new(&saved);
+                            if path.is_absolute()
+                                && settings.searches(path)
+                                && !files.iter().any(|file| file.target == saved.as_str())
+                                && std::fs::symlink_metadata(path).is_ok()
+                                && let Some(candidate) = launcher::from_path(path.to_path_buf())
+                            {
+                                files.push(candidate);
+                            }
                         }
-                    }
-                    drop(settings);
-                    let usage = self.usage.borrow();
-                    let found = launcher::ranked_with(
-                        &job.query,
-                        pool.into_iter().chain(&files),
-                        &learned,
-                        &usage,
-                    );
-                    drop(usage);
-                    drop(learned);
-                    drop(apps);
+                        drop(settings);
+                        let usage = self.usage.borrow();
+                        launcher::ranked_with(
+                            &job.query,
+                            pool.into_iter().chain(&files),
+                            &learned,
+                            &usage,
+                        )
+                    };
                     let count = found.len();
                     self.found.replace(found);
                     self.items_query.replace(job.query.clone());
@@ -1890,6 +1923,23 @@ impl Ui {
                             .cloned(),
                     );
                 }
+                if items.is_empty()
+                    && chip.is_none()
+                    && !content::is_content_query(&query)
+                    && query.chars().count() >= 2
+                    && calc::evaluate(&query).is_none()
+                    && direct_path_candidate(&query).is_none()
+                    && web::direct_candidate(&query, lang).is_none()
+                {
+                    items.push(Candidate {
+                        name: format_content_action(lang, &query),
+                        detail: text.content_action_detail.to_owned(),
+                        kind: Kind::Action,
+                        target: OsString::from(content::content_action_target(&query)),
+                        shell_item: None,
+                        keywords: "",
+                    });
+                }
                 for index in 0..items.len() {
                     slots.push((Slot::Row(index), rect(PAD, y, width, ROW)));
                     y += ROW;
@@ -1913,7 +1963,13 @@ impl Ui {
                     }
                 }
                 if items.is_empty() {
-                    message = if unavailable && (chip.is_some() || found.is_empty()) {
+                    message = if let Some(cq) = content::ContentQuery::parse(&query) {
+                        if !cq.ready() {
+                            text.content_hint
+                        } else {
+                            text.no_results
+                        }
+                    } else if unavailable && (chip.is_some() || found.is_empty()) {
                         text.service_unavailable
                     } else {
                         text.no_results
@@ -2306,6 +2362,15 @@ impl Ui {
                 let Some(item) = self.item_at(index) else {
                     return;
                 };
+                if let Some(term) = content::parse_content_action(&item.target.to_string_lossy()) {
+                    let next = format!("in: {term}");
+                    unsafe {
+                        SetWindowTextW(self.edit.get(), wide(&next).as_ptr());
+                        SendMessageW(self.edit.get(), EM_SETSEL, usize::MAX >> 1, -1);
+                    }
+                    self.sync_field();
+                    return;
+                }
                 let query = self.items_query.borrow().clone();
                 if open_target(self.hwnd.get(), &item, self.lang.get()) {
                     if item.kind == Kind::Application {

@@ -21,7 +21,8 @@ Gonavo reads the NTFS Master File Table (MFT) and tracks changes live through th
 - **Smart relevance and fuzzy search:** fzf-style subsequence matching (`vsc` -> Visual Studio Code, `ae` -> Adobe After Effects), accent-insensitive matching, extension filters (`report .pdf`, `.docx`), noise demotion for build/crash/cache directories, and per-query choice learning.
 - **Native frosted-glass UI with 4 styles:** Built directly on Win32, Direct2D, DirectWrite, and Windows.UI.Composition with smooth animations, high-DPI support, and high-contrast fallback. Defaults to Liquid Glass (deep fast blur, rich vibrance, top glass sheen, specular edge highlights) and lets you switch live in Settings to Standard Glass, Light Glass, or Lite (no blur for maximum battery and low-GPU machines).
 - **Built-in everyday tools:**
-  - Offline inline calculator (`12+34`, `200 * 15%`, `sqrt(144)`, `2 ^ 10`) with one-key copy to clipboard.
+  - On-demand file content search (`in: keyword`, `content: keyword`, or `nd: keyword`, plus optional `.docx` / `.txt` / `.rs` extension filters) covering plain text, UTF-16, source code, and Office OpenXML (`.docx`, `.xlsx`, `.pptx`) with live matching snippets and zero idle RAM overhead.
+  - Offline inline calculator (`12+34`, `200 * 15%`, `sqrt(144)`, `2 ^ 10`), unit converter (`2.5 gb to mb`, `37 c to f`, `10 km to mi`, `70 kg to lb`), and number-base converter (`0xff`, `255 to hex`, `42 to bin`) with one-key copy to clipboard.
   - Direct URL (`https://...`, `www....`) and absolute local path (`D:\Projects\...`) opening.
   - Windows Actions mode (power/session controls, Settings pages, system tools) and optional Google web search suggestions.
   - Right-click context menu (and `Shift+F10`) with shortcut hints, Open file location, Copy path, Run as administrator, Pin to Quick Access, and Properties.

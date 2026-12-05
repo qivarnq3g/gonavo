@@ -1,0 +1,686 @@
+use crate::catalog::fold;
+use crate::launcher::{Candidate, Kind};
+use flate2::read::DeflateDecoder;
+use std::collections::HashSet;
+use std::env;
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+pub const MAX_TEXT_BYTES: u64 = 4 * 1024 * 1024;
+pub const MAX_OFFICE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_XML_ENTRY_BYTES: usize = 6 * 1024 * 1024;
+const MAX_OFFICE_DECOMPRESSED: usize = 12 * 1024 * 1024;
+const MAX_RESULTS: usize = 20;
+const MAX_FALLBACK_FILES: usize = 400;
+const MAX_FALLBACK_DEPTH: usize = 5;
+const SCAN_BUDGET: Duration = Duration::from_millis(2500);
+
+pub const SUPPORTED_EXTENSIONS: &[&str] = &[
+    "docx", "xlsx", "pptx", "txt", "md", "markdown", "csv", "tsv", "json", "jsonl", "xml", "html",
+    "htm", "css", "scss", "js", "jsx", "ts", "tsx", "py", "rs", "c", "h", "cpp", "hpp", "cc",
+    "java", "kt", "cs", "go", "rb", "php", "sql", "sh", "ps1", "bat", "cmd", "yaml", "yml", "toml",
+    "ini", "cfg", "conf", "log", "tex", "rtf", "org", "rst", "vue", "svelte", "dart", "swift",
+    "lua", "r",
+];
+
+const IGNORED_SEGMENTS: &[&str] = &[
+    "windows",
+    "program files",
+    "program files (x86)",
+    "programdata",
+    "appdata",
+    "$recycle.bin",
+    "system volume information",
+    "node_modules",
+    ".git",
+    "target",
+    ".cargo",
+    ".rustup",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".npm",
+    ".gradle",
+    ".nuget",
+    "packages",
+    "site-packages",
+    "winsxs",
+    "recovery",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContentQuery {
+    pub needle: String,
+    pub folded: String,
+    pub extensions: Vec<String>,
+}
+
+pub fn is_content_query(raw: &str) -> bool {
+    strip_prefix(raw.trim()).is_some()
+}
+
+fn strip_prefix(trimmed: &str) -> Option<&str> {
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in ["content:", "in:", "nd:", "text:"] {
+        if lower.starts_with(prefix) {
+            return Some(trimmed[prefix.len()..].trim());
+        }
+    }
+    None
+}
+
+impl ContentQuery {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let body = strip_prefix(raw.trim())?;
+        let mut extensions = Vec::new();
+        let mut terms = Vec::new();
+        for token in body.split_whitespace() {
+            if let Some(ext) = token.strip_prefix('.')
+                && !ext.is_empty()
+                && ext.len() <= 10
+                && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+            {
+                let lower = ext.to_ascii_lowercase();
+                if !extensions.contains(&lower) {
+                    extensions.push(lower);
+                }
+            } else {
+                terms.push(token);
+            }
+        }
+        let needle = terms.join(" ");
+        let folded = fold(&needle);
+        Some(Self {
+            needle,
+            folded,
+            extensions,
+        })
+    }
+
+    pub fn ready(&self) -> bool {
+        self.folded.chars().count() >= 2
+    }
+}
+
+pub fn is_supported_extension(ext: &str) -> bool {
+    let lower = ext.to_ascii_lowercase();
+    SUPPORTED_EXTENSIONS.contains(&lower.as_str())
+}
+
+pub fn is_ignored_path(path_lower: &str) -> bool {
+    for part in path_lower.split(['\\', '/']) {
+        if IGNORED_SEGMENTS.contains(&part) {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn path_priority(path_lower: &str) -> u8 {
+    if path_lower.contains("\\desktop\\")
+        || path_lower.contains("\\documents\\")
+        || path_lower.contains("\\downloads\\")
+        || path_lower.contains("\\onedrive")
+    {
+        return 0;
+    }
+    if !path_lower.starts_with("c:\\") {
+        return 1;
+    }
+    if path_lower.contains("\\users\\") {
+        return 2;
+    }
+    3
+}
+
+pub fn fallback_user_files(extensions: &[String]) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(profile) = env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+        let base = PathBuf::from(profile);
+        for sub in ["Desktop", "Documents", "Downloads", "OneDrive"] {
+            let dir = base.join(sub);
+            if dir.is_dir() {
+                roots.push(dir);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for root in roots {
+        collect_dir(&root, 0, extensions, &mut seen, &mut out);
+        if out.len() >= MAX_FALLBACK_FILES {
+            break;
+        }
+    }
+    out
+}
+
+fn collect_dir(
+    dir: &Path,
+    depth: usize,
+    extensions: &[String],
+    seen: &mut HashSet<String>,
+    out: &mut Vec<PathBuf>,
+) {
+    if depth > MAX_FALLBACK_DEPTH || out.len() >= MAX_FALLBACK_FILES {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= MAX_FALLBACK_FILES {
+            break;
+        }
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let lower = path.to_string_lossy().to_ascii_lowercase();
+        if is_ignored_path(&lower) {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_dir(&path, depth + 1, extensions, seen, out);
+        } else if meta.is_file() && matches_extension(&path, extensions) && seen.insert(lower) {
+            out.push(path);
+        }
+    }
+}
+
+fn matches_extension(path: &Path, filter: &[String]) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    let lower = ext.to_ascii_lowercase();
+    if !filter.is_empty() {
+        filter.iter().any(|wanted| wanted == &lower)
+    } else {
+        SUPPORTED_EXTENSIONS.contains(&lower.as_str())
+    }
+}
+
+pub fn search_paths(
+    paths: &[PathBuf],
+    query: &ContentQuery,
+    cancel: &AtomicU64,
+    generation: u64,
+) -> Vec<Candidate> {
+    if !query.ready() {
+        return Vec::new();
+    }
+    let deadline = Instant::now() + SCAN_BUDGET;
+    let mut buffer = Vec::new();
+    let mut results = Vec::new();
+    let mut seen = HashSet::new();
+    for path in paths {
+        if cancel.load(Ordering::Relaxed) != generation || Instant::now() >= deadline {
+            break;
+        }
+        let key = path.to_string_lossy().to_ascii_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        if let Some(snippet) = match_file(path, &query.folded, &mut buffer)
+            && let Some(mut candidate) = crate::launcher::from_path(path.clone())
+        {
+            candidate.kind = Kind::File;
+            let parent = candidate.detail;
+            candidate.detail = if parent.is_empty() {
+                snippet
+            } else {
+                format!("{snippet} · {parent}")
+            };
+            results.push(candidate);
+            if results.len() >= MAX_RESULTS {
+                break;
+            }
+        }
+    }
+    results
+}
+
+pub fn match_file(path: &Path, folded_needle: &str, buffer: &mut Vec<u8>) -> Option<String> {
+    if folded_needle.is_empty() {
+        return None;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let meta = fs::metadata(path).ok()?;
+    let size = meta.len();
+    if size == 0 {
+        return None;
+    }
+    let is_office = matches!(ext.as_str(), "docx" | "xlsx" | "pptx");
+    if is_office {
+        if size > MAX_OFFICE_BYTES {
+            return None;
+        }
+        buffer.clear();
+        File::open(path).ok()?.read_to_end(buffer).ok()?;
+        let text = extract_office_text(buffer, &ext)?;
+        return find_snippet(&text, folded_needle);
+    }
+    if size > MAX_TEXT_BYTES {
+        return None;
+    }
+    buffer.clear();
+    let mut file = File::open(path).ok()?;
+    file.read_to_end(buffer).ok()?;
+    if looks_binary(buffer) {
+        return None;
+    }
+    let text = decode_text(buffer);
+    find_snippet(&text, folded_needle)
+}
+
+fn looks_binary(bytes: &[u8]) -> bool {
+    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+        return false;
+    }
+    let sample = &bytes[..bytes.len().min(4096)];
+    sample.contains(&0)
+}
+
+fn decode_text(bytes: &[u8]) -> String {
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = rest
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        let units: Vec<u16> = rest
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    let stripped = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    String::from_utf8_lossy(stripped).into_owned()
+}
+
+fn is_office_xml_entry(ext: &str, name: &str) -> bool {
+    match ext {
+        "docx" => {
+            name == "word/document.xml"
+                || (name.starts_with("word/header") && name.ends_with(".xml"))
+                || (name.starts_with("word/footer") && name.ends_with(".xml"))
+        }
+        "xlsx" => {
+            name == "xl/sharedStrings.xml"
+                || (name.starts_with("xl/worksheets/sheet") && name.ends_with(".xml"))
+        }
+        "pptx" => {
+            (name.starts_with("ppt/slides/slide") && name.ends_with(".xml"))
+                || (name.starts_with("ppt/notesSlides/notesSlide") && name.ends_with(".xml"))
+        }
+        _ => false,
+    }
+}
+
+fn read_u16(data: &[u8], offset: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(
+        data.get(offset..offset + 2)?.try_into().ok()?,
+    ))
+}
+
+fn read_u32(data: &[u8], offset: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(
+        data.get(offset..offset + 4)?.try_into().ok()?,
+    ))
+}
+
+fn extract_office_text(zip: &[u8], ext: &str) -> Option<String> {
+    let eocd_start = zip.len().saturating_sub(65_557);
+    let mut eocd = None;
+    for pos in (eocd_start..=zip.len().saturating_sub(22)).rev() {
+        if zip.get(pos..pos + 4) == Some(&[0x50, 0x4B, 0x05, 0x06]) {
+            eocd = Some(pos);
+            break;
+        }
+    }
+    let eocd = eocd?;
+    let total_entries = read_u16(zip, eocd + 10)? as usize;
+    let cd_size = read_u32(zip, eocd + 12)? as usize;
+    let cd_offset = read_u32(zip, eocd + 16)? as usize;
+    if cd_offset.checked_add(cd_size)? > zip.len() {
+        return None;
+    }
+    let mut pos = cd_offset;
+    let cd_end = cd_offset + cd_size;
+    let mut combined = String::new();
+    let mut total_xml = 0usize;
+    for _ in 0..total_entries {
+        if pos + 46 > cd_end || zip.get(pos..pos + 4) != Some(&[0x50, 0x4B, 0x01, 0x02]) {
+            break;
+        }
+        let method = read_u16(zip, pos + 10)?;
+        let comp_size = read_u32(zip, pos + 20)? as usize;
+        let uncomp_size = read_u32(zip, pos + 24)? as usize;
+        let name_len = read_u16(zip, pos + 28)? as usize;
+        let extra_len = read_u16(zip, pos + 30)? as usize;
+        let comment_len = read_u16(zip, pos + 32)? as usize;
+        let local_offset = read_u32(zip, pos + 42)? as usize;
+        let name_end = pos + 46 + name_len;
+        let next = name_end + extra_len + comment_len;
+        if next > cd_end {
+            break;
+        }
+        let name = std::str::from_utf8(zip.get(pos + 46..name_end)?).unwrap_or("");
+        pos = next;
+        if !is_office_xml_entry(ext, name)
+            || uncomp_size > MAX_XML_ENTRY_BYTES
+            || total_xml.saturating_add(uncomp_size) > MAX_OFFICE_DECOMPRESSED
+        {
+            continue;
+        }
+        if zip.get(local_offset..local_offset + 4) != Some(&[0x50, 0x4B, 0x03, 0x04]) {
+            continue;
+        }
+        let local_name_len = read_u16(zip, local_offset + 26)? as usize;
+        let local_extra_len = read_u16(zip, local_offset + 28)? as usize;
+        let data_start = local_offset + 30 + local_name_len + local_extra_len;
+        let data_end = data_start.checked_add(comp_size)?;
+        let raw = zip.get(data_start..data_end)?;
+        let xml_bytes = match method {
+            0 => raw.to_vec(),
+            8 => {
+                let mut decoder = DeflateDecoder::new(raw).take(MAX_XML_ENTRY_BYTES as u64 + 1);
+                let mut out = Vec::with_capacity(uncomp_size.min(MAX_XML_ENTRY_BYTES));
+                if decoder.read_to_end(&mut out).is_err() || out.len() > MAX_XML_ENTRY_BYTES {
+                    continue;
+                }
+                out
+            }
+            _ => continue,
+        };
+        total_xml += xml_bytes.len();
+        let xml = String::from_utf8_lossy(&xml_bytes);
+        strip_xml_into(&xml, &mut combined);
+        combined.push('\n');
+    }
+    (!combined.is_empty()).then_some(combined)
+}
+
+fn strip_xml_into(xml: &str, out: &mut String) {
+    let mut in_tag = false;
+    let mut tag_name = String::new();
+    let mut capturing_name = false;
+    let mut chars = xml.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '<' {
+            in_tag = true;
+            capturing_name = true;
+            tag_name.clear();
+            continue;
+        }
+        if in_tag {
+            if ch == '>' {
+                in_tag = false;
+                if matches!(
+                    tag_name.as_str(),
+                    "/w:p" | "/a:p" | "/si" | "/row" | "/w:tr" | "w:br" | "a:br"
+                ) && !out.ends_with('\n')
+                {
+                    out.push('\n');
+                } else if matches!(tag_name.as_str(), "w:tab" | "/w:tc" | "/c")
+                    && !out.ends_with([' ', '\n'])
+                {
+                    out.push(' ');
+                }
+            } else if capturing_name {
+                if ch.is_whitespace() {
+                    capturing_name = false;
+                } else if tag_name.len() < 16 {
+                    tag_name.push(ch);
+                }
+            }
+            continue;
+        }
+        if ch == '&' {
+            let mut entity = String::new();
+            let mut closed = false;
+            while let Some(&next) = chars.peek() {
+                if next == ';' {
+                    chars.next();
+                    closed = true;
+                    break;
+                }
+                if next == '<' || next.is_whitespace() || entity.len() >= 10 {
+                    break;
+                }
+                entity.push(next);
+                chars.next();
+            }
+            if closed {
+                match entity.as_str() {
+                    "amp" => out.push('&'),
+                    "lt" => out.push('<'),
+                    "gt" => out.push('>'),
+                    "quot" => out.push('"'),
+                    "apos" => out.push('\''),
+                    "nbsp" => out.push(' '),
+                    num if num.starts_with("#x") || num.starts_with("#X") => {
+                        if let Some(decoded) = u32::from_str_radix(&num[2..], 16)
+                            .ok()
+                            .and_then(char::from_u32)
+                        {
+                            out.push(decoded);
+                        }
+                    }
+                    num if num.starts_with('#') => {
+                        if let Some(decoded) = num[1..].parse::<u32>().ok().and_then(char::from_u32)
+                        {
+                            out.push(decoded);
+                        }
+                    }
+                    _ => {
+                        out.push('&');
+                        out.push_str(&entity);
+                        out.push(';');
+                    }
+                }
+            } else {
+                out.push('&');
+                out.push_str(&entity);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+}
+
+pub fn find_snippet(text: &str, folded_needle: &str) -> Option<String> {
+    if folded_needle.is_empty() {
+        return None;
+    }
+    let needle_bytes = folded_needle.as_bytes();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let folded_line = fold(trimmed);
+        if let Some(pos) = memchr::memmem::find(folded_line.as_bytes(), needle_bytes) {
+            return Some(format_snippet(
+                trimmed,
+                pos,
+                folded_line.len(),
+                needle_bytes.len(),
+            ));
+        }
+    }
+    let collapsed = collapse_whitespace(text);
+    let folded_all = fold(&collapsed);
+    let pos = memchr::memmem::find(folded_all.as_bytes(), needle_bytes)?;
+    Some(format_snippet(
+        &collapsed,
+        pos,
+        folded_all.len(),
+        needle_bytes.len(),
+    ))
+}
+
+fn collapse_whitespace(text: &str) -> String {
+    let mut out = String::with_capacity(text.len().min(4096));
+    let mut space = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            if !space && !out.is_empty() {
+                out.push(' ');
+                space = true;
+            }
+        } else {
+            out.push(ch);
+            space = false;
+        }
+    }
+    out
+}
+
+fn format_snippet(line: &str, folded_pos: usize, folded_len: usize, needle_len: usize) -> String {
+    let clean = collapse_whitespace(line);
+    let chars: Vec<char> = clean.chars().collect();
+    if chars.len() <= 72 {
+        return format!("“{clean}”");
+    }
+    let ratio = if folded_len > 0 {
+        folded_pos as f64 / folded_len as f64
+    } else {
+        0.0
+    };
+    let approx = ((ratio * chars.len() as f64).round() as usize).min(chars.len());
+    let half = 34usize;
+    let start = approx.saturating_sub(half);
+    let end = (start + 68.max(needle_len + 20)).min(chars.len());
+    let start = end.saturating_sub(68);
+    let slice: String = chars[start..end].iter().collect();
+    let prefix = if start > 0 { "…" } else { "" };
+    let suffix = if end < chars.len() { "…" } else { "" };
+    format!("“{prefix}{}{suffix}”", slice.trim())
+}
+
+pub fn content_action_target(query: &str) -> String {
+    format!("gonavo:content:{}", query.trim())
+}
+
+pub fn parse_content_action(target: &str) -> Option<&str> {
+    target.strip_prefix("gonavo:content:")
+}
+
+pub fn query_error() -> io::Error {
+    io::Error::other("content query failed")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::Compression;
+    use flate2::write::DeflateEncoder;
+    use std::io::Write;
+
+    fn make_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for &(name, data) in entries {
+            let local_offset = out.len() as u32;
+            let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+            encoder.write_all(data).unwrap();
+            let compressed = encoder.finish().unwrap();
+            out.extend_from_slice(&[0x50, 0x4B, 0x03, 0x04]);
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&8u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&compressed);
+
+            central.extend_from_slice(&[0x50, 0x4B, 0x01, 0x02]);
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&8u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&local_offset.to_le_bytes());
+            central.extend_from_slice(name.as_bytes());
+        }
+        let cd_offset = out.len() as u32;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn parses_content_prefixes_and_extension_filters() {
+        let q = ContentQuery::parse("in: .docx hợp đồng 2026").unwrap();
+        assert_eq!(q.extensions, vec!["docx"]);
+        assert_eq!(q.needle, "hợp đồng 2026");
+        assert_eq!(q.folded, "hop dong 2026");
+        assert!(q.ready());
+
+        let q2 = ContentQuery::parse("nd: báo cáo .txt .md").unwrap();
+        assert_eq!(q2.extensions, vec!["txt", "md"]);
+        assert_eq!(q2.folded, "bao cao");
+
+        let q3 = ContentQuery::parse("content: a").unwrap();
+        assert!(!q3.ready());
+
+        assert!(ContentQuery::parse("normal search").is_none());
+    }
+
+    #[test]
+    fn extracts_and_matches_vietnamese_text_inside_docx() {
+        let xml = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+            <w:document><w:body>\
+            <w:p><w:r><w:t>Th\xc3\xb4ng b\xc3\xa1o n\xe1\xbb\x99p h\xe1\xbb\x8dc ph\xc3\xad &amp; l\xe1\xbb\x8bch thi cu\xe1\xbb\x91i k\xe1\xbb\xb3</w:t></w:r></w:p>\
+            </w:body></w:document>";
+        let docx = make_zip(&[("word/document.xml", xml)]);
+        let text = extract_office_text(&docx, "docx").unwrap();
+        assert!(text.contains("học phí & lịch thi"));
+        let snippet = find_snippet(&text, "hoc phi").unwrap();
+        assert!(snippet.contains("học phí"));
+    }
+
+    #[test]
+    fn matches_utf16_and_skips_binary_files() {
+        let mut utf16 = vec![0xFF, 0xFE];
+        for u in "Xin chào Gonavo".encode_utf16() {
+            utf16.extend_from_slice(&u.to_le_bytes());
+        }
+        assert!(!looks_binary(&utf16));
+        let decoded = decode_text(&utf16);
+        assert!(find_snippet(&decoded, "xin chao").is_some());
+        assert!(looks_binary(&[0x89, 0x50, 0x4E, 0x47, 0x00, 0x01]));
+    }
+}
