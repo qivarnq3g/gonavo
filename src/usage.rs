@@ -1,7 +1,6 @@
 use crate::catalog::fold;
 use crate::launcher::Candidate;
 use std::collections::HashMap;
-use std::env;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -141,9 +140,7 @@ pub fn record_learned(query: &str, target: &OsStr) {
 }
 
 fn learned_path() -> Option<PathBuf> {
-    env::var_os("APPDATA")
-        .filter(|value| !value.is_empty())
-        .map(|root| PathBuf::from(root).join("Gonavo").join("learned.txt"))
+    crate::settings::data_dir().map(|root| root.join("learned.txt"))
 }
 
 fn read_learned() -> String {
@@ -235,9 +232,7 @@ pub fn record(target: &OsStr) {
 }
 
 fn opens_path() -> Option<PathBuf> {
-    env::var_os("APPDATA")
-        .filter(|value| !value.is_empty())
-        .map(|root| PathBuf::from(root).join("Gonavo").join("usage.txt"))
+    crate::settings::data_dir().map(|root| root.join("usage.txt"))
 }
 
 fn read_opens() -> String {

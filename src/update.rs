@@ -258,12 +258,65 @@ pub fn install_release(release: &Release) -> io::Result<()> {
         .collect();
     let root =
         std::env::temp_dir().join(format!("gonavo-update-{}-{}", safe_ver, std::process::id()));
-    let extract = root.join("extract");
     let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root)?;
+    let is_setup_exe = release
+        .asset_name
+        .as_deref()
+        .is_some_and(|name| name.to_ascii_lowercase().ends_with(".exe"));
+    if is_setup_exe {
+        let setup = root.join("Gonavo-Setup.exe");
+        fs::write(&setup, &bytes)?;
+        let verb = wide("runas");
+        let exe = wide(&setup.to_string_lossy());
+        let args = wide("/VERYSILENT /NORESTART /CLOSEAPPLICATIONS");
+        let dir = wide(&root.to_string_lossy());
+        let launched = unsafe {
+            ShellExecuteW(
+                null_mut(),
+                verb.as_ptr(),
+                exe.as_ptr(),
+                args.as_ptr(),
+                dir.as_ptr(),
+                SW_HIDE,
+            ) as isize
+        };
+        if launched <= 32 {
+            return Err(io::Error::other("Failed to launch installer with UAC"));
+        }
+        return Ok(());
+    }
+    let extract = root.join("extract");
     fs::create_dir_all(&extract)?;
     let archive = root.join("gonavo.zip");
     fs::write(&archive, &bytes)?;
     extract_zip(&archive, &extract)?;
+    if crate::settings::is_portable() {
+        let candidate = [
+            extract.join("Gonavo.exe"),
+            extract.join("gonavo-launcher.exe"),
+        ]
+        .into_iter()
+        .find(|p| p.is_file())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Archive is missing Gonavo executable",
+            )
+        })?;
+        let current = std::env::current_exe()?;
+        let backup = current.with_extension("exe.old");
+        let _ = fs::remove_file(&backup);
+        fs::rename(&current, &backup)?;
+        if let Err(error) = fs::copy(&candidate, &current) {
+            let _ = fs::rename(&backup, &current);
+            return Err(error);
+        }
+        Command::new(&current)
+            .args(["--wait-pid", &std::process::id().to_string()])
+            .spawn()?;
+        std::process::exit(0);
+    }
     let cli = extract.join("gonavo.exe");
     let launcher = extract.join("gonavo-launcher.exe");
     if !cli.is_file() || !launcher.is_file() {
@@ -324,6 +377,10 @@ fn extract_zip(archive: &Path, destination: &Path) -> io::Result<()> {
 }
 
 pub fn parse_release(body: &str) -> Option<Release> {
+    parse_release_for(body, crate::settings::is_portable())
+}
+
+pub fn parse_release_for(body: &str, portable: bool) -> Option<Release> {
     let mut parser = Json::new(body);
     let root = parser.value()?;
     let Value::Object(fields) = root else {
@@ -366,15 +423,30 @@ pub fn parse_release(body: &str) -> Option<Release> {
             });
             if let (Some(name), Some(url)) = (name, url) {
                 let lower = name.to_ascii_lowercase();
-                if !lower.ends_with(".zip") {
-                    continue;
-                }
-                let rank = if lower.contains("x86_64") && lower.contains("windows") {
-                    0
+                let rank = if portable {
+                    if lower.ends_with(".zip") && lower.contains("portable") {
+                        Some(0)
+                    } else if lower.ends_with(".zip") && lower.contains("windows") {
+                        Some(1)
+                    } else {
+                        None
+                    }
+                } else if lower.ends_with(".exe") && lower.contains("setup") {
+                    Some(0)
+                } else if lower.ends_with(".zip")
+                    && !lower.contains("portable")
+                    && lower.contains("x86_64")
+                    && lower.contains("windows")
+                {
+                    Some(1)
+                } else if lower.ends_with(".zip") && !lower.contains("portable") {
+                    Some(2)
                 } else {
-                    1
+                    None
                 };
-                if best_asset.as_ref().is_none_or(|(best, _, _)| rank < *best) {
+                if let Some(rank) = rank
+                    && best_asset.as_ref().is_none_or(|(best, _, _)| rank < *best)
+                {
                     best_asset = Some((rank, name, url));
                 }
             }
@@ -620,6 +692,38 @@ mod tests {
                 .as_deref()
                 .unwrap()
                 .ends_with("gonavo-v0.2.0-x86_64-pc-windows-msvc.zip")
+        );
+    }
+
+    #[test]
+    fn picks_setup_exe_for_installed_and_portable_zip_for_portable() {
+        let sample = r#"{
+            "tag_name": "v0.3.0",
+            "html_url": "https://github.com/qivarnq3g/gonavo/releases/tag/v0.3.0",
+            "assets": [
+                {
+                    "name": "SHA256SUMS.txt",
+                    "browser_download_url": "https://github.com/qivarnq3g/gonavo/releases/download/v0.3.0/SHA256SUMS.txt"
+                },
+                {
+                    "name": "Gonavo-Portable-v0.3.0-x64.zip",
+                    "browser_download_url": "https://github.com/qivarnq3g/gonavo/releases/download/v0.3.0/Gonavo-Portable-v0.3.0-x64.zip"
+                },
+                {
+                    "name": "Gonavo-Setup-v0.3.0-x64.exe",
+                    "browser_download_url": "https://github.com/qivarnq3g/gonavo/releases/download/v0.3.0/Gonavo-Setup-v0.3.0-x64.exe"
+                }
+            ]
+        }"#;
+        let installed = parse_release_for(sample, false).unwrap();
+        assert_eq!(
+            installed.asset_name.as_deref(),
+            Some("Gonavo-Setup-v0.3.0-x64.exe")
+        );
+        let portable = parse_release_for(sample, true).unwrap();
+        assert_eq!(
+            portable.asset_name.as_deref(),
+            Some("Gonavo-Portable-v0.3.0-x64.zip")
         );
     }
 

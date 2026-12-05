@@ -48,7 +48,9 @@ fn main() -> ExitCode {
     };
     let outcome = match (command, rest.len()) {
         ("install", 0) => service::install(),
+        ("install", 1) if rest[0] == "--service-only" => service::install_service_only(),
         ("uninstall", 0) => service::uninstall(),
+        ("uninstall", 1) if rest[0] == "--service-only" => service::uninstall_service_only(),
         ("update", 0) => match update::check() {
             Ok(update::CheckOutcome::UpToDate { latest }) => {
                 println!(

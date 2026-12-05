@@ -30,30 +30,29 @@ Gonavo reads the NTFS Master File Table (MFT) and tracks changes live through th
 
 ## Installation
 
-### Quick install (PowerShell one-liner)
+Download from [GitHub Releases](https://github.com/qivarnq3g/gonavo/releases/latest):
 
-Open PowerShell (standard user is fine; UAC will prompt automatically) and run:
+### Option 1: Windows Installer (Recommended)
+
+1. Download `Gonavo-Setup-v*-x64.exe` and double-click to install.
+2. Gonavo installs cleanly to `C:\Program Files\Gonavo`, registers the background `Gonavo` NTFS indexing service, adds a Start Menu shortcut, and integrates with Windows Settings -> Apps for one-click uninstall.
+
+You can also install automatically via PowerShell (downloads the latest Setup, verifies SHA-256, and installs with UAC):
 
 ```powershell
 irm https://raw.githubusercontent.com/qivarnq3g/gonavo/main/install.ps1 | iex
 ```
 
-The installer downloads the latest release from GitHub, verifies its SHA-256 checksum, and runs `gonavo.exe install` with UAC.
+### Option 2: Portable Edition (No Install)
 
-### Manual install (ZIP)
-
-1. Download the latest `gonavo-v*-x86_64-pc-windows-msvc.zip` from [GitHub Releases](https://github.com/qivarnq3g/gonavo/releases/latest) and extract it.
-2. Double-click `Install Gonavo.cmd` (or run `.\gonavo.exe install` in PowerShell as Administrator).
-
-This copies `gonavo.exe` and `gonavo-launcher.exe` to `C:\Program Files\Gonavo`, installs the `Gonavo` Windows service (which indexes fixed NTFS volumes), registers `gonavo-launcher.exe --background` at sign-in, and starts the launcher.
+1. Download `Gonavo-Portable-v*-x64.zip`, extract anywhere, and double-click `Gonavo.exe`.
+2. All settings and usage history stay in the local `data\` folder next to `Gonavo.exe` (zero `%APPDATA%` footprint).
+3. Apps, Actions, Calculator, Clipboard, and Web Search work immediately as a standard user. For instant NTFS file search without installing the Windows service, right-click `Gonavo.exe` and choose `Run as administrator`.
 
 ### Uninstall
 
-Run in PowerShell as Administrator:
-
-```powershell
-& "C:\Program Files\Gonavo\gonavo.exe" uninstall
-```
+- **Installer edition:** Uninstall normally from `Windows Settings -> Apps -> Installed apps -> Gonavo` (or run `& "C:\Program Files\Gonavo\gonavo.exe" uninstall` in PowerShell as Administrator).
+- **Portable edition:** Quit Gonavo and delete the extracted folder.
 
 ## Keyboard Shortcuts
 

@@ -18,6 +18,7 @@ pub const HOTKEYS: [&str; 5] = [
     "Ctrl+Shift+Space",
 ];
 pub const LAUNCHER_EXE: &str = "gonavo-launcher.exe";
+pub const PORTABLE_MARKER: &str = "gonavo.portable";
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE: &str = "Gonavo";
 
@@ -162,10 +163,26 @@ impl Settings {
     }
 }
 
-fn path() -> Option<PathBuf> {
+pub fn is_portable() -> bool {
+    env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join(PORTABLE_MARKER).is_file()))
+        .unwrap_or(false)
+}
+
+pub fn data_dir() -> Option<PathBuf> {
+    if is_portable() {
+        return env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.join("data")));
+    }
     env::var_os("APPDATA")
         .filter(|value| !value.is_empty())
-        .map(|root| PathBuf::from(root).join("Gonavo").join("settings.ini"))
+        .map(|root| PathBuf::from(root).join("Gonavo"))
+}
+
+fn path() -> Option<PathBuf> {
+    data_dir().map(|root| root.join("settings.ini"))
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -173,7 +190,12 @@ fn wide(text: &str) -> Vec<u16> {
 }
 
 pub fn startup_command() -> io::Result<String> {
-    let launcher = env::current_exe()?.with_file_name(LAUNCHER_EXE);
+    let exe = env::current_exe()?;
+    let launcher = if is_portable() {
+        exe
+    } else {
+        exe.with_file_name(LAUNCHER_EXE)
+    };
     Ok(format!("\"{}\" --background", launcher.display()))
 }
 

@@ -233,6 +233,7 @@ fn stop_processes_in(directory: &Path) {
     }
     let me = unsafe { GetCurrentProcessId() };
     let folder = directory.to_string_lossy().to_lowercase();
+    let launcher_name = LAUNCHER_EXE.to_ascii_lowercase();
     let mut entry = PROCESSENTRY32W {
         dwSize: size_of::<PROCESSENTRY32W>() as u32,
         ..Default::default()
@@ -242,16 +243,23 @@ fn stop_processes_in(directory: &Path) {
         let pid = entry.th32ProcessID;
         if pid != me
             && let Some(path) = image_path(pid)
-            && path
-                .parent()
-                .is_some_and(|parent| parent.to_string_lossy().to_lowercase() == folder)
         {
-            let process = unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid) };
-            if !process.is_null() {
-                unsafe {
-                    TerminateProcess(process, 0);
-                    WaitForSingleObject(process, 5000);
-                    CloseHandle(process);
+            let in_folder = path
+                .parent()
+                .is_some_and(|parent| parent.to_string_lossy().to_lowercase() == folder);
+            let is_launcher = path.file_name().is_some_and(|name| {
+                let lower = name.to_string_lossy().to_ascii_lowercase();
+                lower == launcher_name || lower == "gonavo.exe" && in_folder
+            });
+            if in_folder || is_launcher {
+                let process =
+                    unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid) };
+                if !process.is_null() {
+                    unsafe {
+                        TerminateProcess(process, 0);
+                        WaitForSingleObject(process, 5000);
+                        CloseHandle(process);
+                    }
                 }
             }
         }
@@ -294,35 +302,7 @@ fn require_elevation() -> io::Result<()> {
     }
 }
 
-pub fn install() -> io::Result<()> {
-    require_elevation()?;
-    let source = env::current_exe()?;
-    let source_dir = source
-        .parent()
-        .ok_or_else(|| io::Error::other("Không xác định được thư mục chương trình"))?;
-    let launcher_source = source_dir.join(LAUNCHER_EXE);
-    if !launcher_source.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("Thiếu {} cạnh gonavo.exe", LAUNCHER_EXE),
-        ));
-    }
-    let target = install_dir()?;
-    let manager = manager(SC_MANAGER_ALL_ACCESS)?;
-    if let Some(service) = open(&manager, SERVICE_ALL_ACCESS)? {
-        stop(&service)?;
-    }
-    stop_processes_in(&target);
-    fs::create_dir_all(&target)?;
-    let program = target.join("gonavo.exe");
-    let launcher = target.join(LAUNCHER_EXE);
-    let icon = target.join("gonavo.ico");
-    if !same_file(&source, &program) {
-        copy_with_retry(&source, &program)?;
-        copy_with_retry(&launcher_source, &launcher)?;
-    }
-    fs::write(&icon, crate::logo::ico())?;
-
+fn configure_and_start_service(manager: &Handle, program: &Path) -> io::Result<()> {
     let name = wide(NAME);
     let command = wide(&format!("\"{}\" service", program.display()));
     let handle = unsafe {
@@ -347,7 +327,7 @@ pub fn install() -> io::Result<()> {
         if error.raw_os_error() != Some(ERROR_SERVICE_EXISTS as i32) {
             return Err(error);
         }
-        let service = open(&manager, SERVICE_ALL_ACCESS)?
+        let service = open(manager, SERVICE_ALL_ACCESS)?
             .ok_or_else(|| io::Error::other("Không mở được dịch vụ Gonavo"))?;
         if unsafe {
             ChangeServiceConfigW(
@@ -403,6 +383,66 @@ pub fn install() -> io::Result<()> {
     if unsafe { StartServiceW(service.0, 0, null()) } == 0 {
         return Err(io::Error::last_os_error());
     }
+    Ok(())
+}
+
+pub fn install_service_only() -> io::Result<()> {
+    require_elevation()?;
+    let program = env::current_exe()?;
+    let manager = manager(SC_MANAGER_ALL_ACCESS)?;
+    if let Some(service) = open(&manager, SERVICE_ALL_ACCESS)? {
+        stop(&service)?;
+    }
+    configure_and_start_service(&manager, &program)
+}
+
+pub fn uninstall_service_only() -> io::Result<()> {
+    require_elevation()?;
+    let manager = manager(SC_MANAGER_ALL_ACCESS)?;
+    if let Some(service) = open(&manager, SERVICE_ALL_ACCESS)? {
+        stop(&service)?;
+        if unsafe { DeleteService(service.0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    if let Ok(program) = env::current_exe()
+        && let Some(dir) = program.parent()
+    {
+        stop_processes_in(dir);
+    }
+    let _ = settings::set_startup(false);
+    Ok(())
+}
+
+pub fn install() -> io::Result<()> {
+    require_elevation()?;
+    let source = env::current_exe()?;
+    let source_dir = source
+        .parent()
+        .ok_or_else(|| io::Error::other("Không xác định được thư mục chương trình"))?;
+    let launcher_source = source_dir.join(LAUNCHER_EXE);
+    if !launcher_source.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("Thiếu {} cạnh gonavo.exe", LAUNCHER_EXE),
+        ));
+    }
+    let target = install_dir()?;
+    let manager = manager(SC_MANAGER_ALL_ACCESS)?;
+    if let Some(service) = open(&manager, SERVICE_ALL_ACCESS)? {
+        stop(&service)?;
+    }
+    stop_processes_in(&target);
+    fs::create_dir_all(&target)?;
+    let program = target.join("gonavo.exe");
+    let launcher = target.join(LAUNCHER_EXE);
+    let icon = target.join("gonavo.ico");
+    if !same_file(&source, &program) {
+        copy_with_retry(&source, &program)?;
+        copy_with_retry(&launcher_source, &launcher)?;
+    }
+    fs::write(&icon, crate::logo::ico())?;
+    configure_and_start_service(&manager, &program)?;
     println!("Đã cài dịch vụ Gonavo vào {}.", target.display());
 
     let command = format!("\"{}\" --background", launcher.display());

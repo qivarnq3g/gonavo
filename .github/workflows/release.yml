@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v0.1.0)"
+        description: "Release tag (e.g. v0.2.13)"
         required: true
         type: string
 
@@ -30,26 +30,59 @@ jobs:
       - name: Build release binaries
         run: cargo build --release --locked
 
-      - name: Package release archive
+      - name: Build Setup installer and Portable archive
         shell: pwsh
         env:
           INPUT_TAG: ${{ github.event.inputs.tag }}
         run: |
+          $ErrorActionPreference = 'Stop'
           $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { $env:INPUT_TAG }
           if (-not $tag) { throw "Release tag is required" }
-          $stage = Join-Path $env:RUNNER_TEMP "gonavo-$tag"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item target\release\gonavo.exe $stage
-          Copy-Item target\release\gonavo-launcher.exe $stage
-          Copy-Item "scripts\Install Gonavo.cmd" $stage
-          Copy-Item LICENSE $stage
-          Copy-Item README.md $stage
-          $zip = "gonavo-$tag-x86_64-pc-windows-msvc.zip"
-          Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
-          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $zip" | Out-File -FilePath SHA256SUMS.txt -Encoding ascii
+          $ver = $tag.TrimStart('v', 'V')
+
+          $iscc = @(
+            'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+            'C:\Program Files\Inno Setup 6\ISCC.exe'
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = @(
+              'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+              'C:\Program Files\Inno Setup 6\ISCC.exe'
+            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) { throw "ISCC.exe not found" }
+
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          & $iscc "/DMyAppVersion=$ver" "/DMyAppTag=$tag" "installer\gonavo.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+
+          $setupName = "Gonavo-Setup-$tag-x64.exe"
+          $setupPath = Join-Path "dist" $setupName
+          if (-not (Test-Path $setupPath)) { throw "Expected installer not found: $setupPath" }
+
+          $portableStage = Join-Path $env:RUNNER_TEMP "gonavo-portable-$tag"
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $portableStage
+          New-Item -ItemType Directory -Force -Path $portableStage | Out-Null
+          Copy-Item "target\release\gonavo-launcher.exe" (Join-Path $portableStage "Gonavo.exe")
+          New-Item -ItemType File -Force -Path (Join-Path $portableStage "gonavo.portable") | Out-Null
+          Copy-Item "installer\README-Portable.txt" (Join-Path $portableStage "README.txt")
+          Copy-Item "LICENSE" (Join-Path $portableStage "LICENSE")
+
+          $portableName = "Gonavo-Portable-$tag-x64.zip"
+          $portablePath = Join-Path "dist" $portableName
+          Compress-Archive -Path "$portableStage\*" -DestinationPath $portablePath -Force
+
+          $setupHash = (Get-FileHash $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $portableHash = (Get-FileHash $portablePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          @(
+            "$setupHash  $setupName",
+            "$portableHash  $portableName"
+          ) | Out-File -FilePath "dist\SHA256SUMS.txt" -Encoding ascii
+
           "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append
-          "RELEASE_ZIP=$zip" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "RELEASE_SETUP=$setupPath" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "RELEASE_PORTABLE=$portablePath" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - name: Publish GitHub Release
         shell: pwsh
@@ -58,7 +91,7 @@ jobs:
         run: |
           $exists = gh release view $env:RELEASE_TAG 2>$null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $env:RELEASE_TAG $env:RELEASE_ZIP SHA256SUMS.txt --clobber
+            gh release upload $env:RELEASE_TAG $env:RELEASE_SETUP $env:RELEASE_PORTABLE dist\SHA256SUMS.txt --clobber
           } else {
-            gh release create $env:RELEASE_TAG $env:RELEASE_ZIP SHA256SUMS.txt --title "Gonavo $env:RELEASE_TAG" --generate-notes
+            gh release create $env:RELEASE_TAG $env:RELEASE_SETUP $env:RELEASE_PORTABLE dist\SHA256SUMS.txt --title "Gonavo $env:RELEASE_TAG" --generate-notes
           }

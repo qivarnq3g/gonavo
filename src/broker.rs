@@ -280,6 +280,92 @@ pub fn query(query: &str) -> io::Result<Vec<PathBuf>> {
     decode_paths(&response)
 }
 
+#[derive(Default)]
+pub struct LocalIndex {
+    mask: u32,
+    drives: Vec<Drive>,
+}
+
+impl LocalIndex {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn query(&mut self, query: &str) -> io::Result<Vec<PathBuf>> {
+        if !valid_query(query) {
+            return Err(invalid_request());
+        }
+        let current = fixed_drives();
+        if current != self.mask || self.drives.is_empty() {
+            self.mask = current;
+            sync_drives(&mut self.drives, self.mask, false);
+        }
+        if self.drives.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "No accessible NTFS drives",
+            ));
+        }
+        let mut paths = Vec::new();
+        for drive in self.drives.iter_mut() {
+            if refresh(drive).is_err() {
+                continue;
+            }
+            let Some((catalog, index)) = drive.state.as_ref() else {
+                continue;
+            };
+            let prefix = format!("{}\\", drive.name());
+            append_local_paths(
+                catalog,
+                &index.ranked_ids(catalog, query, RESULT_LIMIT * 2),
+                &prefix,
+                &mut paths,
+            );
+        }
+        if paths.is_empty() {
+            for drive in self.drives.iter() {
+                let Some((catalog, index)) = drive.state.as_ref() else {
+                    continue;
+                };
+                let prefix = format!("{}\\", drive.name());
+                append_local_paths(
+                    catalog,
+                    &index.fuzzy_ids(catalog, query, RESULT_LIMIT * 2),
+                    &prefix,
+                    &mut paths,
+                );
+            }
+        }
+        Ok(paths)
+    }
+}
+
+fn append_local_paths(
+    catalog: &Catalog,
+    slots: &[crate::catalog::Slot],
+    prefix: &str,
+    out: &mut Vec<PathBuf>,
+) {
+    let mut returned = 0;
+    for &slot in slots {
+        let Some(components) = catalog.path_components(slot) else {
+            continue;
+        };
+        let mut path: Vec<u16> = prefix.encode_utf16().collect();
+        for (position, component) in components.iter().enumerate() {
+            if position > 0 {
+                path.push(u16::from(b'\\'));
+            }
+            path.extend_from_slice(&component.name);
+        }
+        out.push(PathBuf::from(OsString::from_wide(&path)));
+        returned += 1;
+        if returned == RESULT_LIMIT {
+            break;
+        }
+    }
+}
+
 fn decode_paths(mut response: &[u8]) -> io::Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     while !response.is_empty() {

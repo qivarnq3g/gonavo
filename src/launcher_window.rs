@@ -636,6 +636,7 @@ fn run_window(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
             return;
         }
         unsafe { PostMessageW(handle as HWND, WORK_DONE, 0, 0) };
+        let mut local_index: Option<broker::LocalIndex> = None;
         while let Ok(job) = work.recv() {
             let job = work.try_iter().last().unwrap_or(job);
             if job.recent {
@@ -649,8 +650,16 @@ fn run_window(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
                 continue;
             }
             let start = Instant::now();
-            let response = broker::query(&job.query)
-                .map(|paths| paths.into_iter().filter_map(launcher::from_path).collect());
+            let raw = match broker::query(&job.query) {
+                Ok(paths) => Ok(paths),
+                Err(error) if crate::pipe::process_elevated().unwrap_or(false) => local_index
+                    .get_or_insert_with(broker::LocalIndex::new)
+                    .query(&job.query)
+                    .or(Err(error)),
+                Err(error) => Err(error),
+            };
+            let response =
+                raw.map(|paths| paths.into_iter().filter_map(launcher::from_path).collect());
             if updates
                 .send(Update::Results(job, start.elapsed(), response))
                 .is_err()

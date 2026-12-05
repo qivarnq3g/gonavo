@@ -911,6 +911,12 @@ impl Window {
         );
         let (status, dot, note) = match self.service {
             Some(true) => (text.service_running, 0x34C759, ""),
+            _ if settings::is_portable() && crate::pipe::process_elevated().unwrap_or(false) => {
+                (text.service_portable_active, 0x34C759, "")
+            }
+            _ if settings::is_portable() => {
+                (text.service_portable, 0xFF9500, text.service_portable_note)
+            }
             Some(false) => (text.service_stopped, 0xFF9500, text.service_stopped_note),
             None => (text.service_missing, 0xFF3B30, text.service_missing_note),
         };
