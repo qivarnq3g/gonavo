@@ -1,0 +1,375 @@
+use crate::catalog::fold;
+use std::collections::HashSet;
+use std::env;
+use std::ffi::OsString;
+use std::fs;
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::ptr::null_mut;
+use std::sync::Arc;
+use std::time::SystemTime;
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+    CoTaskMemFree, CoUninitialize, IBindCtx, IPersistFile, STGM_READ,
+};
+use windows::Win32::UI::Shell::{
+    BHID_EnumItems, FOLDERID_AppsFolder, FOLDERID_Recent, IEnumShellItems, IShellItem, IShellLinkW,
+    KF_FLAG_DEFAULT, SHGetKnownFolderItem, SHGetKnownFolderPath, SIGDN, SIGDN_NORMALDISPLAY,
+    SIGDN_PARENTRELATIVEPARSING, ShellLink,
+};
+use windows::core::{Interface, PCWSTR};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_CONTROL, MOD_SHIFT, VK_SPACE};
+use windows_sys::Win32::UI::Shell::{ILGetSize, SHGetIDListFromObject};
+
+pub const DEFAULT_HOTKEY: &str = "Ctrl+Alt+Space";
+pub const MAX_RESULTS: usize = 20;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Application,
+    File,
+    Directory,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct Candidate {
+    pub name: String,
+    pub detail: String,
+    pub kind: Kind,
+    pub target: OsString,
+    pub shell_item: Option<Arc<[u8]>>,
+}
+
+pub struct Hotkey {
+    pub modifiers: u32,
+    pub key: u32,
+    pub label: String,
+}
+
+impl Hotkey {
+    pub fn parse(text: &str) -> Option<Self> {
+        let segments: Vec<_> = text.split('+').map(str::trim).collect();
+        let (key, modifiers) = segments.split_last()?;
+        let key = match key.to_ascii_uppercase().as_str() {
+            "SPACE" => u32::from(VK_SPACE),
+            ascii if ascii.len() == 1 && ascii.as_bytes()[0].is_ascii_alphanumeric() => {
+                u32::from(ascii.as_bytes()[0])
+            }
+            _ => return None,
+        };
+        let mut flags = 0;
+        for modifier in modifiers {
+            let flag = match modifier.to_ascii_lowercase().as_str() {
+                "ctrl" => MOD_CONTROL,
+                "alt" => MOD_ALT,
+                "shift" => MOD_SHIFT,
+                _ => return None,
+            };
+            if flags & flag != 0 {
+                return None;
+            }
+            flags |= flag;
+        }
+        if flags & (MOD_CONTROL | MOD_ALT) == 0 {
+            return None;
+        }
+        let mut names = Vec::new();
+        for (flag, name) in [
+            (MOD_CONTROL, "Ctrl"),
+            (MOD_ALT, "Alt"),
+            (MOD_SHIFT, "Shift"),
+        ] {
+            if flags & flag != 0 {
+                names.push(name.to_owned());
+            }
+        }
+        if key == u32::from(VK_SPACE) {
+            names.push("Space".to_owned());
+        } else {
+            names.push(char::from_u32(key)?.to_string());
+        }
+        Some(Self {
+            modifiers: flags,
+            key,
+            label: names.join("+"),
+        })
+    }
+}
+
+pub fn applications() -> Vec<Candidate> {
+    let mut items = shell_applications().unwrap_or_default();
+    let mut seen: HashSet<_> = items.iter().map(|item| fold(&item.name)).collect();
+    for environment in ["APPDATA", "ProgramData"] {
+        if let Some(root) = env::var_os(environment) {
+            collect_shortcuts(
+                &PathBuf::from(root).join("Microsoft/Windows/Start Menu/Programs"),
+                &mut items,
+                &mut seen,
+            );
+        }
+    }
+    items
+}
+
+struct Apartment;
+
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
+}
+
+fn shell_applications() -> windows::core::Result<Vec<Candidate>> {
+    unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
+    let _apartment = Apartment;
+    let folder: IShellItem =
+        unsafe { SHGetKnownFolderItem(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None)? };
+    let enumerator: IEnumShellItems =
+        unsafe { folder.BindToHandler(None::<&IBindCtx>, &BHID_EnumItems)? };
+    let mut items = Vec::new();
+    let mut seen = HashSet::new();
+    loop {
+        let mut next = [None];
+        unsafe { enumerator.Next(&mut next, None)? };
+        let Some(item) = next[0].take() else { break };
+        if let (Some(name), Some(target), Some(pidl)) = (
+            display_name(&item, SIGDN_NORMALDISPLAY),
+            display_name(&item, SIGDN_PARENTRELATIVEPARSING),
+            item_id(&item),
+        ) && !name.trim().is_empty()
+            && seen.insert(fold(&name))
+        {
+            items.push(Candidate {
+                name,
+                detail: String::new(),
+                kind: Kind::Application,
+                target: OsString::from(target),
+                shell_item: Some(pidl),
+            });
+        }
+    }
+    Ok(items)
+}
+
+fn display_name(item: &IShellItem, format: SIGDN) -> Option<String> {
+    let name = unsafe { item.GetDisplayName(format).ok()? };
+    if name.is_null() {
+        return None;
+    }
+    let string = unsafe { name.to_string().ok() };
+    unsafe { CoTaskMemFree(Some(name.0.cast())) };
+    string
+}
+
+fn item_id(item: &IShellItem) -> Option<Arc<[u8]>> {
+    let mut pidl = null_mut();
+    if unsafe { SHGetIDListFromObject(item.as_raw(), &mut pidl) } < 0 || pidl.is_null() {
+        return None;
+    }
+    let size = unsafe { ILGetSize(pidl) } as usize;
+    let result =
+        (size > 2).then(|| unsafe { Arc::from(std::slice::from_raw_parts(pidl.cast(), size)) });
+    unsafe { CoTaskMemFree(Some(pidl.cast())) };
+    result
+}
+
+fn collect_shortcuts(root: &Path, items: &mut Vec<Candidate>, seen: &mut HashSet<String>) {
+    let mut pending = vec![root.to_owned()];
+    while let Some(directory) = pending.pop() {
+        let Ok(entries) = fs::read_dir(directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if file_type.is_dir() {
+                pending.push(path);
+            } else if file_type.is_file()
+                && path
+                    .extension()
+                    .and_then(|part| part.to_str())
+                    .is_some_and(|part| {
+                        part.eq_ignore_ascii_case("lnk") || part.eq_ignore_ascii_case("appref-ms")
+                    })
+                && let Some(name) = path.file_stem().and_then(|stem| stem.to_str())
+                && seen.insert(fold(name))
+            {
+                items.push(Candidate {
+                    name: name.to_owned(),
+                    detail: String::new(),
+                    kind: Kind::Application,
+                    target: path.into_os_string(),
+                    shell_item: None,
+                });
+            }
+        }
+    }
+}
+
+pub fn recent(limit: usize) -> Vec<Candidate> {
+    if unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_err() {
+        return Vec::new();
+    }
+    let _apartment = Apartment;
+    let Ok(folder) = (unsafe { SHGetKnownFolderPath(&FOLDERID_Recent, KF_FLAG_DEFAULT, None) })
+    else {
+        return Vec::new();
+    };
+    let root = unsafe { folder.to_string() }.ok();
+    unsafe { CoTaskMemFree(Some(folder.0.cast())) };
+    let Some(root) = root else {
+        return Vec::new();
+    };
+    let mut links: Vec<(SystemTime, PathBuf)> = fs::read_dir(&root)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter(|entry| {
+                    Path::new(&entry.file_name())
+                        .extension()
+                        .is_some_and(|part| part.eq_ignore_ascii_case("lnk"))
+                })
+                .map(|entry| {
+                    let modified = entry
+                        .metadata()
+                        .and_then(|metadata| metadata.modified())
+                        .unwrap_or(SystemTime::UNIX_EPOCH);
+                    (modified, entry.path())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    links.sort_by_key(|link| std::cmp::Reverse(link.0));
+    let Ok(link) =
+        (unsafe { CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER) })
+    else {
+        return Vec::new();
+    };
+    let Ok(file) = link.cast::<IPersistFile>() else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    let mut seen = HashSet::new();
+    for (_, path) in links {
+        if items.len() >= limit {
+            break;
+        }
+        let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        if unsafe { file.Load(PCWSTR(name.as_ptr()), STGM_READ) }.is_err() {
+            continue;
+        }
+        let mut target = [0u16; 1024];
+        if unsafe { link.GetPath(&mut target, null_mut(), 0) }.is_err() || target[0] == 0 {
+            continue;
+        }
+        let end = target
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(target.len());
+        let target = PathBuf::from(String::from_utf16_lossy(&target[..end]));
+        if target.as_os_str().to_string_lossy().starts_with(r"\\")
+            || !seen.insert(fold(&target.to_string_lossy()))
+            || fs::symlink_metadata(&target).is_err()
+        {
+            continue;
+        }
+        if let Some(item) = from_path(target) {
+            items.push(item);
+        }
+    }
+    items
+}
+
+pub fn from_path(path: PathBuf) -> Option<Candidate> {
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    let kind = if path.is_dir() {
+        Kind::Directory
+    } else {
+        Kind::File
+    };
+    let detail = path.parent()?.display().to_string();
+    Some(Candidate {
+        name,
+        detail,
+        kind,
+        target: path.into_os_string(),
+        shell_item: None,
+    })
+}
+
+pub fn ranked<'a>(query: &str, items: impl IntoIterator<Item = &'a Candidate>) -> Vec<Candidate> {
+    let normalized = fold(query.trim());
+    if normalized.trim().is_empty() {
+        return Vec::new();
+    }
+    let mut matches: Vec<_> = items
+        .into_iter()
+        .filter_map(|item| {
+            let name = fold(&item.name);
+            let quality = if name == normalized {
+                0
+            } else if name.starts_with(&normalized) {
+                1
+            } else if name.contains(&normalized) {
+                2
+            } else if normalized
+                .split_whitespace()
+                .all(|word| name.contains(word))
+            {
+                3
+            } else {
+                return None;
+            };
+            Some((quality, item.kind != Kind::Application, name, item))
+        })
+        .collect();
+    matches.sort_by(|a, b| (&a.0, &a.1, &a.2, &a.3.target).cmp(&(&b.0, &b.1, &b.2, &b.3.target)));
+    let mut seen = HashSet::new();
+    matches
+        .into_iter()
+        .filter_map(|(_, _, _, item)| seen.insert(&item.target).then_some(item))
+        .take(MAX_RESULTS)
+        .cloned()
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(name: &str, kind: Kind, target: &str) -> Candidate {
+        Candidate {
+            name: name.to_owned(),
+            detail: String::new(),
+            kind,
+            target: OsString::from(target),
+            shell_item: None,
+        }
+    }
+
+    #[test]
+    fn exact_name_wins_and_application_wins_equal_match() {
+        let shortcut = item("Đồ án", Kind::Application, "shortcut");
+        let folder = item("Đồ án", Kind::Directory, "folder");
+        let prefix = item("Đồ án tốt nghiệp", Kind::Directory, "prefix");
+        let matches = ranked("DO AN", [&prefix, &folder, &shortcut]);
+        let targets: Vec<_> = matches
+            .iter()
+            .map(|item| item.target.to_string_lossy())
+            .collect();
+        assert_eq!(targets, ["shortcut", "folder", "prefix"]);
+    }
+
+    #[test]
+    fn parses_hotkey_and_rejects_ambiguous_or_unmodified_keys() {
+        assert_eq!(
+            Hotkey::parse("alt+ ctrl +space").unwrap().label,
+            DEFAULT_HOTKEY
+        );
+        assert!(Hotkey::parse("Ctrl+Ctrl+X").is_none());
+        assert!(Hotkey::parse("Shift+X").is_none());
+        assert!(Hotkey::parse("Win+F12").is_none());
+    }
+}

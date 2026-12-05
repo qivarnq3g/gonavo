@@ -1,0 +1,858 @@
+use memchr::memmem::Finder;
+use std::ffi::OsString;
+use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::os::windows::ffi::OsStringExt;
+use std::path::PathBuf;
+use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+
+const MAGIC: &[u8; 8] = b"GONAVO01";
+const MFT_RECORD_MASK: u64 = (1 << 48) - 1;
+const MAX_RECORDS: usize = 1 << 32;
+pub const FILE_CREATE: u32 = 0x100;
+pub const FILE_DELETE: u32 = 0x200;
+pub const RENAME_OLD_NAME: u32 = 0x1000;
+pub const RENAME_NEW_NAME: u32 = 0x2000;
+pub const CHANGE_REASONS: u32 = FILE_CREATE | FILE_DELETE | RENAME_OLD_NAME | RENAME_NEW_NAME;
+
+pub struct Record {
+    pub id: u64,
+    pub parent: u64,
+    pub reason: u32,
+    pub directory: bool,
+    pub name: Vec<u16>,
+}
+
+struct Entry {
+    id: u64,
+    parent: u64,
+    start: u32,
+    length: u16,
+    directory: bool,
+}
+
+const FREE: u64 = 0;
+const DELTA_LIMIT: usize = 32_768;
+
+pub struct Catalog {
+    pub journal_id: u64,
+    pub cursor: i64,
+    entries: Vec<Entry>,
+    slots: Vec<u32>,
+    names: Vec<u8>,
+    free: Vec<u32>,
+    dirty: Vec<u64>,
+    changed: Vec<u32>,
+}
+
+pub struct Matches {
+    pub total: usize,
+    pub paths: Vec<PathBuf>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Slot(u32);
+
+pub struct SearchIndex {
+    names: Vec<u8>,
+    ends: Vec<u32>,
+    slots: Vec<u32>,
+    delta_names: Vec<u8>,
+    delta: Vec<(u32, u32, u32)>,
+}
+
+pub struct Component {
+    pub id: u64,
+    pub name: Vec<u16>,
+    pub directory: bool,
+}
+
+pub fn fold(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    text.nfd()
+        .filter(|ch| !is_combining_mark(*ch))
+        .flat_map(char::to_lowercase)
+        .map(|ch| if ch == 'đ' { 'd' } else { ch })
+        .collect()
+}
+
+fn fold_into(name: &[u8], output: &mut Vec<u8>) {
+    if name.is_ascii() {
+        output.extend(name.iter().map(u8::to_ascii_lowercase));
+    } else if let Ok(text) = std::str::from_utf8(name) {
+        output.extend_from_slice(fold(text).as_bytes());
+    } else {
+        output.extend_from_slice(fold(&String::from_utf16_lossy(&decode(name))).as_bytes());
+    }
+}
+
+fn encode(units: &[u16], output: &mut Vec<u8>) {
+    for unit in char::decode_utf16(units.iter().copied()) {
+        let point = match unit {
+            Ok(ch) => u32::from(ch),
+            Err(error) => u32::from(error.unpaired_surrogate()),
+        };
+        if point < 0x80 {
+            output.push(point as u8);
+        } else if point < 0x800 {
+            output.extend_from_slice(&[0xC0 | (point >> 6) as u8, 0x80 | (point & 0x3F) as u8]);
+        } else if point < 0x10000 {
+            output.extend_from_slice(&[
+                0xE0 | (point >> 12) as u8,
+                0x80 | ((point >> 6) & 0x3F) as u8,
+                0x80 | (point & 0x3F) as u8,
+            ]);
+        } else {
+            output.extend_from_slice(&[
+                0xF0 | (point >> 18) as u8,
+                0x80 | ((point >> 12) & 0x3F) as u8,
+                0x80 | ((point >> 6) & 0x3F) as u8,
+                0x80 | (point & 0x3F) as u8,
+            ]);
+        }
+    }
+}
+
+fn decode(bytes: &[u8]) -> Vec<u16> {
+    let mut units = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let lead = bytes[index];
+        let (length, initial) = match lead {
+            0x00..=0x7F => (1, u32::from(lead)),
+            0xC0..=0xDF => (2, u32::from(lead & 0x1F)),
+            0xE0..=0xEF => (3, u32::from(lead & 0x0F)),
+            _ => (4, u32::from(lead & 0x07)),
+        };
+        let point = bytes[index + 1..index + length]
+            .iter()
+            .fold(initial, |point, byte| point << 6 | u32::from(byte & 0x3F));
+        if point >= 0x10000 {
+            let offset = point - 0x10000;
+            units.push(0xD800 | (offset >> 10) as u16);
+            units.push(0xDC00 | (offset & 0x3FF) as u16);
+        } else {
+            units.push(point as u16);
+        }
+        index += length;
+    }
+    units
+}
+
+fn is_root(id: u64) -> bool {
+    id & MFT_RECORD_MASK == 5
+}
+
+pub fn is_indexable(id: u64) -> bool {
+    id & MFT_RECORD_MASK >= 16
+}
+
+fn record_number(id: u64) -> Option<usize> {
+    usize::try_from(id & MFT_RECORD_MASK)
+        .ok()
+        .filter(|&record| record < MAX_RECORDS)
+}
+
+impl Catalog {
+    pub fn new(journal_id: u64, cursor: i64) -> Self {
+        Self {
+            journal_id,
+            cursor,
+            entries: Vec::new(),
+            slots: Vec::new(),
+            names: Vec::new(),
+            free: Vec::new(),
+            dirty: Vec::new(),
+            changed: Vec::new(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len() - self.free.len()
+    }
+
+    fn position(&self, id: u64) -> Option<usize> {
+        let slot = *self.slots.get(record_number(id)?)?;
+        let position = slot.checked_sub(1)? as usize;
+        (self.entries[position].id == id).then_some(position)
+    }
+
+    fn name(&self, entry: &Entry) -> &[u8] {
+        &self.names[entry.start as usize..entry.start as usize + usize::from(entry.length)]
+    }
+
+    fn is_dirty(&self, position: usize) -> bool {
+        self.dirty
+            .get(position / 64)
+            .is_some_and(|word| word >> (position % 64) & 1 != 0)
+    }
+
+    fn mark(&mut self, position: usize) {
+        if self.dirty.len() <= position / 64 {
+            self.dirty.resize(position / 64 + 1, 0);
+        }
+        let word = &mut self.dirty[position / 64];
+        if *word >> (position % 64) & 1 == 0 {
+            *word |= 1 << (position % 64);
+            self.changed.push(position as u32);
+        }
+    }
+
+    pub fn insert(&mut self, record: Record) {
+        if !is_indexable(record.id) {
+            return;
+        }
+        let Some(number) = record_number(record.id) else {
+            return;
+        };
+        let start = self.names.len();
+        encode(&record.name, &mut self.names);
+        let entry = Entry {
+            id: record.id,
+            parent: record.parent,
+            start: start as u32,
+            length: (self.names.len() - start) as u16,
+            directory: record.directory,
+        };
+        if number >= self.slots.len() {
+            self.slots.resize(number + 1, 0);
+        }
+        let position = match self.slots[number]
+            .checked_sub(1)
+            .or_else(|| self.free.pop())
+        {
+            Some(position) => {
+                self.entries[position as usize] = entry;
+                position as usize
+            }
+            None => {
+                self.entries.push(entry);
+                self.entries.len() - 1
+            }
+        };
+        self.slots[number] = position as u32 + 1;
+        self.mark(position);
+    }
+
+    fn remove(&mut self, id: u64) -> bool {
+        let Some(position) = self.position(id) else {
+            return false;
+        };
+        self.slots[record_number(id).unwrap()] = 0;
+        let entry = &mut self.entries[position];
+        entry.id = FREE;
+        entry.length = 0;
+        self.free.push(position as u32);
+        self.mark(position);
+        true
+    }
+
+    pub fn apply(&mut self, record: Record) -> bool {
+        if record.reason & FILE_DELETE != 0 {
+            self.remove(record.id)
+        } else if record.reason & RENAME_NEW_NAME != 0
+            || record.reason & (FILE_CREATE | RENAME_OLD_NAME) == FILE_CREATE
+        {
+            if self.position(record.id).is_some_and(|position| {
+                let entry = &self.entries[position];
+                let mut name = Vec::with_capacity(record.name.len());
+                encode(&record.name, &mut name);
+                entry.parent == record.parent
+                    && entry.directory == record.directory
+                    && self.name(entry) == name.as_slice()
+            }) {
+                return false;
+            }
+            self.insert(record);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn remove_unreachable(&mut self) {
+        const UNKNOWN: u8 = 0;
+        const REACHABLE: u8 = 1;
+        const UNREACHABLE: u8 = 2;
+        const VISITING: u8 = 3;
+        let mut state = vec![UNKNOWN; self.entries.len()];
+        let mut chain = Vec::new();
+        for position in 0..self.entries.len() {
+            if !self.entries[position].directory
+                || self.entries[position].id == FREE
+                || state[position] != UNKNOWN
+            {
+                continue;
+            }
+            let mut current = position;
+            let valid = loop {
+                match state[current] {
+                    REACHABLE => break true,
+                    UNREACHABLE | VISITING => break false,
+                    _ => {}
+                }
+                state[current] = VISITING;
+                chain.push(current);
+                let parent = self.entries[current].parent;
+                if is_root(parent) {
+                    break true;
+                }
+                match self.position(parent) {
+                    Some(next) if self.entries[next].directory => current = next,
+                    _ => break false,
+                }
+            };
+            let mark = if valid { REACHABLE } else { UNREACHABLE };
+            for visited in chain.drain(..) {
+                state[visited] = mark;
+            }
+        }
+        let keep: Vec<bool> = self
+            .entries
+            .iter()
+            .map(|entry| {
+                entry.id != FREE
+                    && (is_root(entry.parent)
+                        || self
+                            .position(entry.parent)
+                            .is_some_and(|parent| state[parent] == REACHABLE))
+            })
+            .collect();
+        drop(state);
+        self.compact(&keep);
+    }
+
+    fn compact(&mut self, keep: &[bool]) {
+        let count = keep.iter().filter(|&&kept| kept).count();
+        let bytes = self
+            .entries
+            .iter()
+            .zip(keep)
+            .filter(|(_, kept)| **kept)
+            .map(|(entry, _)| usize::from(entry.length))
+            .sum();
+        let mut entries = Vec::with_capacity(count);
+        let mut names = Vec::with_capacity(bytes);
+        let mut highest = 0;
+        for (entry, _) in self.entries.iter().zip(keep).filter(|(_, kept)| **kept) {
+            let start = names.len() as u32;
+            names.extend_from_slice(self.name(entry));
+            highest = highest.max(record_number(entry.id).unwrap() + 1);
+            entries.push(Entry { start, ..*entry });
+        }
+        let mut slots = vec![0; highest];
+        for (position, entry) in entries.iter().enumerate() {
+            slots[record_number(entry.id).unwrap()] = position as u32 + 1;
+        }
+        self.entries = entries;
+        self.names = names;
+        self.slots = slots;
+        self.free = Vec::new();
+        self.dirty = Vec::new();
+        self.changed = Vec::new();
+    }
+
+    pub fn path_components(&self, slot: Slot) -> Option<Vec<Component>> {
+        let mut parts = Vec::new();
+        let mut position = slot.0 as usize;
+        loop {
+            let entry = self
+                .entries
+                .get(position)
+                .filter(|entry| entry.id != FREE)?;
+            if parts.len() > 4096 {
+                return None;
+            }
+            parts.push(Component {
+                id: entry.id,
+                name: decode(self.name(entry)),
+                directory: entry.directory,
+            });
+            if is_root(entry.parent) {
+                break;
+            }
+            position = self
+                .position(entry.parent)
+                .filter(|&parent| self.entries[parent].directory)?;
+        }
+        parts.reverse();
+        Some(parts)
+    }
+
+    fn resolves(&self, slot: Slot) -> bool {
+        let mut position = slot.0 as usize;
+        for _ in 0..4096 {
+            let Some(entry) = self.entries.get(position).filter(|entry| entry.id != FREE) else {
+                return false;
+            };
+            if is_root(entry.parent) {
+                return true;
+            }
+            match self.position(entry.parent) {
+                Some(parent) if self.entries[parent].directory => position = parent,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    pub fn path(&self, root: &str, slot: Slot) -> Option<PathBuf> {
+        let mut path = PathBuf::from(root);
+        for part in self.path_components(slot)? {
+            path.push(OsString::from_wide(&part.name));
+        }
+        Some(path)
+    }
+
+    pub fn counts(&self) -> (usize, usize) {
+        let directories = self
+            .entries
+            .iter()
+            .filter(|entry| entry.directory && entry.id != FREE)
+            .count();
+        (self.len() - directories, directories)
+    }
+
+    fn order(&self, left: (&[u8], u32), right: (&[u8], u32)) -> std::cmp::Ordering {
+        left.0.cmp(right.0).then_with(|| {
+            let (left, right) = (
+                &self.entries[left.1 as usize],
+                &self.entries[right.1 as usize],
+            );
+            decode(self.name(left))
+                .cmp(&decode(self.name(right)))
+                .then(left.id.cmp(&right.id))
+        })
+    }
+
+    fn folded(&self, positions: impl Iterator<Item = u32>) -> (Vec<u8>, Vec<(u32, u32, u32)>) {
+        let mut folded = Vec::new();
+        let mut rows = Vec::new();
+        for position in positions {
+            let entry = &self.entries[position as usize];
+            if entry.id == FREE {
+                continue;
+            }
+            let start = folded.len() as u32;
+            fold_into(self.name(entry), &mut folded);
+            rows.push((position, start, folded.len() as u32));
+        }
+        let text = |&(_, start, end): &(u32, u32, u32)| &folded[start as usize..end as usize];
+        rows.sort_unstable_by(|left, right| {
+            self.order((text(left), left.0), (text(right), right.0))
+        });
+        (folded, rows)
+    }
+
+    pub fn search_index(&mut self) -> SearchIndex {
+        self.dirty = Vec::new();
+        self.changed = Vec::new();
+        let (folded, rows) = self.folded(0..self.entries.len() as u32);
+        let mut names = Vec::with_capacity(folded.len() + rows.len());
+        let mut ends = Vec::with_capacity(rows.len());
+        let mut slots = Vec::with_capacity(rows.len());
+        for &(position, start, end) in &rows {
+            names.extend_from_slice(&folded[start as usize..end as usize]);
+            ends.push(names.len() as u32);
+            names.push(0);
+            slots.push(position);
+        }
+        SearchIndex {
+            names,
+            ends,
+            slots,
+            delta_names: Vec::new(),
+            delta: Vec::new(),
+        }
+    }
+
+    pub fn read(file: std::fs::File) -> io::Result<Self> {
+        let length = file.metadata()?.len();
+        let mut reader = BufReader::new(file);
+        let header = read_array::<32>(&mut reader)?;
+        let count = u64::from_le_bytes(header[24..32].try_into().unwrap());
+        if &header[..8] != MAGIC || count > length.saturating_sub(32) / 21 {
+            return Err(invalid_data());
+        }
+        let record_limit = (count as usize).saturating_mul(16).max(1 << 22);
+        let journal_id = u64::from_le_bytes(header[8..16].try_into().unwrap());
+        let cursor = i64::from_le_bytes(header[16..24].try_into().unwrap());
+        let mut catalog = Self::new(journal_id, cursor);
+        catalog
+            .entries
+            .try_reserve(count as usize)
+            .map_err(io::Error::other)?;
+        for _ in 0..count {
+            let record = read_array::<19>(&mut reader)?;
+            let name_length = u16::from_le_bytes(record[17..19].try_into().unwrap());
+            if name_length == 0 || name_length > 255 || record[16] > 1 {
+                return Err(invalid_data());
+            }
+            let mut bytes = [0; 510];
+            reader.read_exact(&mut bytes[..usize::from(name_length) * 2])?;
+            let name = bytes[..usize::from(name_length) * 2]
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes(pair.try_into().unwrap()))
+                .collect::<Vec<_>>();
+            validate_name(&name)?;
+            let id = u64::from_le_bytes(record[..8].try_into().unwrap());
+            let number = record_number(id)
+                .filter(|&number| number < record_limit)
+                .ok_or_else(invalid_data)?;
+            if !is_indexable(id) || catalog.slots.get(number).is_some_and(|&slot| slot != 0) {
+                return Err(invalid_data());
+            }
+            catalog.insert(Record {
+                id,
+                parent: u64::from_le_bytes(record[8..16].try_into().unwrap()),
+                reason: 0,
+                directory: record[16] != 0,
+                name,
+            });
+        }
+        if reader.read(&mut [0; 1])? != 0 {
+            return Err(invalid_data());
+        }
+        Ok(catalog)
+    }
+
+    pub fn write(&self, file: &std::fs::File) -> io::Result<()> {
+        let mut writer = BufWriter::new(file);
+        writer.write_all(MAGIC)?;
+        writer.write_all(&self.journal_id.to_le_bytes())?;
+        writer.write_all(&self.cursor.to_le_bytes())?;
+        writer.write_all(&(self.len() as u64).to_le_bytes())?;
+        for entry in self.entries.iter().filter(|entry| entry.id != FREE) {
+            let name = decode(self.name(entry));
+            writer.write_all(&entry.id.to_le_bytes())?;
+            writer.write_all(&entry.parent.to_le_bytes())?;
+            writer.write_all(&[u8::from(entry.directory)])?;
+            writer.write_all(&(name.len() as u16).to_le_bytes())?;
+            for unit in &name {
+                writer.write_all(&unit.to_le_bytes())?;
+            }
+        }
+        writer.flush()?;
+        file.sync_all()
+    }
+}
+
+impl SearchIndex {
+    pub fn update(&mut self, catalog: &mut Catalog) {
+        if catalog.changed.len() > DELTA_LIMIT.max(self.slots.len() / 32) {
+            catalog.remove_unreachable();
+            *self = catalog.search_index();
+        } else {
+            (self.delta_names, self.delta) = catalog.folded(catalog.changed.iter().copied());
+        }
+    }
+
+    pub fn matching_ids<'a>(
+        &'a self,
+        catalog: &'a Catalog,
+        query: &str,
+    ) -> impl Iterator<Item = Slot> + 'a {
+        let query = fold(query);
+        let finder = Finder::new(query.as_bytes()).into_owned();
+        let blocked = query.as_bytes().contains(&0);
+        let delta: Vec<(&[u8], u32)> = self
+            .delta
+            .iter()
+            .map(|&(slot, start, end)| (&self.delta_names[start as usize..end as usize], slot))
+            .filter(|(name, _)| !blocked && finder.find(name).is_some())
+            .collect();
+        let main = Scan {
+            index: self,
+            finder,
+            position: if blocked { self.names.len() } else { 0 },
+            row: 0,
+        }
+        .filter(|&(_, slot)| !catalog.is_dirty(slot as usize));
+        Merge {
+            catalog,
+            main: main.peekable(),
+            delta: delta.into_iter().peekable(),
+        }
+    }
+
+    pub fn search(&self, catalog: &Catalog, root: &str, query: &str, limit: usize) -> Matches {
+        let mut matches = Matches {
+            total: 0,
+            paths: Vec::new(),
+        };
+        for slot in self.matching_ids(catalog, query) {
+            if matches.paths.len() < limit {
+                let Some(path) = catalog.path(root, slot) else {
+                    continue;
+                };
+                matches.paths.push(path);
+            } else if !catalog.resolves(slot) {
+                continue;
+            }
+            matches.total += 1;
+        }
+        matches
+    }
+}
+
+struct Scan<'a> {
+    index: &'a SearchIndex,
+    finder: Finder<'static>,
+    position: usize,
+    row: usize,
+}
+
+impl<'a> Iterator for Scan<'a> {
+    type Item = (&'a [u8], u32);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let names = &self.index.names;
+        let ends = &self.index.ends;
+        if self.position >= names.len() {
+            return None;
+        }
+        let found = self.position + self.finder.find(&names[self.position..])?;
+        let mut row = self.row;
+        let mut step = 0;
+        while ends[row] as usize <= found {
+            row += 1;
+            step += 1;
+            if step == 8 {
+                row += ends[row..].partition_point(|&end| end as usize <= found);
+                break;
+            }
+        }
+        let start = if row == 0 {
+            0
+        } else {
+            ends[row - 1] as usize + 1
+        };
+        let end = ends[row] as usize;
+        self.row = row + 1;
+        self.position = end + 1;
+        Some((&names[start..end], self.index.slots[row]))
+    }
+}
+
+struct Merge<'a, M: Iterator<Item = (&'a [u8], u32)>> {
+    catalog: &'a Catalog,
+    main: std::iter::Peekable<M>,
+    delta: std::iter::Peekable<std::vec::IntoIter<(&'a [u8], u32)>>,
+}
+
+impl<'a, M: Iterator<Item = (&'a [u8], u32)>> Iterator for Merge<'a, M> {
+    type Item = Slot;
+
+    fn next(&mut self) -> Option<Slot> {
+        let take_delta = match (self.main.peek(), self.delta.peek()) {
+            (None, None) => return None,
+            (Some(_), None) => false,
+            (None, Some(_)) => true,
+            (Some(&main), Some(&delta)) => self.catalog.order(delta, main).is_lt(),
+        };
+        let next = if take_delta {
+            self.delta.next()
+        } else {
+            self.main.next()
+        };
+        next.map(|(_, slot)| Slot(slot))
+    }
+}
+
+fn read_array<const SIZE: usize>(reader: &mut impl Read) -> io::Result<[u8; SIZE]> {
+    let mut bytes = [0; SIZE];
+    reader.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+pub fn invalid_data() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "Dữ liệu chỉ mục hoặc nhật ký không hợp lệ",
+    )
+}
+
+pub fn validate_name(name: &[u16]) -> io::Result<()> {
+    if name.is_empty()
+        || name.len() > 255
+        || name == [46]
+        || name == [46, 46]
+        || name.iter().any(|unit| matches!(unit, 0 | 47 | 58 | 92))
+    {
+        return Err(invalid_data());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(id: u64, parent: u64, directory: bool, name: &str, reason: u32) -> Record {
+        Record {
+            id,
+            parent,
+            reason,
+            directory,
+            name: name.encode_utf16().collect(),
+        }
+    }
+
+    #[test]
+    fn limits_returned_paths_but_counts_all_accent_insensitive_matches() {
+        let mut catalog = Catalog::new(1, 0);
+        catalog.insert(record(21, 5, false, "Đồ đạc.txt", 0));
+        catalog.insert(record(22, 5, false, "a-do.txt", 0));
+        catalog.insert(record(23, 5, false, "z-do.txt", 0));
+        catalog.insert(record(24, 5, true, "elsewhere", 0));
+
+        let matches = full(&mut catalog, "D:\\", "ĐỒ", 2);
+
+        assert_eq!(matches.total, 3);
+        assert_eq!(
+            matches.paths,
+            [
+                PathBuf::from(r"D:\a-do.txt"),
+                PathBuf::from(r"D:\Đồ đạc.txt")
+            ]
+        );
+    }
+
+    #[test]
+    fn resolves_children_after_renaming_a_parent_and_removing_a_file() {
+        let mut catalog = Catalog::new(1, 0);
+        catalog.insert(record(21, 5, true, "first", 0));
+        catalog.insert(record(22, 21, false, "file.txt", 0));
+        catalog.apply(record(21, 5, true, "first", RENAME_OLD_NAME));
+        catalog.apply(record(21, 5, true, "second", RENAME_NEW_NAME));
+        let renamed = full(&mut catalog, "D:\\", "file", 20);
+        assert_eq!(renamed.paths, [PathBuf::from(r"D:\second\file.txt")]);
+
+        catalog.apply(record(22, 5, false, "file.txt", RENAME_NEW_NAME));
+        let moved = full(&mut catalog, "D:\\", "file", 20);
+        assert_eq!(moved.paths, [PathBuf::from(r"D:\file.txt")]);
+
+        catalog.apply(record(22, 5, false, "file.txt", FILE_DELETE));
+        assert_eq!(full(&mut catalog, "D:\\", "file", 20).total, 0);
+    }
+
+    #[test]
+    fn keeps_names_with_unpaired_surrogates_and_supplementary_characters() {
+        let names: [&[u16]; 3] = [&[0xD800, 0x61], &[0x61, 0xDC00], &[0xD83D, 0xDE00, 0xE9]];
+        for name in names {
+            let mut bytes = Vec::new();
+            encode(name, &mut bytes);
+            assert_eq!(decode(&bytes), name);
+        }
+    }
+
+    #[test]
+    fn orders_equal_folded_names_by_original_utf16_units() {
+        let mut catalog = Catalog::new(1, 0);
+        catalog.insert(record(21, 5, false, "x\u{FF21}", 0));
+        catalog.insert(record(22, 5, false, "x\u{1F600}", 0));
+        catalog.insert(record(23, 5, false, "X\u{FF21}", 0));
+        let index = catalog.search_index();
+        let ids: Vec<u64> = index
+            .matching_ids(&catalog, "x")
+            .map(|slot| catalog.path_components(slot).unwrap()[0].id)
+            .collect();
+        assert_eq!(ids, [23, 21, 22]);
+    }
+
+    #[test]
+    fn replaces_a_reused_record_and_drops_orphans() {
+        let mut catalog = Catalog::new(1, 0);
+        let reused = (1 << 48) | 22;
+        catalog.insert(record(21, 5, true, "folder", 0));
+        catalog.insert(record(22, 21, false, "old.txt", 0));
+        catalog.insert(record(23, 99, false, "orphan.txt", 0));
+        catalog.insert(record(24, 23, true, "loop", 0));
+        catalog.insert(record(reused, 21, false, "new.txt", 0));
+        assert!(!catalog.apply(record(22, 21, false, "old.txt", FILE_DELETE)));
+        catalog.remove_unreachable();
+        assert_eq!(catalog.counts(), (1, 1));
+        let found = full(&mut catalog, "D:\\", "txt", 20);
+        assert_eq!(found.paths, [PathBuf::from(r"D:\folder\new.txt")]);
+    }
+
+    #[test]
+    fn writes_and_reads_the_same_catalog() {
+        let mut catalog = Catalog::new(7, 42);
+        catalog.insert(record(21, 5, true, "Thư mục", 0));
+        catalog.insert(record(22, 21, false, "Đồ án.docx", 0));
+        let path = std::env::temp_dir().join(format!("gonavo-catalog-{}.bin", std::process::id()));
+        catalog
+            .write(&std::fs::File::create(&path).unwrap())
+            .unwrap();
+        let mut loaded = Catalog::read(std::fs::File::open(&path).unwrap()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            (loaded.journal_id, loaded.cursor, loaded.counts()),
+            (7, 42, (1, 1))
+        );
+        let index = loaded.search_index();
+        let found = index.search(&loaded, "D:\\", "do an", 20);
+        assert_eq!(found.paths, [PathBuf::from(r"D:\Thư mục\Đồ án.docx")]);
+    }
+
+    fn full(catalog: &mut Catalog, root: &str, query: &str, limit: usize) -> Matches {
+        let index = catalog.search_index();
+        index.search(catalog, root, query, limit)
+    }
+
+    #[test]
+    fn incremental_updates_match_a_full_rebuild() {
+        let mut catalog = Catalog::new(1, 0);
+        catalog.insert(record(21, 5, true, "Dự án", 0));
+        for id in 22..60 {
+            catalog.insert(record(id, 21, false, &format!("tệp {id}.txt"), 0));
+        }
+        let mut index = catalog.search_index();
+        catalog.apply(record(22, 21, false, "tệp 22.txt", FILE_DELETE));
+        catalog.apply(record(23, 5, false, "Ảnh tệp.png", RENAME_NEW_NAME));
+        catalog.apply(record(70, 21, false, "aa tệp mới.txt", FILE_CREATE));
+        catalog.apply(record(71, 21, false, "zz tệp mới.txt", FILE_CREATE));
+        catalog.apply(record(21, 5, true, "Đổi tên", RENAME_NEW_NAME));
+        index.update(&mut catalog);
+        let incremental = index.search(&catalog, "D:\\", "tep", 100);
+        let rebuilt = full(&mut catalog, "D:\\", "tep", 100);
+        assert_eq!(incremental.total, 39);
+        assert_eq!(incremental.paths, rebuilt.paths);
+        assert_eq!(
+            incremental.paths[0],
+            PathBuf::from(r"D:\Đổi tên\aa tệp mới.txt")
+        );
+        assert!(
+            !incremental
+                .paths
+                .contains(&PathBuf::from(r"D:\Dự án\tệp 22.txt"))
+        );
+    }
+
+    #[test]
+    fn skips_entries_whose_parent_was_removed_before_a_rebuild() {
+        let mut catalog = Catalog::new(1, 0);
+        catalog.insert(record(21, 5, true, "folder", 0));
+        catalog.insert(record(22, 21, false, "inside.txt", 0));
+        let mut index = catalog.search_index();
+        catalog.apply(record(21, 5, true, "folder", FILE_DELETE));
+        index.update(&mut catalog);
+        assert_eq!(index.search(&catalog, "D:\\", "inside", 20).total, 0);
+    }
+
+    #[test]
+    fn finds_names_at_row_boundaries_without_crossing_them() {
+        let mut catalog = Catalog::new(1, 0);
+        catalog.insert(record(21, 5, false, "ab", 0));
+        catalog.insert(record(22, 5, false, "cd", 0));
+        catalog.insert(record(23, 5, false, "abcd", 0));
+        assert_eq!(
+            full(&mut catalog, "D:\\", "bc", 20).paths,
+            [PathBuf::from(r"D:\abcd")]
+        );
+        assert_eq!(full(&mut catalog, "D:\\", "d", 20).total, 2);
+        assert_eq!(full(&mut catalog, "D:\\", "a", 20).total, 2);
+    }
+}

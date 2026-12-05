@@ -1,0 +1,12 @@
+/target/
+/dist/
+.env
+.env.*
+!.env.example
+/secrets/
+*.key
+*.pem
+*.pfx
+Thumbs.db
+Desktop.ini
+.DS_Store

@@ -1,0 +1,2855 @@
+use crate::broker;
+use crate::catalog::fold;
+use crate::glass::{Scene, Shape};
+use crate::icons::{self, Image, Request, Source};
+use crate::launcher::{self, Candidate, Hotkey, Kind};
+use crate::pipe::{Endpoint, wide};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
+use std::mem::{ManuallyDrop, size_of};
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
+use std::ptr::{null, null_mut};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+use std::time::{Duration, Instant};
+use unicode_normalization::UnicodeNormalization;
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW,
+    D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_NONE,
+    D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_NONE,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_LINE_JOIN_ROUND,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, ID2D1Bitmap1, ID2D1Brush, ID2D1DeviceContext, ID2D1Factory,
+    ID2D1GradientStopCollection, ID2D1LinearGradientBrush, ID2D1RenderTarget, ID2D1SolidColorBrush,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+    DWRITE_HIT_TEST_METRICS, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TRIMMING,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory,
+    IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat, IDWriteTextLayout,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+    CoUninitialize,
+};
+use windows::Win32::System::Variant::{
+    VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BSTR, VariantClear,
+};
+use windows::Win32::UI::Shell::{
+    AO_NONE, ApplicationActivationManager, IApplicationActivationManager, IShellDispatch, Shell,
+};
+use windows::core::{BOOL, BSTR, Interface, PCWSTR};
+use windows_numerics::Vector2;
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+use windows_sys::Win32::UI::Controls::{EM_GETSEL, EM_SETLIMITTEXT, EM_SETSEL};
+use windows_sys::Win32::UI::HiDpi::*;
+use windows_sys::Win32::UI::Input::Ime::*;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::Shell::{
+    SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, ShellExecuteExW, ShellExecuteW,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+const EDIT_ID: i32 = 1001;
+const ID_HOTKEY: i32 = 1;
+const SEARCH_STATUS_TIMER: usize = 2;
+const CARET_TIMER: usize = 3;
+const FRAME_TIMER: usize = 4;
+const CLIPBOARD_TIMER: usize = 5;
+const WORK_DONE: u32 = WM_APP + 1;
+const ICON_DONE: u32 = WM_APP + 2;
+const USE_HOST_BACKDROP: u32 = 17;
+const EDIT_OFFSET: i32 = -32_000;
+const WIDTH: f32 = 520.0;
+const BAR: f32 = 85.0;
+const GAP: f32 = 11.0;
+const PANEL_TOP: f32 = BAR + GAP;
+const LIST_MAX: f32 = 470.0;
+const HEIGHT: f32 = BAR + 1.0 + GAP + LIST_MAX;
+const LIST_PAD_TOP: f32 = 7.5;
+const LIST_PAD_BOTTOM: f32 = 6.0;
+const ROW: f32 = 63.5;
+const PAD: f32 = 12.0;
+const PANEL_RADIUS: f32 = 30.0;
+const FIELD_X: f32 = 38.0;
+const FIELD_SIZE: f32 = 22.0;
+const CARET_HALF: f32 = 16.0;
+const ICON: f32 = 36.0;
+const CHIP_CENTER: f32 = PANEL_TOP + 33.0;
+const CHIP_HALF: f32 = 13.0;
+const EDGE_FADE: f32 = 26.0;
+const PANEL_FADE: f32 = 0.140;
+const PLACEHOLDER: &str = "Tìm kiếm";
+const MODE_ROW: f32 = 47.0;
+const HEAD: f32 = 28.0;
+const COLUMNS: usize = 4;
+const GRID_PAD: f32 = 18.5;
+const CELL_W: f32 = (WIDTH - GRID_PAD * 2.0) / COLUMNS as f32;
+const CELL_H: f32 = 102.0;
+const APP_ICON: f32 = 64.0;
+const RECENT_LIMIT: usize = 40;
+const RECENT_TTL: Duration = Duration::from_secs(5);
+const MODES: [(&str, &str); 3] = [
+    ("Ứng dụng", "Ctrl 1"),
+    ("Tệp", "Ctrl 2"),
+    ("Bộ nhớ tạm", "Ctrl 3"),
+];
+const CHIPS: [Category; 5] = [
+    Category::Document,
+    Category::Folder,
+    Category::Image,
+    Category::Media,
+    Category::Other,
+];
+const GROUPS: [(Category, usize); 6] = [
+    (Category::Application, 5),
+    (Category::Document, 4),
+    (Category::Folder, 4),
+    (Category::Image, 14),
+    (Category::Media, 4),
+    (Category::Other, 4),
+];
+const FAMILIES: [&str; 4] = [
+    "SF Pro",
+    "SF Pro Display",
+    "Segoe UI Variable Display",
+    "Segoe UI",
+];
+
+#[derive(Clone, Copy, PartialEq)]
+enum Category {
+    Application,
+    Document,
+    Folder,
+    Image,
+    Media,
+    Other,
+}
+
+impl Category {
+    fn of(item: &Candidate) -> Self {
+        match item.kind {
+            Kind::Application => Self::Application,
+            Kind::Directory => Self::Folder,
+            Kind::File => {
+                let extension = Path::new(&item.target)
+                    .extension()
+                    .map(|extension| extension.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                match extension.as_str() {
+                    "pdf" | "doc" | "docx" | "txt" | "rtf" | "odt" | "xls" | "xlsx" | "csv"
+                    | "ppt" | "pptx" | "md" | "odp" | "ods" | "epub" => Self::Document,
+                    "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "heic" | "tif" | "tiff"
+                    | "svg" | "psd" | "ico" | "avif" => Self::Image,
+                    "mp3" | "wav" | "flac" | "aac" | "m4a" | "ogg" | "mp4" | "mov" | "mkv"
+                    | "avi" | "webm" | "wmv" => Self::Media,
+                    _ => Self::Other,
+                }
+            }
+        }
+    }
+
+    fn chip(self) -> &'static str {
+        match self {
+            Self::Application => "Ứng dụng",
+            Self::Document => "Tài liệu",
+            Self::Folder => "Thư mục",
+            Self::Image => "Hình ảnh",
+            Self::Media => "Nhạc và phim",
+            Self::Other => "Khác",
+        }
+    }
+
+    fn noun(self) -> &'static str {
+        match self {
+            Self::Application => "Ứng dụng",
+            Self::Document => "Tài liệu",
+            Self::Folder => "Thư mục",
+            Self::Image => "Hình ảnh",
+            Self::Media | Self::Other => "",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Search,
+    Apps,
+    Files,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Slot {
+    Mode(usize),
+    Head,
+    Row(usize),
+    Cell(usize),
+    Note,
+}
+
+impl Slot {
+    fn selectable(self) -> bool {
+        matches!(self, Self::Mode(_) | Self::Row(_) | Self::Cell(_))
+    }
+
+    fn highlight(self, area: D2D_RECT_F) -> D2D_RECT_F {
+        match self {
+            Self::Cell(_) => D2D_RECT_F {
+                left: area.left + 6.0,
+                top: area.top + 4.0,
+                right: area.right - 6.0,
+                bottom: area.bottom - 4.0,
+            },
+            _ => area,
+        }
+    }
+
+    fn radius(self, area: D2D_RECT_F) -> f32 {
+        match self {
+            Self::Mode(_) => 14.0,
+            Self::Cell(_) => 16.0,
+            _ => 22.0f32.min((area.bottom - area.top) / 2.0),
+        }
+    }
+}
+
+struct Work {
+    generation: u64,
+    query: String,
+    start: Instant,
+    recent: bool,
+}
+
+enum Update {
+    Apps(Vec<Candidate>),
+    Recent(Vec<Candidate>),
+    Results(Work, Duration, io::Result<Vec<Candidate>>),
+}
+
+enum Icon {
+    Loading,
+    Raw(Image),
+    Ready(ID2D1Bitmap1),
+    Missing,
+}
+
+#[derive(Clone, Copy)]
+struct Theme {
+    glass: bool,
+    bar_top: D2D1_COLOR_F,
+    bar_bottom: D2D1_COLOR_F,
+    panel: D2D1_COLOR_F,
+    text: D2D1_COLOR_F,
+    field_text: D2D1_COLOR_F,
+    muted: D2D1_COLOR_F,
+    placeholder: D2D1_COLOR_F,
+    selection: D2D1_COLOR_F,
+    selected_text: D2D1_COLOR_F,
+    accent: D2D1_COLOR_F,
+    chip: D2D1_COLOR_F,
+    tile: D2D1_COLOR_F,
+}
+
+#[derive(Clone, Default, PartialEq)]
+struct Field {
+    text: Vec<u16>,
+    start: usize,
+    end: usize,
+    composition: Vec<u16>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Presence {
+    Hidden,
+    Opening(Instant),
+    Open,
+    Closing(Instant),
+}
+
+struct Fonts {
+    factory: IDWriteFactory,
+    field: IDWriteTextFormat,
+    title: IDWriteTextFormat,
+    subtitle: IDWriteTextFormat,
+    chip: IDWriteTextFormat,
+    cell: IDWriteTextFormat,
+    head: IDWriteTextFormat,
+    initial: IDWriteTextFormat,
+    family: Vec<u16>,
+}
+
+struct Ui {
+    hotkey: Hotkey,
+    hwnd: Cell<HWND>,
+    edit: Cell<HWND>,
+    edit_font: Cell<HFONT>,
+    scene: RefCell<Option<Scene>>,
+    fonts: Fonts,
+    theme: Cell<Theme>,
+    tint: Cell<f32>,
+    dpi: Cell<u32>,
+    generation: Cell<u64>,
+    searching: Cell<bool>,
+    message: RefCell<String>,
+    chip: Cell<Option<usize>>,
+    chip_rects: RefCell<Vec<D2D_RECT_F>>,
+    selected: Cell<usize>,
+    highlight: Cell<Option<D2D_RECT_F>>,
+    mode: Cell<Mode>,
+    slots: RefCell<Vec<(Slot, D2D_RECT_F)>>,
+    content: Cell<f32>,
+    pointing: Cell<bool>,
+    clipboard_wait: Cell<u32>,
+    recent: RefCell<Option<(Instant, Vec<Candidate>)>>,
+    scroll: Cell<f32>,
+    scroll_now: Cell<f32>,
+    last_frame: Cell<Instant>,
+    presence: Cell<Presence>,
+    panel_in: Cell<Option<Instant>>,
+    field: RefCell<Field>,
+    field_scroll: Cell<f32>,
+    caret_on: Cell<bool>,
+    mouse: Cell<(i32, i32)>,
+    apps: RefCell<Vec<Candidate>>,
+    found: RefCell<Vec<Candidate>>,
+    items: RefCell<Vec<Candidate>>,
+    items_query: RefCell<String>,
+    icons: RefCell<HashMap<String, Icon>>,
+    icon_channel: RefCell<Option<(Sender<Request>, Receiver<Image>)>>,
+    outgoing: Sender<Work>,
+    incoming: Receiver<Update>,
+    trace: RefCell<Option<File>>,
+}
+
+impl Drop for Ui {
+    fn drop(&mut self) {
+        let font = self.edit_font.get();
+        if !font.is_null() {
+            unsafe { DeleteObject(font) };
+        }
+    }
+}
+
+pub fn run(drive: &str, hotkey: Hotkey) -> io::Result<()> {
+    if Endpoint::current(drive)?.is_elevated() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Chạy trình khởi chạy từ PowerShell có quyền thông thường.",
+        ));
+    }
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+            .ok()
+            .map_err(io::Error::other)?
+    };
+    let result = run_window(drive, hotkey);
+    unsafe { CoUninitialize() };
+    result
+}
+
+fn run_window(drive: &str, hotkey: Hotkey) -> io::Result<()> {
+    unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let (outgoing, work) = mpsc::channel();
+    let (updates, incoming) = mpsc::channel();
+    let trace = std::env::var_os("GONAVO_UI_TIMING_FILE")
+        .map(|path| OpenOptions::new().append(true).create(true).open(path))
+        .transpose()?;
+    let ui = Box::new(Ui {
+        hotkey,
+        hwnd: Cell::new(null_mut()),
+        edit: Cell::new(null_mut()),
+        edit_font: Cell::new(null_mut()),
+        scene: RefCell::new(None),
+        fonts: Fonts::new().map_err(io::Error::other)?,
+        theme: Cell::new(theme()),
+        tint: Cell::new(0.42),
+        dpi: Cell::new(96),
+        generation: Cell::new(0),
+        searching: Cell::new(false),
+        message: RefCell::new(String::new()),
+        chip: Cell::new(None),
+        chip_rects: RefCell::new(Vec::new()),
+        selected: Cell::new(0),
+        highlight: Cell::new(None),
+        mode: Cell::new(Mode::Search),
+        slots: RefCell::new(Vec::new()),
+        content: Cell::new(0.0),
+        pointing: Cell::new(false),
+        clipboard_wait: Cell::new(0),
+        recent: RefCell::new(None),
+        scroll: Cell::new(0.0),
+        scroll_now: Cell::new(0.0),
+        last_frame: Cell::new(Instant::now()),
+        presence: Cell::new(Presence::Hidden),
+        panel_in: Cell::new(None),
+        field: RefCell::new(Field::default()),
+        field_scroll: Cell::new(0.0),
+        caret_on: Cell::new(true),
+        mouse: Cell::new((i32::MIN, i32::MIN)),
+        apps: RefCell::new(Vec::new()),
+        found: RefCell::new(Vec::new()),
+        items: RefCell::new(Vec::new()),
+        items_query: RefCell::new(String::new()),
+        icons: RefCell::new(HashMap::new()),
+        icon_channel: RefCell::new(None),
+        outgoing,
+        incoming,
+        trace: RefCell::new(trace),
+    });
+    let class = wide("GonavoLauncherWindow");
+    let instance = unsafe { GetModuleHandleW(null()) };
+    let registration = WNDCLASSW {
+        lpfnWndProc: Some(window_proc),
+        hInstance: instance,
+        hCursor: unsafe { LoadCursorW(null_mut(), IDC_ARROW) },
+        lpszClassName: class.as_ptr(),
+        ..Default::default()
+    };
+    if unsafe { RegisterClassW(&registration) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+            class.as_ptr(),
+            wide("Gonavo").as_ptr(),
+            WS_POPUP | WS_CLIPCHILDREN,
+            0,
+            0,
+            WIDTH as i32,
+            HEIGHT as i32,
+            null_mut(),
+            null_mut(),
+            instance,
+            (&*ui as *const Ui).cast::<c_void>(),
+        )
+    };
+    if hwnd.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let enable: BOOL = true.into();
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            USE_HOST_BACKDROP,
+            (&enable as *const BOOL).cast(),
+            size_of::<BOOL>() as u32,
+        )
+    };
+    ui.place();
+    let (width, height) = client_size(hwnd);
+    let scene = Scene::new(windows::Win32::Foundation::HWND(hwnd), width, height, 2)
+        .map_err(io::Error::other)?;
+    ui.scene.replace(Some(scene));
+    ui.icon_channel.replace(Some(icons::spawn(hwnd, ICON_DONE)));
+    if unsafe {
+        RegisterHotKey(
+            hwnd,
+            ID_HOTKEY,
+            ui.hotkey.modifiers | MOD_NOREPEAT,
+            ui.hotkey.key,
+        )
+    } == 0
+    {
+        unsafe { DestroyWindow(hwnd) };
+        return Err(io::Error::other(format!(
+            "Không đăng ký được {}. Hãy chọn phím tắt khác.",
+            ui.hotkey.label
+        )));
+    }
+    let handle = hwnd as usize;
+    let drive = drive.to_owned();
+    thread::spawn(move || {
+        if updates
+            .send(Update::Apps(launcher::applications()))
+            .is_err()
+        {
+            return;
+        }
+        unsafe { PostMessageW(handle as HWND, WORK_DONE, 0, 0) };
+        while let Ok(job) = work.recv() {
+            let job = work.try_iter().last().unwrap_or(job);
+            if job.recent {
+                if updates
+                    .send(Update::Recent(launcher::recent(RECENT_LIMIT)))
+                    .is_err()
+                {
+                    return;
+                }
+                unsafe { PostMessageW(handle as HWND, WORK_DONE, 0, 0) };
+                continue;
+            }
+            let start = Instant::now();
+            let response = broker::query(&drive, &job.query)
+                .map(|paths| paths.into_iter().filter_map(launcher::from_path).collect());
+            if updates
+                .send(Update::Results(job, start.elapsed(), response))
+                .is_err()
+            {
+                return;
+            }
+            unsafe { PostMessageW(handle as HWND, WORK_DONE, 0, 0) };
+        }
+    });
+    ui.show(false);
+    let mut message = MSG::default();
+    loop {
+        match unsafe { GetMessageW(&mut message, null_mut(), 0, 0) } {
+            -1 => {
+                unsafe { DestroyWindow(hwnd) };
+                return Err(io::Error::last_os_error());
+            }
+            0 => return Ok(()),
+            _ => {}
+        }
+        if ui.handle_key(&message) {
+            continue;
+        }
+        unsafe {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        if message.hwnd == ui.edit.get() {
+            ui.sync_field();
+        }
+    }
+}
+
+unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if message == WM_NCCREATE {
+        let create = unsafe { &*(l as *const CREATESTRUCTW) };
+        let ui = unsafe { &*create.lpCreateParams.cast::<Ui>() };
+        ui.hwnd.set(hwnd);
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize) };
+        return unsafe { DefWindowProcW(hwnd, message, w, l) };
+    }
+    let pointer = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const Ui;
+    let Some(ui) = (unsafe { pointer.as_ref() }) else {
+        return unsafe { DefWindowProcW(hwnd, message, w, l) };
+    };
+    match message {
+        WM_CREATE => return if ui.create_edit() { 0 } else { -1 },
+        WM_DPICHANGED => {
+            let bounds = unsafe { &*(l as *const RECT) };
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    bounds.left,
+                    bounds.top,
+                    bounds.right - bounds.left,
+                    bounds.bottom - bounds.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                )
+            };
+            ui.fit();
+        }
+        WM_PAINT => {
+            unsafe { ValidateRect(hwnd, null()) };
+            ui.render();
+        }
+        WM_ERASEBKGND => return 1,
+        WM_COMMAND => {
+            let code = (w >> 16) as u32 & 0xffff;
+            if w as u16 as i32 == EDIT_ID && code == EN_CHANGE {
+                ui.changed();
+            }
+        }
+        WM_ACTIVATE => {
+            if w & 0xffff == WA_INACTIVE as usize && ui.trace.borrow().is_none() {
+                ui.hide();
+            }
+        }
+        WM_MOUSEMOVE => ui.hover(point(l)),
+        WM_LBUTTONDOWN => ui.click(point(l)),
+        WM_MOUSEWHEEL => ui.wheel((w >> 16) as u16 as i16),
+        WM_HOTKEY if w == ID_HOTKEY as usize => {
+            if matches!(ui.presence.get(), Presence::Open | Presence::Opening(_)) {
+                ui.hide();
+            } else {
+                ui.show(true);
+            }
+        }
+        WORK_DONE => ui.receive(),
+        ICON_DONE => ui.receive_icons(),
+        WM_TIMER => match w {
+            SEARCH_STATUS_TIMER => {
+                unsafe { KillTimer(hwnd, SEARCH_STATUS_TIMER) };
+                if ui.searching.get() && !ui.panel_visible() {
+                    ui.message.replace("Đang tìm…".to_owned());
+                    ui.panel_opened();
+                    ui.invalidate();
+                }
+            }
+            CARET_TIMER => {
+                ui.caret_on.set(!ui.caret_on.get());
+                ui.invalidate();
+            }
+            CLIPBOARD_TIMER => {
+                let held = [
+                    VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN, 0x31, 0x32, 0x33,
+                ]
+                .iter()
+                .any(|&key| unsafe { GetAsyncKeyState(key as i32) } < 0);
+                let waited = ui.clipboard_wait.get() + 1;
+                ui.clipboard_wait.set(waited);
+                let ready = !held && waited >= 4 && unsafe { GetForegroundWindow() } != hwnd;
+                if ready || waited > 100 {
+                    unsafe { KillTimer(hwnd, CLIPBOARD_TIMER) };
+                    if ready {
+                        clipboard_history();
+                    }
+                }
+            }
+            FRAME_TIMER => {
+                if !ui.step() {
+                    unsafe { KillTimer(hwnd, FRAME_TIMER) };
+                }
+                ui.render();
+            }
+            _ => {}
+        },
+        WM_SETTINGCHANGE | WM_THEMECHANGED => {
+            ui.theme.set(theme());
+            ui.invalidate();
+        }
+        WM_DESTROY => unsafe {
+            UnregisterHotKey(hwnd, ID_HOTKEY);
+            PostQuitMessage(0);
+        },
+        WM_NCDESTROY => unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            return DefWindowProcW(hwnd, message, w, l);
+        },
+        _ => return unsafe { DefWindowProcW(hwnd, message, w, l) },
+    }
+    0
+}
+
+impl Fonts {
+    fn new() -> windows::core::Result<Self> {
+        let factory: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }?;
+        let mut collection: Option<IDWriteFontCollection> = None;
+        unsafe { factory.GetSystemFontCollection(&mut collection, false) }?;
+        let family = FAMILIES
+            .iter()
+            .find(|name| {
+                let name = wide(name);
+                let (mut index, mut exists) = (0, BOOL::default());
+                collection.as_ref().is_some_and(|collection| {
+                    unsafe {
+                        collection.FindFamilyName(PCWSTR(name.as_ptr()), &mut index, &mut exists)
+                    }
+                    .is_ok()
+                        && exists.as_bool()
+                })
+            })
+            .map_or_else(|| wide("Segoe UI"), |name| wide(name));
+        let make = |size, trim: bool| -> windows::core::Result<IDWriteTextFormat> {
+            let format = unsafe {
+                factory.CreateTextFormat(
+                    PCWSTR(family.as_ptr()),
+                    None,
+                    DWRITE_FONT_WEIGHT_REGULAR,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size,
+                    windows::core::w!("vi-VN"),
+                )
+            }?;
+            unsafe {
+                format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                if trim {
+                    let sign = factory.CreateEllipsisTrimmingSign(&format)?;
+                    format.SetTrimming(
+                        &DWRITE_TRIMMING {
+                            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                            ..Default::default()
+                        },
+                        &sign,
+                    )?;
+                }
+            }
+            Ok(format)
+        };
+        let chip = make(15.0, false)?;
+        unsafe { chip.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER) }?;
+        let cell = make(13.0, true)?;
+        unsafe { cell.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER) }?;
+        let head = make(12.0, false)?;
+        let initial = make(ICON * 30.0 / 64.0, false)?;
+        unsafe { initial.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER) }?;
+        Ok(Self {
+            field: make(FIELD_SIZE, false)?,
+            title: make(17.0, true)?,
+            subtitle: make(15.0, true)?,
+            chip,
+            cell,
+            head,
+            initial,
+            factory,
+            family,
+        })
+    }
+
+    fn layout(
+        &self,
+        text: &[u16],
+        format: &IDWriteTextFormat,
+        width: f32,
+        height: f32,
+    ) -> windows::core::Result<IDWriteTextLayout> {
+        unsafe { self.factory.CreateTextLayout(text, format, width, height) }
+    }
+}
+
+impl Ui {
+    fn create_edit(&self) -> bool {
+        let edit = unsafe {
+            CreateWindowExW(
+                0,
+                wide("EDIT").as_ptr(),
+                null(),
+                WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32,
+                0,
+                0,
+                0,
+                0,
+                self.hwnd.get(),
+                EDIT_ID as isize as _,
+                GetModuleHandleW(null()),
+                null(),
+            )
+        };
+        if edit.is_null() {
+            return false;
+        }
+        self.edit.set(edit);
+        unsafe { SendMessageW(edit, EM_SETLIMITTEXT, 240, 0) };
+        true
+    }
+
+    fn scale(&self) -> f32 {
+        self.dpi.get() as f32 / 96.0
+    }
+
+    fn px(&self, value: f32) -> i32 {
+        (value * self.scale()).round() as i32
+    }
+
+    fn dip(&self, (x, y): (i32, i32)) -> (f32, f32) {
+        (x as f32 / self.scale(), y as f32 / self.scale())
+    }
+
+    fn place(&self) {
+        let mut cursor = POINT::default();
+        unsafe { GetCursorPos(&mut cursor) };
+        let monitor = unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTOPRIMARY) };
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+            return;
+        }
+        let (mut dpi_x, mut dpi_y) = (96, 96);
+        unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
+        self.dpi.set(dpi_x.max(96));
+        let (width, height) = (self.px(WIDTH), self.px(HEIGHT));
+        let (screen, work) = (info.rcMonitor, info.rcWork);
+        let x = screen.left + (screen.right - screen.left - width) / 2;
+        let mut y = screen.top + ((screen.bottom - screen.top) as f32 * 0.30) as i32;
+        let margin = self.px(12.0);
+        if y + height > work.bottom - margin {
+            y = (work.top + margin).max(work.bottom - margin - height);
+        }
+        unsafe {
+            SetWindowPos(
+                self.hwnd.get(),
+                HWND_TOPMOST,
+                x,
+                y,
+                width,
+                height,
+                SWP_NOACTIVATE,
+            )
+        };
+        self.fit();
+    }
+
+    fn fit(&self) {
+        let hwnd = self.hwnd.get();
+        let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+        let changed = dpi != self.dpi.get() || self.edit_font.get().is_null();
+        self.dpi.set(dpi);
+        let (width, height) = client_size(hwnd);
+        if let Some(scene) = self.scene.borrow_mut().as_mut() {
+            let _ = scene.resize(width, height);
+        }
+        if changed {
+            self.icons.borrow_mut().clear();
+            let font = unsafe {
+                CreateFontW(
+                    -self.px(FIELD_SIZE),
+                    0,
+                    0,
+                    0,
+                    400,
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET as u32,
+                    OUT_DEFAULT_PRECIS as u32,
+                    CLIP_DEFAULT_PRECIS as u32,
+                    CLEARTYPE_QUALITY as u32,
+                    DEFAULT_PITCH as u32,
+                    self.fonts.family.as_ptr(),
+                )
+            };
+            unsafe { SendMessageW(self.edit.get(), WM_SETFONT, font as WPARAM, 0) };
+            let previous = self.edit_font.replace(font);
+            if !previous.is_null() {
+                unsafe { DeleteObject(previous) };
+            }
+        }
+        unsafe {
+            MoveWindow(
+                self.edit.get(),
+                EDIT_OFFSET,
+                self.px(BAR / 2.0 - 17.0),
+                self.px(WIDTH - FIELD_X * 2.0),
+                self.px(34.0),
+                0,
+            )
+        };
+        self.invalidate();
+    }
+
+    fn measure_backdrop(&self) {
+        let mut window = RECT::default();
+        unsafe { GetWindowRect(self.hwnd.get(), &mut window) };
+        let top = window.top + self.px(PANEL_TOP);
+        let (width, height) = (window.right - window.left, window.bottom - top);
+        if width <= 0 || height <= 0 {
+            return;
+        }
+        const SAMPLE_W: i32 = 24;
+        const SAMPLE_H: i32 = 16;
+        let mut luminance = None;
+        unsafe {
+            let screen = GetDC(null_mut());
+            let memory = CreateCompatibleDC(screen);
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: SAMPLE_W,
+                    biHeight: -SAMPLE_H,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = null_mut();
+            let bitmap = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            if !bitmap.is_null() && !bits.is_null() {
+                let previous = SelectObject(memory, bitmap);
+                SetStretchBltMode(memory, HALFTONE);
+                StretchBlt(
+                    memory,
+                    0,
+                    0,
+                    SAMPLE_W,
+                    SAMPLE_H,
+                    screen,
+                    window.left,
+                    top,
+                    width,
+                    height,
+                    SRCCOPY,
+                );
+                GdiFlush();
+                let pixels = std::slice::from_raw_parts(
+                    bits as *const u8,
+                    (SAMPLE_W * SAMPLE_H * 4) as usize,
+                );
+                let sum: f32 = pixels
+                    .chunks_exact(4)
+                    .map(|pixel| {
+                        (0.0722 * pixel[0] as f32
+                            + 0.7152 * pixel[1] as f32
+                            + 0.2126 * pixel[2] as f32)
+                            / 255.0
+                    })
+                    .sum();
+                luminance = Some(sum / (SAMPLE_W * SAMPLE_H) as f32);
+                SelectObject(memory, previous);
+            }
+            if !bitmap.is_null() {
+                DeleteObject(bitmap);
+            }
+            DeleteDC(memory);
+            ReleaseDC(null_mut(), screen);
+        }
+        if let Some(luminance) = luminance {
+            self.tint
+                .set(0.42 + ((luminance - 0.35) / 0.45).clamp(0.0, 1.0) * 0.36);
+        }
+    }
+
+    fn show(&self, select: bool) {
+        let hwnd = self.hwnd.get();
+        self.theme.set(theme());
+        self.place();
+        if unsafe { IsWindowVisible(hwnd) } == 0 {
+            self.measure_backdrop();
+        }
+        self.presence.set(Presence::Opening(Instant::now()));
+        unsafe {
+            ShowWindow(hwnd, SW_SHOW);
+            SetForegroundWindow(hwnd);
+            SetFocus(self.edit.get());
+            if select {
+                SendMessageW(self.edit.get(), EM_SETSEL, 0, -1);
+            }
+            SetTimer(hwnd, CARET_TIMER, 530, None);
+        }
+        self.caret_on.set(true);
+        self.sync_field();
+        if self.mode.get() != Mode::Search || self.slots.borrow().is_empty() {
+            self.enter(Mode::Search);
+        }
+        self.animate();
+        self.render();
+    }
+
+    fn hide(&self) {
+        if matches!(self.presence.get(), Presence::Hidden | Presence::Closing(_)) {
+            return;
+        }
+        unsafe { KillTimer(self.hwnd.get(), CARET_TIMER) };
+        self.presence.set(Presence::Closing(Instant::now()));
+        self.animate();
+    }
+
+    fn animate(&self) {
+        self.last_frame.set(Instant::now());
+        unsafe { SetTimer(self.hwnd.get(), FRAME_TIMER, 8, None) };
+    }
+
+    fn invalidate(&self) {
+        unsafe { InvalidateRect(self.hwnd.get(), null(), 0) };
+    }
+
+    fn sync_field(&self) {
+        let edit = self.edit.get();
+        let count = unsafe { GetWindowTextLengthW(edit) }.max(0);
+        let mut text = vec![0; count as usize + 1];
+        let used = unsafe { GetWindowTextW(edit, text.as_mut_ptr(), text.len() as i32) }.max(0);
+        text.truncate(used as usize);
+        let (mut start, mut end) = (0u32, 0u32);
+        unsafe {
+            SendMessageW(
+                edit,
+                EM_GETSEL,
+                (&mut start as *mut u32) as WPARAM,
+                (&mut end as *mut u32) as LPARAM,
+            )
+        };
+        let next = Field {
+            start: (start as usize).min(text.len()),
+            end: (end as usize).min(text.len()),
+            composition: composition(edit),
+            text,
+        };
+        if *self.field.borrow() != next {
+            self.field.replace(next);
+            self.caret_on.set(true);
+            unsafe { SetTimer(self.hwnd.get(), CARET_TIMER, 530, None) };
+            self.invalidate();
+        }
+    }
+
+    fn query(&self) -> String {
+        String::from_utf16_lossy(&self.field.borrow().text)
+    }
+
+    fn changed(&self) {
+        let start = Instant::now();
+        self.sync_field();
+        let generation = self.generation.get().wrapping_add(1);
+        self.generation.set(generation);
+        let query = self.query();
+        let query = query.trim();
+        if query.is_empty() {
+            self.finish_search();
+            self.found.borrow_mut().clear();
+            self.items_query.borrow_mut().clear();
+            self.message.borrow_mut().clear();
+            self.highlight.set(None);
+            self.pointing.set(false);
+            match self.mode.get() {
+                Mode::Search => self.chip.set(None),
+                Mode::Files => self.request_recent(generation),
+                Mode::Apps => {}
+            }
+            self.arrange(false);
+        } else if self.mode.get() == Mode::Apps {
+            self.finish_search();
+            let found = launcher::ranked(query, self.apps.borrow().iter());
+            self.found.replace(found);
+            self.items_query.replace(query.to_owned());
+            self.arrange(false);
+        } else {
+            if !self.searching.replace(true) {
+                unsafe { SetTimer(self.hwnd.get(), SEARCH_STATUS_TIMER, 100, None) };
+            }
+            let _ = self.outgoing.send(Work {
+                generation,
+                query: query.to_owned(),
+                start,
+                recent: false,
+            });
+        }
+    }
+
+    fn request_recent(&self, generation: u64) {
+        let fresh = self
+            .recent
+            .borrow()
+            .as_ref()
+            .is_some_and(|(at, _)| at.elapsed() < RECENT_TTL);
+        if !fresh {
+            let _ = self.outgoing.send(Work {
+                generation,
+                query: String::new(),
+                start: Instant::now(),
+                recent: true,
+            });
+        }
+    }
+
+    fn set_mode(&self, index: usize) {
+        let mode = match index {
+            0 => Mode::Apps,
+            1 => Mode::Files,
+            _ => {
+                let hwnd = self.hwnd.get();
+                unsafe {
+                    KillTimer(hwnd, CARET_TIMER);
+                    KillTimer(hwnd, FRAME_TIMER);
+                    ShowWindow(hwnd, SW_HIDE);
+                    SetTimer(hwnd, CLIPBOARD_TIMER, 30, None);
+                }
+                self.presence.set(Presence::Hidden);
+                self.clipboard_wait.set(0);
+                return;
+            }
+        };
+        self.enter(mode);
+    }
+
+    fn enter(&self, mode: Mode) {
+        self.mode.set(mode);
+        self.chip.set(None);
+        self.scroll.set(0.0);
+        self.scroll_now.set(0.0);
+        self.highlight.set(None);
+        self.pointing.set(false);
+        self.changed();
+    }
+
+    fn finish_search(&self) {
+        if self.searching.replace(false) {
+            unsafe { KillTimer(self.hwnd.get(), SEARCH_STATUS_TIMER) };
+        }
+    }
+
+    fn panel_visible(&self) -> bool {
+        self.panel_in.get().is_some()
+    }
+
+    fn panel_opened(&self) {
+        if self.panel_in.get().is_none() {
+            let delay = match self.presence.get() {
+                Presence::Opening(at) if at.elapsed() < Duration::from_millis(100) => 110,
+                _ => 0,
+            };
+            self.panel_in
+                .set(Some(Instant::now() + Duration::from_millis(delay)));
+            self.animate();
+        }
+    }
+
+    fn panel_alpha(&self) -> f32 {
+        let Some(start) = self.panel_in.get() else {
+            return 0.0;
+        };
+        let now = Instant::now();
+        if now < start {
+            return 0.0;
+        }
+        ease((now - start).as_secs_f32() / PANEL_FADE)
+    }
+
+    fn receive(&self) {
+        for update in self.incoming.try_iter() {
+            match update {
+                Update::Apps(apps) => {
+                    self.apps.replace(apps);
+                    if self.mode.get() == Mode::Apps {
+                        self.changed();
+                    }
+                }
+                Update::Recent(items) => {
+                    self.recent.replace(Some((Instant::now(), items)));
+                    if self.mode.get() == Mode::Files && self.items_query.borrow().is_empty() {
+                        self.arrange(false);
+                    }
+                }
+                Update::Results(job, worker, result) if job.generation == self.generation.get() => {
+                    let paint_start = Instant::now();
+                    let (files, unavailable) = match result {
+                        Ok(files) => (files, false),
+                        Err(_) => (Vec::new(), true),
+                    };
+                    let apps = self.apps.borrow();
+                    let pool: &[Candidate] = if self.mode.get() == Mode::Files {
+                        &[]
+                    } else {
+                        &apps
+                    };
+                    let found = launcher::ranked(&job.query, pool.iter().chain(&files));
+                    drop(apps);
+                    let count = found.len();
+                    self.found.replace(found);
+                    self.items_query.replace(job.query.clone());
+                    self.arrange(unavailable);
+                    self.finish_search();
+                    if let Some(trace) = self.trace.borrow_mut().as_mut()
+                        && unsafe { IsWindowVisible(self.hwnd.get()) } != 0
+                    {
+                        unsafe { ValidateRect(self.hwnd.get(), null()) };
+                        self.render();
+                        let _ = writeln!(
+                            trace,
+                            "{},{},{},{},{},{}",
+                            job.generation,
+                            job.start.elapsed().as_micros(),
+                            count,
+                            !unavailable,
+                            worker.as_micros(),
+                            paint_start.elapsed().as_micros()
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn arrange(&self, unavailable: bool) {
+        let previous = self.item_at(self.selected.get()).map(|item| item.target);
+        let mode = self.mode.get();
+        let empty = self.items_query.borrow().is_empty();
+        let chip = self.chip.get().map(|index| CHIPS[index]);
+        let allowed = |item: &Candidate| chip.is_none_or(|chip| Category::of(item) == chip);
+        let width = WIDTH - PAD * 2.0;
+        let mut slots = Vec::new();
+        let mut items: Vec<Candidate> = Vec::new();
+        let mut message = String::new();
+        let mut y = LIST_PAD_TOP;
+        match (mode, empty) {
+            (Mode::Search, true) => {
+                y = 8.0;
+                for index in 0..MODES.len() {
+                    slots.push((Slot::Mode(index), rect(PAD, y, width, MODE_ROW)));
+                    y += MODE_ROW;
+                }
+            }
+            (Mode::Apps, _) => {
+                if empty {
+                    items = self.apps.borrow().clone();
+                    items.sort_by_cached_key(|item| fold(&item.name));
+                } else {
+                    items = self.found.borrow().clone();
+                }
+                y = 17.5;
+                for index in 0..items.len() {
+                    let (line, column) = (index / COLUMNS, index % COLUMNS);
+                    let area = rect(
+                        GRID_PAD + column as f32 * CELL_W,
+                        y + line as f32 * CELL_H,
+                        CELL_W,
+                        CELL_H,
+                    );
+                    slots.push((Slot::Cell(index), area));
+                }
+                y += items.len().div_ceil(COLUMNS) as f32 * CELL_H;
+                if items.is_empty() {
+                    message = if empty {
+                        "Đang tải danh sách ứng dụng…"
+                    } else {
+                        "Không tìm thấy ứng dụng phù hợp."
+                    }
+                    .to_owned();
+                }
+            }
+            (Mode::Files, true) => {
+                match self.recent.borrow().as_ref() {
+                    Some((_, recent)) => {
+                        items = recent
+                            .iter()
+                            .filter(|item| allowed(item))
+                            .cloned()
+                            .collect();
+                        if items.is_empty() {
+                            message = "Chưa có tệp nào mở gần đây.".to_owned();
+                        }
+                    }
+                    None => message = "Đang tải tệp gần đây…".to_owned(),
+                }
+                if !items.is_empty() {
+                    slots.push((Slot::Head, rect(PAD, y, width, HEAD)));
+                    y += HEAD;
+                }
+                for index in 0..items.len() {
+                    slots.push((Slot::Row(index), rect(PAD, y, width, ROW)));
+                    y += ROW;
+                }
+            }
+            _ => {
+                let found = self.found.borrow();
+                let best = found.first().filter(|item| allowed(item)).cloned();
+                items.extend(best);
+                for (category, limit) in GROUPS {
+                    items.extend(
+                        found
+                            .iter()
+                            .skip(1)
+                            .filter(|item| Category::of(item) == category && allowed(item))
+                            .take(limit)
+                            .cloned(),
+                    );
+                }
+                if items.is_empty() {
+                    message = if unavailable && (chip.is_some() || found.is_empty()) {
+                        "Hãy chạy bộ lập chỉ mục để tìm tệp và thư mục."
+                    } else {
+                        "Không tìm thấy kết quả phù hợp."
+                    }
+                    .to_owned();
+                }
+                for index in 0..items.len() {
+                    slots.push((Slot::Row(index), rect(PAD, y, width, ROW)));
+                    y += ROW;
+                }
+            }
+        }
+        if slots.is_empty() {
+            slots.push((Slot::Note, rect(PAD, y, width, ROW)));
+            y += ROW;
+        }
+        let first = slots.iter().position(|(slot, _)| slot.selectable());
+        let selected = previous
+            .and_then(|target| {
+                slots.iter().position(|(slot, _)| {
+                    matches!(slot, Slot::Row(i) | Slot::Cell(i) if items[*i].target == target)
+                })
+            })
+            .or(first)
+            .unwrap_or(0);
+        self.items.replace(items);
+        self.slots.replace(slots);
+        self.content.set(y + LIST_PAD_BOTTOM);
+        self.message.replace(message);
+        self.selected.set(selected);
+        if Some(selected) == first {
+            self.scroll.set(0.0);
+        }
+        self.reveal_selection();
+        self.panel_opened();
+        self.animate();
+        self.invalidate();
+    }
+
+    fn item_at(&self, index: usize) -> Option<Candidate> {
+        match self.slots.borrow().get(index)?.0 {
+            Slot::Row(item) | Slot::Cell(item) => self.items.borrow().get(item).cloned(),
+            _ => None,
+        }
+    }
+
+    fn slot(&self, index: usize) -> Option<(Slot, D2D_RECT_F)> {
+        self.slots.borrow().get(index).copied()
+    }
+
+    fn has_chips(&self) -> bool {
+        match self.mode.get() {
+            Mode::Files => true,
+            Mode::Apps => false,
+            Mode::Search => !self.items_query.borrow().is_empty(),
+        }
+    }
+
+    fn list_top(&self) -> f32 {
+        if self.has_chips() {
+            PANEL_TOP + 52.0
+        } else {
+            BAR + 1.0 + GAP
+        }
+    }
+
+    fn content_height(&self) -> f32 {
+        self.content.get()
+    }
+
+    fn panel_bottom(&self) -> f32 {
+        let top = self.list_top();
+        top + (LIST_MAX - (top - BAR - 1.0)).min(self.content_height())
+    }
+
+    fn list_height(&self) -> f32 {
+        self.panel_bottom() - self.list_top()
+    }
+
+    fn highlight_visible(&self) -> bool {
+        match self.slot(self.selected.get()).map(|(slot, _)| slot) {
+            Some(Slot::Mode(_)) => self.pointing.get(),
+            Some(Slot::Cell(_)) => self.pointing.get() || !self.items_query.borrow().is_empty(),
+            Some(Slot::Row(_)) => true,
+            _ => false,
+        }
+    }
+
+    fn reveal_selection(&self) {
+        let Some((slot, area)) = self.slot(self.selected.get()) else {
+            return;
+        };
+        if !slot.selectable() {
+            return;
+        }
+        let list = self.list_height();
+        let mut scroll = self.scroll.get();
+        if area.bottom - scroll > list - 6.0 {
+            scroll = area.bottom - list + 6.0;
+        }
+        if area.top - scroll < 4.0 {
+            scroll = (area.top - 4.0).max(0.0);
+        }
+        self.scroll.set(scroll.max(0.0));
+    }
+
+    fn select(&self, index: usize) {
+        if !self.slot(index).is_some_and(|(slot, _)| slot.selectable()) {
+            return;
+        }
+        if index != self.selected.get() {
+            self.selected.set(index);
+            self.reveal_selection();
+        }
+        self.animate();
+    }
+
+    fn point(&self) -> bool {
+        let hidden = !self.highlight_visible();
+        self.pointing.set(true);
+        if hidden && self.highlight_visible() {
+            self.animate();
+            return true;
+        }
+        false
+    }
+
+    fn vertical(&self, down: bool) {
+        if self.point() {
+            return;
+        }
+        let current = self.selected.get();
+        if let Some((Slot::Cell(index), _)) = self.slot(current) {
+            let count = self.items.borrow().len();
+            let target = if down {
+                if index + COLUMNS < count {
+                    Some(index + COLUMNS)
+                } else if index / COLUMNS < (count - 1) / COLUMNS {
+                    Some(count - 1)
+                } else {
+                    None
+                }
+            } else {
+                index.checked_sub(COLUMNS)
+            };
+            if let Some(target) = target {
+                self.select(current + target - index);
+            }
+            return;
+        }
+        let slots = self.slots.borrow();
+        let next = if down {
+            (current + 1..slots.len()).find(|&index| slots[index].0.selectable())
+        } else {
+            (0..current)
+                .rev()
+                .find(|&index| slots[index].0.selectable())
+        };
+        drop(slots);
+        if let Some(next) = next {
+            self.select(next);
+        }
+    }
+
+    fn in_grid(&self) -> bool {
+        matches!(self.slot(self.selected.get()), Some((Slot::Cell(_), _)))
+    }
+
+    fn horizontal(&self, right: bool) {
+        if self.point() {
+            return;
+        }
+        let current = self.selected.get();
+        let next = if right {
+            current + 1
+        } else {
+            current.wrapping_sub(1)
+        };
+        if matches!(self.slot(next), Some((Slot::Cell(_), _))) {
+            self.select(next);
+        }
+    }
+
+    fn step(&self) -> bool {
+        let now = Instant::now();
+        let dt = (now - self.last_frame.get()).as_secs_f32().clamp(0.0, 0.05);
+        self.last_frame.set(now);
+        let ease_to = |value: f32, target: f32, tau: f32| -> (f32, bool) {
+            let delta = target - value;
+            if delta.abs() < 0.25 {
+                (target, false)
+            } else {
+                (value + delta * (1.0 - (-dt / tau).exp()), true)
+            }
+        };
+        let mut moving = false;
+        match self.slot(self.selected.get()) {
+            Some((slot, area)) if self.highlight_visible() => {
+                let target = slot.highlight(area);
+                let current = self.highlight.get().unwrap_or(target);
+                let (left, a) = ease_to(current.left, target.left, 0.05);
+                let (top, b) = ease_to(current.top, target.top, 0.05);
+                let (right, c) = ease_to(current.right, target.right, 0.05);
+                let (bottom, d) = ease_to(current.bottom, target.bottom, 0.05);
+                self.highlight.set(Some(D2D_RECT_F {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                }));
+                moving |= a || b || c || d;
+            }
+            _ => self.highlight.set(None),
+        }
+        let (scroll, c) = ease_to(self.scroll_now.get(), self.scroll.get(), 0.06);
+        self.scroll_now.set(scroll);
+        moving |= c;
+        if let Some(start) = self.panel_in.get() {
+            moving |= now < start + Duration::from_millis(160);
+        }
+        match self.presence.get() {
+            Presence::Opening(at) => {
+                if at.elapsed() >= Duration::from_millis(300) {
+                    self.presence.set(Presence::Open);
+                } else {
+                    moving = true;
+                }
+            }
+            Presence::Closing(at) => {
+                if at.elapsed() >= Duration::from_millis(100) {
+                    self.presence.set(Presence::Hidden);
+                    unsafe { ShowWindow(self.hwnd.get(), SW_HIDE) };
+                    return false;
+                }
+                moving = true;
+            }
+            _ => {}
+        }
+        moving
+    }
+
+    fn presence(&self) -> (f32, f32) {
+        match self.presence.get() {
+            Presence::Hidden => (0.0, 0.98),
+            Presence::Open => (1.0, 1.0),
+            Presence::Opening(at) => {
+                let t = at.elapsed().as_secs_f32();
+                let fade = 1.0 - (1.0 - (t / 0.08).min(1.0)).powi(3);
+                (fade, 0.98 + 0.02 * out_expo((t / 0.30).min(1.0)))
+            }
+            Presence::Closing(at) => {
+                let u = (at.elapsed().as_secs_f32() / 0.10).min(1.0);
+                (1.0 - out_expo(u), 0.98 + 0.02 * (1.0 - u))
+            }
+        }
+    }
+
+    fn completion(&self) -> Option<String> {
+        let field = self.field.borrow();
+        if field.text.is_empty()
+            || !field.composition.is_empty()
+            || field.start != field.end
+            || field.end != field.text.len()
+        {
+            return None;
+        }
+        let query = String::from_utf16_lossy(&field.text);
+        if *self.items_query.borrow() != query.trim() {
+            return None;
+        }
+        let name = self.item_at(self.selected.get())?.name;
+        let typed = query.chars().count();
+        let matches = name
+            .chars()
+            .zip(query.chars())
+            .take_while(|(a, b)| a.to_lowercase().eq(b.to_lowercase()))
+            .count();
+        (matches == typed && name.chars().count() > typed)
+            .then(|| name.chars().skip(typed).collect())
+    }
+
+    fn handle_key(&self, message: &MSG) -> bool {
+        if message.message != WM_KEYDOWN || message.hwnd != self.edit.get() {
+            return false;
+        }
+        let key = message.wParam as u16;
+        if matches!(key, VK_DOWN | VK_UP | VK_RETURN | VK_ESCAPE | VK_TAB)
+            && composing(self.edit.get())
+        {
+            return false;
+        }
+        let control = unsafe { GetKeyState(VK_CONTROL as i32) } < 0
+            && unsafe { GetKeyState(VK_MENU as i32) } >= 0;
+        match key {
+            0x31..=0x33 if control => self.set_mode((key - 0x31) as usize),
+            VK_DOWN => self.vertical(true),
+            VK_UP => self.vertical(false),
+            VK_LEFT | VK_RIGHT if self.in_grid() && self.items_query.borrow().is_empty() => {
+                self.horizontal(key == VK_RIGHT)
+            }
+            VK_RETURN => {
+                if self.highlight_visible() {
+                    self.open(self.selected.get());
+                }
+            }
+            VK_ESCAPE => {
+                if !self.field.borrow().text.is_empty() {
+                    unsafe { SetWindowTextW(self.edit.get(), wide("").as_ptr()) };
+                } else if self.mode.get() != Mode::Search {
+                    self.enter(Mode::Search);
+                } else {
+                    self.hide();
+                }
+            }
+            VK_TAB => {
+                if let Some(rest) = self.completion() {
+                    let text = self.query() + &rest;
+                    unsafe {
+                        SetWindowTextW(self.edit.get(), wide(&text).as_ptr());
+                        SendMessageW(self.edit.get(), EM_SETSEL, usize::MAX >> 1, -1);
+                    }
+                    self.sync_field();
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn open(&self, index: usize) {
+        match self.slot(index) {
+            Some((Slot::Mode(mode), _)) => self.set_mode(mode),
+            Some((Slot::Row(_) | Slot::Cell(_), _)) => {
+                if self.searching.get() {
+                    return;
+                }
+                let Some(item) = self.item_at(index) else {
+                    return;
+                };
+                if open_target(self.hwnd.get(), &item) {
+                    self.hide();
+                } else {
+                    self.message
+                        .replace("Không mở được mục đã chọn.".to_owned());
+                    self.invalidate();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn row_at(&self, position: (i32, i32)) -> Option<usize> {
+        if !self.panel_visible() {
+            return None;
+        }
+        let (x, y) = self.dip(position);
+        let top = self.list_top();
+        if y < top || y >= self.panel_bottom() {
+            return None;
+        }
+        let y = y - top + self.scroll_now.get();
+        self.slots.borrow().iter().position(|(slot, area)| {
+            slot.selectable()
+                && x >= area.left
+                && x < area.right
+                && y >= area.top
+                && y < area.bottom
+        })
+    }
+
+    fn hover(&self, position: (i32, i32)) {
+        if self.mouse.replace(position) == position {
+            return;
+        }
+        if let Some(index) = self.row_at(position) {
+            self.pointing.set(true);
+            self.select(index);
+        }
+    }
+
+    fn click(&self, position: (i32, i32)) {
+        if let Some(index) = self.row_at(position) {
+            self.open(index);
+            return;
+        }
+        let (x, y) = self.dip(position);
+        let chip =
+            self.chip_rects.borrow().iter().position(|area| {
+                x >= area.left && x < area.right && y >= area.top && y < area.bottom
+            });
+        if let Some(chip) = chip {
+            self.chip
+                .set((self.chip.get() != Some(chip)).then_some(chip));
+            self.scroll.set(0.0);
+            self.scroll_now.set(0.0);
+            self.highlight.set(None);
+            let unavailable = self.message.borrow().starts_with("Hãy chạy");
+            self.arrange(unavailable);
+            return;
+        }
+        if y <= BAR {
+            unsafe { SetFocus(self.edit.get()) };
+        } else if !self.panel_visible() || y > self.panel_bottom() || y < PANEL_TOP {
+            self.hide();
+        }
+    }
+
+    fn wheel(&self, delta: i16) {
+        let limit = (self.content_height() - self.list_height()).max(0.0);
+        if limit <= 0.0 {
+            return;
+        }
+        let scroll = (self.scroll.get() - delta as f32 / 120.0 * ROW).clamp(0.0, limit);
+        if scroll != self.scroll.get() {
+            self.scroll.set(scroll);
+            self.animate();
+        }
+    }
+
+    fn receive_icons(&self) {
+        let channel = self.icon_channel.borrow();
+        let Some((_, images)) = channel.as_ref() else {
+            return;
+        };
+        let mut icons = self.icons.borrow_mut();
+        for image in images.try_iter() {
+            let key = image.key.clone();
+            let icon = if image.width == 0 {
+                Icon::Missing
+            } else {
+                Icon::Raw(image)
+            };
+            icons.insert(key, icon);
+        }
+        self.invalidate();
+    }
+
+    fn request_icon(&self, item: &Candidate) -> String {
+        let (key, source) = icon_source(item);
+        let mut icons = self.icons.borrow_mut();
+        if !icons.contains_key(&key) {
+            if icons.len() > 512 {
+                icons.clear();
+            }
+            if let Some((requests, _)) = self.icon_channel.borrow().as_ref() {
+                let _ = requests.send(Request {
+                    key: key.clone(),
+                    source,
+                    size: (64.0 * self.scale()).ceil() as i32,
+                });
+                icons.insert(key.clone(), Icon::Loading);
+            }
+        }
+        key
+    }
+
+    fn render(&self) {
+        if self.scene.borrow().is_none() {
+            return;
+        }
+        let theme = self.theme.get();
+        let scale = self.scale();
+        let panel = self.panel_visible();
+        let alpha = self.panel_alpha();
+        let bottom = self.panel_bottom();
+        let mut tint = theme.panel;
+        if theme.glass {
+            tint.a = self.tint.get();
+        }
+        let (fade, zoom) = self.presence();
+        if let Some(scene) = self.scene.borrow_mut().as_mut() {
+            let bar = Shape {
+                left: 0.0,
+                top: 0.0,
+                width: WIDTH * scale,
+                height: BAR * scale,
+                radius: BAR * scale / 2.0,
+            };
+            let sheet = Shape {
+                left: 0.0,
+                top: PANEL_TOP * scale,
+                width: WIDTH * scale,
+                height: (bottom - PANEL_TOP) * scale,
+                radius: PANEL_RADIUS * scale,
+            };
+            let _ = scene.set_glass(0, theme.glass.then_some(bar));
+            let _ = scene.set_glass(1, (theme.glass && panel).then_some(sheet));
+            let _ = scene.set_tint(0, tint);
+            let _ = scene.set_tint(1, tint);
+            let _ = scene.set_opacity(1, alpha);
+            let _ = scene.set_presence(
+                fade,
+                zoom,
+                Vector2 {
+                    X: WIDTH * scale / 2.0,
+                    Y: BAR * scale / 2.0,
+                },
+            );
+        }
+        let keys: Vec<(usize, String)> = if panel {
+            let scroll = self.scroll_now.get();
+            let view = self.list_height();
+            let slots = self.slots.borrow();
+            let items = self.items.borrow();
+            slots
+                .iter()
+                .enumerate()
+                .filter(|(_, (_, area))| area.bottom >= scroll && area.top <= scroll + view)
+                .filter_map(|(index, (slot, _))| match slot {
+                    Slot::Row(item) | Slot::Cell(item) => {
+                        Some((index, self.request_icon(&items[*item])))
+                    }
+                    _ => None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let chips = self.has_chips();
+        if !chips {
+            self.chip_rects.borrow_mut().clear();
+        }
+        let scene = self.scene.borrow();
+        let Some(scene) = scene.as_ref() else {
+            return;
+        };
+        let result = scene.draw(scale, |context| {
+            unsafe { context.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE) };
+            let painter = Painter::new(context, theme)?;
+            let bar = rect(0.0, 0.0, WIDTH, BAR);
+            if !theme.glass {
+                painter.round(bar, BAR / 2.0, theme.bar_top)?;
+            }
+            let fill = painter.gradient(
+                (0.0, 0.0),
+                (0.0, BAR),
+                &[(0.0, theme.bar_top), (1.0, theme.bar_bottom)],
+            )?;
+            painter.round_with(bar, BAR / 2.0, &fill);
+            painter.rim(bar, BAR / 2.0, 0.8)?;
+            self.draw_field(&painter)?;
+            if panel && alpha > 0.0 {
+                painter.push_opacity(alpha, None);
+                let sheet = rect(0.0, PANEL_TOP, WIDTH, bottom - PANEL_TOP);
+                if !theme.glass {
+                    painter.round(sheet, PANEL_RADIUS, theme.panel)?;
+                }
+                painter.rim(sheet, PANEL_RADIUS, 0.8)?;
+                if chips {
+                    self.draw_chips(&painter)?;
+                }
+                self.draw_rows(&painter, &keys, bottom)?;
+                painter.pop();
+            }
+            Ok(())
+        });
+        if result.is_err() {
+            let _ = scene.recover();
+            self.icons.borrow_mut().clear();
+            self.invalidate();
+        }
+    }
+
+    fn draw_field(&self, painter: &Painter) -> windows::core::Result<()> {
+        let field = self.field.borrow();
+        let theme = painter.theme;
+        let left = FIELD_X;
+        let width = WIDTH - FIELD_X * 2.0;
+        let focused = unsafe { GetFocus() } == self.edit.get();
+        let caret_top = BAR / 2.0 - CARET_HALF;
+        if field.text.is_empty() && field.composition.is_empty() {
+            let placeholder = match self.mode.get() {
+                Mode::Search => PLACEHOLDER,
+                Mode::Apps => MODES[0].0,
+                Mode::Files => MODES[1].0,
+            };
+            let layout = self
+                .fonts
+                .layout(&utf16(placeholder), &self.fonts.field, width, BAR)?;
+            painter.text(&layout, left, 0.0, theme.placeholder)?;
+            return Ok(());
+        }
+        let caret = field.end;
+        let mut shown = field.text[..caret].to_vec();
+        shown.extend_from_slice(&field.composition);
+        shown.extend_from_slice(&field.text[caret..]);
+        let layout = self
+            .fonts
+            .layout(&shown, &self.fonts.field, 100_000.0, BAR)?;
+        let caret_at = caret + field.composition.len();
+        let caret_x = position_x(&layout, caret_at)?;
+        let text_width = text_width(&layout)?;
+        let mut scroll = self.field_scroll.get();
+        if caret_x - scroll > width - 3.0 {
+            scroll = caret_x - width + 3.0;
+        }
+        if caret_x < scroll {
+            scroll = caret_x;
+        }
+        scroll = scroll.clamp(0.0, (text_width - width + 3.0).max(0.0));
+        self.field_scroll.set(scroll);
+        painter.clip(rect(left - 2.0, 0.0, width + 4.0, BAR));
+        let x = left - scroll;
+        if field.start != field.end && field.composition.is_empty() {
+            let a = position_x(&layout, field.start)?;
+            let b = position_x(&layout, field.end)?;
+            let mut color = theme.accent;
+            color.a = 0.45;
+            painter.fill(
+                rect(x + a - 1.0, BAR / 2.0 - 17.0, b - a + 2.0, 34.0),
+                color,
+            )?;
+        }
+        painter.text(&layout, x, 0.0, theme.field_text)?;
+        if !field.composition.is_empty() {
+            let a = position_x(&layout, caret)?;
+            let b = position_x(&layout, caret_at)?;
+            painter.fill(rect(x + a, BAR / 2.0 + 14.0, b - a, 1.5), theme.field_text)?;
+        }
+        let completion = self.completion();
+        if let Some(rest) = &completion {
+            let rest = self
+                .fonts
+                .layout(&utf16(rest), &self.fonts.field, 100_000.0, BAR)?;
+            painter.text(&rest, x + text_width, 0.0, theme.placeholder)?;
+        }
+        self.place_ime(x + caret_x);
+        if focused && self.caret_on.get() && field.start == field.end && completion.is_none() {
+            painter.fill(
+                rect(x + caret_x + 1.0, caret_top, 2.0, CARET_HALF * 2.0),
+                theme.accent,
+            )?;
+        }
+        painter.unclip();
+        Ok(())
+    }
+
+    fn place_ime(&self, x: f32) {
+        let edit = self.edit.get();
+        let context = unsafe { ImmGetContext(edit) };
+        if context.is_null() {
+            return;
+        }
+        let point = POINT {
+            x: self.px(x) - EDIT_OFFSET,
+            y: self.px(BAR / 2.0 + 18.0) - self.px(BAR / 2.0 - 17.0),
+        };
+        let composition = COMPOSITIONFORM {
+            dwStyle: CFS_POINT,
+            ptCurrentPos: point,
+            ..Default::default()
+        };
+        let candidate = CANDIDATEFORM {
+            dwIndex: 0,
+            dwStyle: CFS_CANDIDATEPOS,
+            ptCurrentPos: point,
+            ..Default::default()
+        };
+        unsafe {
+            ImmSetCompositionWindow(context, &composition);
+            ImmSetCandidateWindow(context, &candidate);
+            ImmReleaseContext(edit, context);
+        }
+    }
+
+    fn draw_chips(&self, painter: &Painter) -> windows::core::Result<()> {
+        let theme = painter.theme;
+        let mut areas = Vec::with_capacity(CHIPS.len());
+        let mut x = 20.0;
+        for (index, category) in CHIPS.iter().enumerate() {
+            let label = utf16(category.chip());
+            let measure = self
+                .fonts
+                .layout(&label, &self.fonts.chip, 1000.0, CHIP_HALF * 2.0)?;
+            let width = text_width(&measure)? + 24.0;
+            let area = rect(x, CHIP_CENTER - CHIP_HALF, width, CHIP_HALF * 2.0);
+            if area.right > WIDTH - PAD {
+                break;
+            }
+            let on = self.chip.get() == Some(index);
+            let mut fill = theme.accent;
+            fill.a = 0.85;
+            painter.round(area, CHIP_HALF, if on { fill } else { theme.chip })?;
+            if !on {
+                painter.rim(area, CHIP_HALF, 0.6)?;
+            }
+            let layout = self
+                .fonts
+                .layout(&label, &self.fonts.chip, width, CHIP_HALF * 2.0)?;
+            let color = if on { theme.selected_text } else { theme.text };
+            painter.text(&layout, area.left, area.top, color)?;
+            areas.push(area);
+            x = area.right + 8.0;
+        }
+        self.chip_rects.replace(areas);
+        Ok(())
+    }
+
+    fn draw_initial(
+        &self,
+        painter: &Painter,
+        area: D2D_RECT_F,
+        name: &str,
+    ) -> windows::core::Result<()> {
+        let size = area.right - area.left;
+        let inner = D2D_RECT_F {
+            left: area.left + size * 0.04,
+            top: area.top + size * 0.04,
+            right: area.right - size * 0.04,
+            bottom: area.bottom - size * 0.04,
+        };
+        let radius = size * 0.225;
+        let fill = painter.gradient(
+            (0.0, inner.top),
+            (0.0, inner.bottom),
+            &[
+                (0.0, color(0.93, 0.93, 0.94, 1.0)),
+                (1.0, color(0.80, 0.80, 0.82, 1.0)),
+            ],
+        )?;
+        painter.round_with(inner, radius, &fill);
+        painter.outline(
+            inner,
+            radius,
+            color(0.0, 0.0, 0.0, 0.10),
+            (size / 96.0).max(0.5),
+        );
+        let initial: String = name
+            .chars()
+            .find(|c| c.is_alphanumeric())
+            .map_or_else(|| "?".to_owned(), |c| c.to_uppercase().collect());
+        let layout = self.fonts.layout(
+            &utf16(&initial),
+            &self.fonts.initial,
+            inner.right - inner.left,
+            inner.bottom - inner.top,
+        )?;
+        let all = DWRITE_TEXT_RANGE {
+            startPosition: 0,
+            length: u32::MAX,
+        };
+        unsafe {
+            layout.SetFontWeight(DWRITE_FONT_WEIGHT_SEMI_BOLD, all)?;
+            layout.SetFontSize(size * 30.0 / 64.0, all)?;
+        }
+        painter.text(&layout, inner.left, inner.top, color(0.35, 0.35, 0.38, 1.0))
+    }
+
+    fn draw_icon(
+        &self,
+        painter: &Painter,
+        icons: &mut HashMap<String, Icon>,
+        key: &str,
+        area: D2D_RECT_F,
+        name: &str,
+    ) -> windows::core::Result<()> {
+        if let Some(Icon::Raw(image)) = icons.get(key) {
+            let bitmap = painter.bitmap(image)?;
+            icons.insert(key.to_owned(), Icon::Ready(bitmap));
+        }
+        match icons.get(key) {
+            Some(Icon::Ready(bitmap)) => painter.image(bitmap, area),
+            Some(Icon::Missing) => self.draw_initial(painter, area, name)?,
+            _ => painter.round(area, (area.right - area.left) * 0.225, painter.theme.tile)?,
+        }
+        Ok(())
+    }
+
+    fn draw_mode(
+        &self,
+        painter: &Painter,
+        index: usize,
+        area: D2D_RECT_F,
+    ) -> windows::core::Result<()> {
+        let theme = painter.theme;
+        let (name, shortcut) = MODES[index];
+        let middle = (area.top + area.bottom) / 2.0;
+        painter.glyph(index, area.left + 24.0, middle, theme.text)?;
+        let x = area.left + 58.0;
+        let height = area.bottom - area.top;
+        let title = self.fonts.layout(
+            &utf16(name),
+            &self.fonts.title,
+            area.right - 90.0 - x,
+            height,
+        )?;
+        painter.text(&title, x, area.top, theme.text)?;
+        let keys = self
+            .fonts
+            .layout(&utf16(shortcut), &self.fonts.title, 112.0, height)?;
+        unsafe { keys.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING) }?;
+        painter.text(&keys, area.right - 140.0, area.top, theme.muted)
+    }
+
+    fn draw_row(
+        &self,
+        painter: &Painter,
+        icons: &mut HashMap<String, Icon>,
+        key: &str,
+        item: &Candidate,
+        area: D2D_RECT_F,
+        selected: bool,
+    ) -> windows::core::Result<()> {
+        let theme = painter.theme;
+        let top = area.top;
+        let middle = top + ROW / 2.0;
+        let icon = rect(area.left + 18.0, middle - ICON / 2.0, ICON, ICON);
+        self.draw_icon(painter, icons, key, icon, &item.name)?;
+        let x = area.left + 68.0;
+        let width = area.right - 14.0 - x;
+        let title = self
+            .fonts
+            .layout(&utf16(&item.name), &self.fonts.title, width, 22.0)?;
+        if let Some(range) = matched(&item.name, &self.items_query.borrow()) {
+            unsafe { title.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, range) }?;
+        }
+        let text = if selected {
+            theme.selected_text
+        } else {
+            theme.text
+        };
+        painter.text(&title, x, top + 11.0, text)?;
+        let category = Category::of(item);
+        let place = if item.kind == Kind::Application {
+            String::new()
+        } else {
+            Path::new(&item.detail)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| item.detail.clone())
+        };
+        let subtitle = match (category.noun(), place.is_empty()) {
+            ("", _) => place,
+            (noun, true) => noun.to_owned(),
+            (noun, false) => format!("{noun} · {place}"),
+        };
+        if !subtitle.is_empty() {
+            let layout = self
+                .fonts
+                .layout(&utf16(&subtitle), &self.fonts.subtitle, width, 20.0)?;
+            let muted = if selected {
+                theme.selected_text
+            } else {
+                theme.muted
+            };
+            painter.text(&layout, x, top + 33.0, muted)?;
+        }
+        Ok(())
+    }
+
+    fn draw_cell(
+        &self,
+        painter: &Painter,
+        icons: &mut HashMap<String, Icon>,
+        key: &str,
+        item: &Candidate,
+        area: D2D_RECT_F,
+    ) -> windows::core::Result<()> {
+        let middle = (area.left + area.right) / 2.0;
+        let icon = rect(middle - APP_ICON / 2.0, area.top + 10.0, APP_ICON, APP_ICON);
+        self.draw_icon(painter, icons, key, icon, &item.name)?;
+        let width = area.right - area.left - 8.0;
+        let name = self
+            .fonts
+            .layout(&utf16(&item.name), &self.fonts.cell, width, 18.0)?;
+        painter.text(&name, area.left + 4.0, area.top + 78.0, painter.theme.text)
+    }
+
+    fn draw_rows(
+        &self,
+        painter: &Painter,
+        keys: &[(usize, String)],
+        bottom: f32,
+    ) -> windows::core::Result<()> {
+        let theme = painter.theme;
+        let top = self.list_top();
+        painter.clip_aliased(rect(0.0, top, WIDTH, bottom - 1.0 - top));
+        let scroll = self.scroll_now.get();
+        let edge = scroll > 0.5;
+        if edge {
+            let mask = painter.gradient(
+                (0.0, top),
+                (0.0, top + EDGE_FADE),
+                &[
+                    (0.0, color(0.0, 0.0, 0.0, 0.0)),
+                    (1.0, color(0.0, 0.0, 0.0, 1.0)),
+                ],
+            )?;
+            painter.push_opacity(1.0, Some(&mask.cast()?));
+        }
+        let origin = top - scroll;
+        let shift = |area: D2D_RECT_F| D2D_RECT_F {
+            left: area.left,
+            top: area.top + origin,
+            right: area.right,
+            bottom: area.bottom + origin,
+        };
+        let slots = self.slots.borrow();
+        let items = self.items.borrow();
+        let selected = self.selected.get();
+        if let (Some(area), Some((slot, _))) = (self.highlight.get(), slots.get(selected)) {
+            painter.round(shift(area), slot.radius(area), theme.selection)?;
+        }
+        for (slot, area) in slots.iter() {
+            let area = shift(*area);
+            if area.bottom < top || area.top > bottom {
+                continue;
+            }
+            match slot {
+                Slot::Mode(index) => self.draw_mode(painter, *index, area)?,
+                Slot::Head => {
+                    let layout = self.fonts.layout(
+                        &utf16("Gần đây"),
+                        &self.fonts.head,
+                        area.right - area.left - 20.0,
+                        area.bottom - area.top - 8.0,
+                    )?;
+                    painter.text(&layout, area.left + 10.0, area.top + 8.0, theme.muted)?;
+                }
+                Slot::Note => {
+                    let message = self.message.borrow();
+                    let layout = self.fonts.layout(
+                        &utf16(&message),
+                        &self.fonts.title,
+                        area.right - area.left - 36.0,
+                        ROW,
+                    )?;
+                    painter.text(&layout, area.left + 18.0, area.top, theme.muted)?;
+                }
+                _ => {}
+            }
+        }
+        let mut icons = self.icons.borrow_mut();
+        let pointed = self.highlight.get().is_some() && !theme.glass;
+        for (index, key) in keys {
+            let (slot, area) = slots[*index];
+            let area = shift(area);
+            match slot {
+                Slot::Row(item) => self.draw_row(
+                    painter,
+                    &mut icons,
+                    key,
+                    &items[item],
+                    area,
+                    pointed && *index == selected,
+                )?,
+                Slot::Cell(item) => self.draw_cell(painter, &mut icons, key, &items[item], area)?,
+                _ => {}
+            }
+        }
+        if edge {
+            painter.pop();
+        }
+        painter.unclip();
+        Ok(())
+    }
+}
+
+struct Painter<'a> {
+    context: &'a ID2D1DeviceContext,
+    brush: ID2D1SolidColorBrush,
+    glints: ID2D1GradientStopCollection,
+    theme: Theme,
+}
+
+impl<'a> Painter<'a> {
+    fn new(context: &'a ID2D1DeviceContext, theme: Theme) -> windows::core::Result<Self> {
+        let brush = unsafe { context.CreateSolidColorBrush(&theme.text, None) }?;
+        let white = |a| D2D1_COLOR_F {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a,
+        };
+        let glints = stops(
+            context,
+            &[(0.0, white(1.0)), (0.45, white(0.28)), (1.0, white(0.0))],
+        )?;
+        Ok(Self {
+            context,
+            brush,
+            glints,
+            theme,
+        })
+    }
+
+    fn color(&self, color: D2D1_COLOR_F) -> &ID2D1SolidColorBrush {
+        unsafe { self.brush.SetColor(&color) };
+        &self.brush
+    }
+
+    fn fill(&self, area: D2D_RECT_F, color: D2D1_COLOR_F) -> windows::core::Result<()> {
+        unsafe { self.context.FillRectangle(&area, self.color(color)) };
+        Ok(())
+    }
+
+    fn round(
+        &self,
+        area: D2D_RECT_F,
+        radius: f32,
+        color: D2D1_COLOR_F,
+    ) -> windows::core::Result<()> {
+        unsafe {
+            self.context
+                .FillRoundedRectangle(&rounded(area, radius), self.color(color))
+        };
+        Ok(())
+    }
+
+    fn path(
+        &self,
+        points: &[(f32, f32)],
+        closed: bool,
+        color: D2D1_COLOR_F,
+    ) -> windows::core::Result<()> {
+        let factory: ID2D1Factory = unsafe { self.context.GetFactory() }?;
+        let geometry = unsafe { factory.CreatePathGeometry() }?;
+        let sink = unsafe { geometry.Open() }?;
+        let point = |(x, y): (f32, f32)| Vector2 { X: x, Y: y };
+        unsafe {
+            sink.BeginFigure(point(points[0]), D2D1_FIGURE_BEGIN_HOLLOW);
+            for &next in &points[1..] {
+                sink.AddLine(point(next));
+            }
+            sink.EndFigure(if closed {
+                D2D1_FIGURE_END_CLOSED
+            } else {
+                D2D1_FIGURE_END_OPEN
+            });
+            sink.Close()?;
+        }
+        let style = unsafe {
+            factory.CreateStrokeStyle(
+                &D2D1_STROKE_STYLE_PROPERTIES {
+                    startCap: D2D1_CAP_STYLE_ROUND,
+                    endCap: D2D1_CAP_STYLE_ROUND,
+                    lineJoin: D2D1_LINE_JOIN_ROUND,
+                    ..Default::default()
+                },
+                None,
+            )
+        }?;
+        unsafe {
+            self.context
+                .DrawGeometry(&geometry, self.color(color), 1.6, &style)
+        };
+        Ok(())
+    }
+
+    fn glyph(
+        &self,
+        index: usize,
+        x: f32,
+        y: f32,
+        color: D2D1_COLOR_F,
+    ) -> windows::core::Result<()> {
+        let at = |points: &[(f32, f32)]| -> Vec<(f32, f32)> {
+            points.iter().map(|(dx, dy)| (x + dx, y + dy)).collect()
+        };
+        match index {
+            0 => {
+                for (dx, dy) in [(-10.0, -10.0), (2.0, -10.0), (-10.0, 2.0), (2.0, 2.0)] {
+                    self.outline(rect(x + dx, y + dy, 8.0, 8.0), 2.2, color, 1.6);
+                }
+            }
+            1 => {
+                self.path(
+                    &at(&[
+                        (-11.0, -7.0),
+                        (-4.0, -7.0),
+                        (-2.0, -4.5),
+                        (11.0, -4.5),
+                        (11.0, 8.0),
+                        (-11.0, 8.0),
+                    ]),
+                    true,
+                    color,
+                )?;
+                self.path(&at(&[(-11.0, -1.5), (11.0, -1.5)]), false, color)?;
+            }
+            _ => {
+                self.path(
+                    &at(&[
+                        (-5.0, 4.0),
+                        (-11.0, 4.0),
+                        (-11.0, -8.0),
+                        (5.0, -8.0),
+                        (5.0, -2.0),
+                    ]),
+                    false,
+                    color,
+                )?;
+                self.outline(rect(x - 5.0, y - 2.0, 16.0, 11.0), 2.0, color, 1.6);
+            }
+        }
+        Ok(())
+    }
+
+    fn outline(&self, area: D2D_RECT_F, radius: f32, color: D2D1_COLOR_F, width: f32) {
+        unsafe {
+            self.context.DrawRoundedRectangle(
+                &rounded(area, radius),
+                self.color(color),
+                width,
+                None,
+            )
+        };
+    }
+
+    fn round_with(&self, area: D2D_RECT_F, radius: f32, brush: &ID2D1LinearGradientBrush) {
+        unsafe {
+            self.context
+                .FillRoundedRectangle(&rounded(area, radius), brush)
+        };
+    }
+
+    fn gradient(
+        &self,
+        from: (f32, f32),
+        to: (f32, f32),
+        colors: &[(f32, D2D1_COLOR_F)],
+    ) -> windows::core::Result<ID2D1LinearGradientBrush> {
+        let collection = stops(self.context, colors)?;
+        self.linear(from, to, &collection)
+    }
+
+    fn linear(
+        &self,
+        from: (f32, f32),
+        to: (f32, f32),
+        collection: &ID2D1GradientStopCollection,
+    ) -> windows::core::Result<ID2D1LinearGradientBrush> {
+        unsafe {
+            self.context.CreateLinearGradientBrush(
+                &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: Vector2 {
+                        X: from.0,
+                        Y: from.1,
+                    },
+                    endPoint: Vector2 { X: to.0, Y: to.1 },
+                },
+                None,
+                collection,
+            )
+        }
+    }
+
+    fn rim(&self, area: D2D_RECT_F, radius: f32, strength: f32) -> windows::core::Result<()> {
+        let (width, height) = (area.right - area.left, area.bottom - area.top);
+        if width < 4.0 || height < 4.0 {
+            return Ok(());
+        }
+        let inset = |by: f32| {
+            rounded(
+                D2D_RECT_F {
+                    left: area.left + by,
+                    top: area.top + by,
+                    right: area.right - by,
+                    bottom: area.bottom - by,
+                },
+                (radius - by).max(0.0),
+            )
+        };
+        let reach = (width.min(height) * 0.5 + width.max(height) * 0.18) / std::f32::consts::SQRT_2;
+        let gain = 0.75 * strength;
+        let lit = self.linear(
+            (area.left, area.top),
+            (area.left + reach, area.top + reach),
+            &self.glints,
+        )?;
+        let back = self.linear(
+            (area.right, area.bottom),
+            (area.right - reach, area.bottom - reach),
+            &self.glints,
+        )?;
+        for (ring, weight) in [(1.0, 0.85), (2.0, 0.10)] {
+            let shape = inset(ring);
+            unsafe {
+                lit.SetOpacity((weight * 0.42 * gain).min(1.0));
+                self.context.DrawRoundedRectangle(&shape, &lit, 1.0, None);
+                back.SetOpacity((weight * 0.20 * gain).min(1.0));
+                self.context.DrawRoundedRectangle(&shape, &back, 1.0, None);
+            }
+        }
+        let ambient = D2D1_COLOR_F {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 0.24 * strength,
+        };
+        unsafe {
+            self.context
+                .DrawRoundedRectangle(&inset(1.0), self.color(ambient), 1.0, None)
+        };
+        Ok(())
+    }
+
+    fn text(
+        &self,
+        layout: &IDWriteTextLayout,
+        x: f32,
+        y: f32,
+        color: D2D1_COLOR_F,
+    ) -> windows::core::Result<()> {
+        unsafe {
+            self.context.DrawTextLayout(
+                Vector2 { X: x, Y: y },
+                layout,
+                self.color(color),
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+            )
+        };
+        Ok(())
+    }
+
+    fn clip(&self, area: D2D_RECT_F) {
+        unsafe {
+            self.context
+                .PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE)
+        };
+    }
+
+    fn clip_aliased(&self, area: D2D_RECT_F) {
+        unsafe {
+            self.context
+                .PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_ALIASED)
+        };
+    }
+
+    fn unclip(&self) {
+        unsafe { self.context.PopAxisAlignedClip() };
+    }
+
+    fn push_opacity(&self, opacity: f32, mask: Option<&ID2D1Brush>) {
+        let parameters = D2D1_LAYER_PARAMETERS1 {
+            contentBounds: D2D_RECT_F {
+                left: -1e7,
+                top: -1e7,
+                right: 1e7,
+                bottom: 1e7,
+            },
+            geometricMask: ManuallyDrop::new(None),
+            maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: windows_numerics::Matrix3x2::identity(),
+            opacity,
+            opacityBrush: ManuallyDrop::new(mask.cloned()),
+            layerOptions: D2D1_LAYER_OPTIONS1_NONE,
+        };
+        unsafe { self.context.PushLayer(&parameters, None) };
+        let _ = ManuallyDrop::into_inner(parameters.opacityBrush);
+    }
+
+    fn pop(&self) {
+        unsafe { self.context.PopLayer() };
+    }
+
+    fn bitmap(&self, image: &Image) -> windows::core::Result<ID2D1Bitmap1> {
+        unsafe {
+            self.context.CreateBitmap(
+                D2D_SIZE_U {
+                    width: image.width,
+                    height: image.height,
+                },
+                Some(image.pixels.as_ptr().cast()),
+                image.width * 4,
+                &D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+                    ..Default::default()
+                },
+            )
+        }
+    }
+
+    fn image(&self, bitmap: &ID2D1Bitmap1, area: D2D_RECT_F) {
+        unsafe {
+            self.context.DrawBitmap(
+                bitmap,
+                Some(&area),
+                1.0,
+                D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+                None,
+                None,
+            )
+        };
+    }
+}
+
+fn stops(
+    context: &ID2D1DeviceContext,
+    colors: &[(f32, D2D1_COLOR_F)],
+) -> windows::core::Result<ID2D1GradientStopCollection> {
+    let stops: Vec<D2D1_GRADIENT_STOP> = colors
+        .iter()
+        .map(|&(position, color)| D2D1_GRADIENT_STOP { position, color })
+        .collect();
+    let target: &ID2D1RenderTarget = context;
+    unsafe { target.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP) }
+}
+
+fn rounded(area: D2D_RECT_F, radius: f32) -> D2D1_ROUNDED_RECT {
+    D2D1_ROUNDED_RECT {
+        rect: area,
+        radiusX: radius,
+        radiusY: radius,
+    }
+}
+
+fn rect(left: f32, top: f32, width: f32, height: f32) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    }
+}
+
+fn ease(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+fn out_expo(t: f32) -> f32 {
+    if t >= 1.0 {
+        1.0
+    } else {
+        1.0 - 2f32.powf(-10.0 * t)
+    }
+}
+
+fn utf16(text: &str) -> Vec<u16> {
+    text.encode_utf16().collect()
+}
+
+fn position_x(layout: &IDWriteTextLayout, position: usize) -> windows::core::Result<f32> {
+    let (mut x, mut y) = (0.0, 0.0);
+    let mut metrics = DWRITE_HIT_TEST_METRICS::default();
+    unsafe { layout.HitTestTextPosition(position as u32, false, &mut x, &mut y, &mut metrics) }?;
+    Ok(x)
+}
+
+fn text_width(layout: &IDWriteTextLayout) -> windows::core::Result<f32> {
+    let mut metrics = DWRITE_TEXT_METRICS::default();
+    unsafe { layout.GetMetrics(&mut metrics) }?;
+    Ok(metrics.widthIncludingTrailingWhitespace)
+}
+
+fn plain(character: char) -> char {
+    let base = character.nfd().next().unwrap_or(character);
+    let base = match base {
+        'đ' | 'Đ' => 'd',
+        other => other,
+    };
+    base.to_lowercase().next().unwrap_or(base)
+}
+
+fn matched(name: &str, query: &str) -> Option<DWRITE_TEXT_RANGE> {
+    let needle: Vec<char> = query.trim().chars().map(plain).collect();
+    if needle.is_empty() {
+        return None;
+    }
+    let hay: Vec<char> = name.chars().collect();
+    let folded: Vec<char> = hay.iter().copied().map(plain).collect();
+    let start = folded
+        .windows(needle.len())
+        .position(|window| window == needle.as_slice())?;
+    let units = |chars: &[char]| chars.iter().map(|c| c.len_utf16()).sum::<usize>() as u32;
+    Some(DWRITE_TEXT_RANGE {
+        startPosition: units(&hay[..start]),
+        length: units(&hay[start..start + needle.len()]),
+    })
+}
+
+fn icon_source(item: &Candidate) -> (String, Source) {
+    let target = item.target.to_string_lossy().into_owned();
+    match item.kind {
+        Kind::Application => (
+            format!("app:{target}"),
+            item.shell_item
+                .clone()
+                .map_or_else(|| Source::Path(item.target.clone()), Source::Item),
+        ),
+        Kind::Directory => ("<dir>".to_owned(), Source::Path(item.target.clone())),
+        Kind::File => {
+            let extension = Path::new(&item.target)
+                .extension()
+                .map(|extension| extension.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            let own = extension.is_empty()
+                || matches!(
+                    extension.as_str(),
+                    "exe" | "lnk" | "ico" | "url" | "msc" | "cpl" | "scr" | "appref-ms"
+                );
+            let key = if own {
+                format!("file:{target}")
+            } else {
+                format!(".{extension}")
+            };
+            (key, Source::Path(item.target.clone()))
+        }
+    }
+}
+
+fn point(l: LPARAM) -> (i32, i32) {
+    (l as u16 as i16 as i32, (l >> 16) as u16 as i16 as i32)
+}
+
+fn client_size(hwnd: HWND) -> (i32, i32) {
+    let mut client = RECT::default();
+    unsafe { GetClientRect(hwnd, &mut client) };
+    (client.right.max(1), client.bottom.max(1))
+}
+
+fn composition(edit: HWND) -> Vec<u16> {
+    let context = unsafe { ImmGetContext(edit) };
+    if context.is_null() {
+        return Vec::new();
+    }
+    let bytes = unsafe { ImmGetCompositionStringW(context, GCS_COMPSTR, null_mut(), 0) };
+    let mut text = vec![0u16; (bytes.max(0) as usize) / 2];
+    if !text.is_empty() {
+        unsafe {
+            ImmGetCompositionStringW(
+                context,
+                GCS_COMPSTR,
+                text.as_mut_ptr().cast(),
+                (text.len() * 2) as u32,
+            )
+        };
+    }
+    unsafe { ImmReleaseContext(edit, context) };
+    text
+}
+
+fn color(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F { r, g, b, a }
+}
+
+fn system_color(index: SYS_COLOR_INDEX) -> D2D1_COLOR_F {
+    let value = unsafe { GetSysColor(index) };
+    color(
+        (value & 0xff) as f32 / 255.0,
+        ((value >> 8) & 0xff) as f32 / 255.0,
+        ((value >> 16) & 0xff) as f32 / 255.0,
+        1.0,
+    )
+}
+
+fn theme() -> Theme {
+    let mut contrast = HIGHCONTRASTW {
+        cbSize: size_of::<HIGHCONTRASTW>() as u32,
+        ..Default::default()
+    };
+    let high_contrast = unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            contrast.cbSize,
+            (&mut contrast as *mut HIGHCONTRASTW).cast(),
+            0,
+        )
+    } != 0
+        && contrast.dwFlags & HCF_HIGHCONTRASTON != 0;
+    if high_contrast {
+        let window = system_color(COLOR_WINDOW);
+        let text = system_color(COLOR_WINDOWTEXT);
+        return Theme {
+            glass: false,
+            bar_top: window,
+            bar_bottom: window,
+            panel: window,
+            text,
+            field_text: text,
+            muted: text,
+            placeholder: system_color(COLOR_GRAYTEXT),
+            selection: system_color(COLOR_HIGHLIGHT),
+            selected_text: system_color(COLOR_HIGHLIGHTTEXT),
+            accent: system_color(COLOR_HIGHLIGHT),
+            chip: system_color(COLOR_BTNFACE),
+            tile: system_color(COLOR_BTNFACE),
+        };
+    }
+    let white = |a| color(1.0, 1.0, 1.0, a);
+    Theme {
+        glass: true,
+        bar_top: color(0.0, 0.0, 0.0, 0.88),
+        bar_bottom: color(0.10, 0.08, 0.07, 0.62),
+        panel: color(0.09, 0.07, 0.06, 0.42),
+        text: white(0.95),
+        field_text: white(0.96),
+        muted: white(0.55),
+        placeholder: white(0.50),
+        selection: white(0.12),
+        selected_text: white(1.0),
+        accent: color(0.04, 0.45, 0.96, 1.0),
+        chip: white(0.07),
+        tile: white(0.08),
+    }
+}
+
+fn open_target(hwnd: HWND, item: &Candidate) -> bool {
+    if item.kind == Kind::Directory {
+        let shell: windows::core::Result<IShellDispatch> =
+            unsafe { CoCreateInstance(&Shell, None, CLSCTX_INPROC_SERVER) };
+        let Ok(shell) = shell else { return false };
+        let path: Vec<u16> = item.target.encode_wide().collect();
+        let mut argument = VARIANT {
+            Anonymous: VARIANT_0 {
+                Anonymous: ManuallyDrop::new(VARIANT_0_0 {
+                    vt: VT_BSTR,
+                    Anonymous: VARIANT_0_0_0 {
+                        bstrVal: ManuallyDrop::new(BSTR::from_wide(&path)),
+                    },
+                    ..Default::default()
+                }),
+            },
+        };
+        let opened = unsafe { shell.Open(&argument) }.is_ok();
+        let _ = unsafe { VariantClear(&mut argument) };
+        return opened;
+    }
+    let value: Vec<u16> = item.target.encode_wide().chain([0]).collect();
+    let open = wide("open");
+    if let Some(pidl) = &item.shell_item {
+        if value.contains(&u16::from(b'!')) {
+            let activate: windows::core::Result<IApplicationActivationManager> = unsafe {
+                CoCreateInstance(&ApplicationActivationManager, None, CLSCTX_INPROC_SERVER)
+            };
+            if activate
+                .and_then(|manager| unsafe {
+                    manager.ActivateApplication(PCWSTR(value.as_ptr()), PCWSTR::null(), AO_NONE)
+                })
+                .is_ok()
+            {
+                return true;
+            }
+        }
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            fMask: SEE_MASK_INVOKEIDLIST,
+            hwnd,
+            lpVerb: open.as_ptr(),
+            lpIDList: pidl.as_ptr().cast_mut().cast(),
+            nShow: SW_SHOWNORMAL,
+            ..Default::default()
+        };
+        (unsafe { ShellExecuteExW(&mut info) }) != 0
+    } else {
+        unsafe {
+            ShellExecuteW(
+                hwnd,
+                open.as_ptr(),
+                value.as_ptr(),
+                null(),
+                null(),
+                SW_SHOWNORMAL,
+            ) as isize
+                > 32
+        }
+    }
+}
+fn clipboard_history() {
+    let key = |key: u16, up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: key,
+                wScan: 0,
+                dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    let inputs = [
+        key(VK_LWIN, false),
+        key(b'V' as u16, false),
+        key(b'V' as u16, true),
+        key(VK_LWIN, true),
+    ];
+    unsafe {
+        SendInput(
+            inputs.len() as u32,
+            inputs.as_ptr(),
+            size_of::<INPUT>() as i32,
+        )
+    };
+}
+
+fn composing(edit: HWND) -> bool {
+    let context = unsafe { ImmGetContext(edit) };
+    if context.is_null() {
+        return false;
+    }
+    let length = unsafe { ImmGetCompositionStringW(context, GCS_COMPSTR, null_mut(), 0) };
+    unsafe { ImmReleaseContext(edit, context) };
+    length > 0
+}

@@ -1,0 +1,410 @@
+use std::cell::RefCell;
+use std::mem::size_of;
+use windows::Foundation::{IPropertyValue, PropertyValue, Size};
+use windows::Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat};
+use windows::Graphics::Effects::{
+    IGraphicsEffect, IGraphicsEffect_Impl, IGraphicsEffectSource, IGraphicsEffectSource_Impl,
+};
+use windows::System::DispatcherQueueController;
+use windows::UI::Color;
+use windows::UI::Composition::Desktop::DesktopWindowTarget;
+use windows::UI::Composition::{
+    CompositionBrush, CompositionColorBrush, CompositionDrawingSurface,
+    CompositionEffectSourceParameter, CompositionGraphicsDevice,
+    CompositionRoundedRectangleGeometry, Compositor, ContainerVisual, SpriteVisual,
+};
+use windows::Win32::Foundation::{E_INVALIDARG, HMODULE, HWND, POINT, SIZE};
+use windows::Win32::Graphics::Direct2D::Common::{D2D1_BORDER_MODE_HARD, D2D1_COLOR_F};
+use windows::Win32::Graphics::Direct2D::{
+    CLSID_D2D1GaussianBlur, CLSID_D2D1Saturation, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED, D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,
+    D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
+    D2D1_SATURATION_PROP_SATURATION, D2D1CreateFactory, ID2D1Device, ID2D1DeviceContext,
+    ID2D1Factory1,
+};
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP,
+};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
+};
+use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::System::WinRT::Composition::{
+    ICompositionDrawingSurfaceInterop, ICompositionGraphicsDeviceInterop,
+    ICompositorDesktopInterop, ICompositorInterop,
+};
+use windows::Win32::System::WinRT::Graphics::Direct2D::{
+    GRAPHICS_EFFECT_PROPERTY_MAPPING, IGraphicsEffectD2D1Interop, IGraphicsEffectD2D1Interop_Impl,
+};
+use windows::Win32::System::WinRT::{
+    CreateDispatcherQueueController, DQTAT_COM_STA, DQTYPE_THREAD_CURRENT, DispatcherQueueOptions,
+};
+use windows::core::{GUID, HSTRING, IInspectable, Interface, PCWSTR, Result, implement};
+use windows_numerics::{Matrix3x2, Vector2, Vector3};
+
+const FROST: f32 = 16.0;
+const VIBRANCE: f32 = 1.65;
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct Shape {
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub height: f32,
+    pub radius: f32,
+}
+
+struct Layer {
+    visual: ContainerVisual,
+    geometry: CompositionRoundedRectangleGeometry,
+    tint: CompositionColorBrush,
+    shape: Option<Shape>,
+    color: Color,
+}
+
+pub struct Scene {
+    _queue: DispatcherQueueController,
+    _target: DesktopWindowTarget,
+    graphics: CompositionGraphicsDevice,
+    _surface: CompositionDrawingSurface,
+    root: ContainerVisual,
+    layers: Vec<Layer>,
+    content: SpriteVisual,
+    interop: ICompositionDrawingSurfaceInterop,
+    size: (i32, i32),
+}
+
+impl Scene {
+    pub fn new(hwnd: HWND, width: i32, height: i32, layers: usize) -> Result<Self> {
+        let queue = unsafe {
+            CreateDispatcherQueueController(DispatcherQueueOptions {
+                dwSize: size_of::<DispatcherQueueOptions>() as u32,
+                threadType: DQTYPE_THREAD_CURRENT,
+                apartmentType: DQTAT_COM_STA,
+            })
+        }?;
+        let compositor = Compositor::new()?;
+        let target = unsafe {
+            compositor
+                .cast::<ICompositorDesktopInterop>()?
+                .CreateDesktopWindowTarget(hwnd, false)
+        }?;
+        let root = compositor.CreateContainerVisual()?;
+        root.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
+        target.SetRoot(&root)?;
+        let children = root.Children()?;
+        let frost = frost(&compositor)?;
+        let mut built = Vec::with_capacity(layers);
+        for _ in 0..layers {
+            let visual = compositor.CreateContainerVisual()?;
+            let geometry = compositor.CreateRoundedRectangleGeometry()?;
+            visual.SetClip(&compositor.CreateGeometricClipWithGeometry(&geometry)?)?;
+            visual.SetIsVisible(false)?;
+            let blur = compositor.CreateSpriteVisual()?;
+            blur.SetBrush(&frost)?;
+            blur.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
+            let tint = compositor.CreateColorBrush()?;
+            let cover = compositor.CreateSpriteVisual()?;
+            cover.SetBrush(&tint)?;
+            cover.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
+            let parts = visual.Children()?;
+            parts.InsertAtTop(&blur)?;
+            parts.InsertAtTop(&cover)?;
+            children.InsertAtTop(&visual)?;
+            built.push(Layer {
+                visual,
+                geometry,
+                tint,
+                shape: None,
+                color: Color::default(),
+            });
+        }
+        let graphics = unsafe {
+            compositor
+                .cast::<ICompositorInterop>()?
+                .CreateGraphicsDevice(&direct2d()?)
+        }?;
+        let surface = graphics.CreateDrawingSurface(
+            Size {
+                Width: width as f32,
+                Height: height as f32,
+            },
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            DirectXAlphaMode::Premultiplied,
+        )?;
+        let content = compositor.CreateSpriteVisual()?;
+        content.SetBrush(&compositor.CreateSurfaceBrushWithSurface(&surface)?)?;
+        content.SetSize(Vector2 {
+            X: width as f32,
+            Y: height as f32,
+        })?;
+        children.InsertAtTop(&content)?;
+        let interop = surface.cast()?;
+        Ok(Self {
+            _queue: queue,
+            _target: target,
+            graphics,
+            _surface: surface,
+            root,
+            layers: built,
+            content,
+            interop,
+            size: (width, height),
+        })
+    }
+
+    pub fn resize(&mut self, width: i32, height: i32) -> Result<()> {
+        if self.size == (width, height) {
+            return Ok(());
+        }
+        unsafe {
+            self.interop.Resize(SIZE {
+                cx: width,
+                cy: height,
+            })
+        }?;
+        self.content.SetSize(Vector2 {
+            X: width as f32,
+            Y: height as f32,
+        })?;
+        self.size = (width, height);
+        Ok(())
+    }
+
+    pub fn set_glass(&mut self, index: usize, shape: Option<Shape>) -> Result<()> {
+        let layer = &mut self.layers[index];
+        if layer.shape == shape {
+            return Ok(());
+        }
+        match shape {
+            Some(shape) => {
+                let size = Vector2 {
+                    X: shape.width,
+                    Y: shape.height,
+                };
+                layer.visual.SetOffset(Vector3 {
+                    X: shape.left,
+                    Y: shape.top,
+                    Z: 0.0,
+                })?;
+                layer.visual.SetSize(size)?;
+                layer.geometry.SetSize(size)?;
+                layer.geometry.SetCornerRadius(Vector2 {
+                    X: shape.radius,
+                    Y: shape.radius,
+                })?;
+                layer.visual.SetIsVisible(true)?;
+            }
+            None => layer.visual.SetIsVisible(false)?,
+        }
+        layer.shape = shape;
+        Ok(())
+    }
+
+    pub fn set_tint(&mut self, index: usize, color: D2D1_COLOR_F) -> Result<()> {
+        let layer = &mut self.layers[index];
+        let channel = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let color = Color {
+            A: channel(color.a),
+            R: channel(color.r),
+            G: channel(color.g),
+            B: channel(color.b),
+        };
+        if layer.color != color {
+            layer.tint.SetColor(color)?;
+            layer.color = color;
+        }
+        Ok(())
+    }
+
+    pub fn set_opacity(&self, index: usize, opacity: f32) -> Result<()> {
+        self.layers[index].visual.SetOpacity(opacity)
+    }
+
+    pub fn set_presence(&self, opacity: f32, scale: f32, center: Vector2) -> Result<()> {
+        self.root.SetOpacity(opacity)?;
+        self.root.SetCenterPoint(Vector3 {
+            X: center.X,
+            Y: center.Y,
+            Z: 0.0,
+        })?;
+        self.root.SetScale(Vector3 {
+            X: scale,
+            Y: scale,
+            Z: 1.0,
+        })
+    }
+
+    pub fn recover(&self) -> Result<()> {
+        unsafe {
+            self.graphics
+                .cast::<ICompositionGraphicsDeviceInterop>()?
+                .SetRenderingDevice(&direct2d()?)
+        }
+    }
+
+    pub fn draw(
+        &self,
+        scale: f32,
+        paint: impl FnOnce(&ID2D1DeviceContext) -> Result<()>,
+    ) -> Result<()> {
+        let mut offset = POINT::default();
+        let context: ID2D1DeviceContext = unsafe { self.interop.BeginDraw(None, &mut offset) }?;
+        let shift = Matrix3x2::translation(offset.x as f32, offset.y as f32);
+        unsafe {
+            context.SetTransform(&shift);
+            context.Clear(Some(&D2D1_COLOR_F::default()));
+            context.SetTransform(&(Matrix3x2::scale(scale, scale) * shift));
+        }
+        let painted = paint(&context);
+        let ended = unsafe { self.interop.EndDraw() };
+        painted.and(ended)
+    }
+}
+
+#[implement(IGraphicsEffect, IGraphicsEffectSource, IGraphicsEffectD2D1Interop)]
+struct Effect {
+    name: RefCell<HSTRING>,
+    id: GUID,
+    source: IGraphicsEffectSource,
+    properties: Vec<(u32, IInspectable)>,
+}
+
+impl IGraphicsEffect_Impl for Effect_Impl {
+    fn Name(&self) -> Result<HSTRING> {
+        Ok(self.name.borrow().clone())
+    }
+
+    fn SetName(&self, name: &HSTRING) -> Result<()> {
+        self.name.replace(name.clone());
+        Ok(())
+    }
+}
+
+impl IGraphicsEffectSource_Impl for Effect_Impl {}
+
+impl IGraphicsEffectD2D1Interop_Impl for Effect_Impl {
+    fn GetEffectId(&self) -> Result<GUID> {
+        Ok(self.id)
+    }
+
+    fn GetNamedPropertyMapping(
+        &self,
+        _name: &PCWSTR,
+        _index: *mut u32,
+        _mapping: *mut GRAPHICS_EFFECT_PROPERTY_MAPPING,
+    ) -> Result<()> {
+        Err(E_INVALIDARG.into())
+    }
+
+    fn GetPropertyCount(&self) -> Result<u32> {
+        Ok(self.properties.len() as u32)
+    }
+
+    fn GetProperty(&self, index: u32) -> Result<IPropertyValue> {
+        self.properties
+            .iter()
+            .find(|(key, _)| *key == index)
+            .map_or_else(|| Err(E_INVALIDARG.into()), |(_, value)| value.cast())
+    }
+
+    fn GetSource(&self, index: u32) -> Result<IGraphicsEffectSource> {
+        if index == 0 {
+            Ok(self.source.clone())
+        } else {
+            Err(E_INVALIDARG.into())
+        }
+    }
+
+    fn GetSourceCount(&self) -> Result<u32> {
+        Ok(1)
+    }
+}
+
+fn effect(
+    name: &str,
+    id: GUID,
+    source: IGraphicsEffectSource,
+    properties: Vec<(u32, IInspectable)>,
+) -> IGraphicsEffect {
+    Effect {
+        name: RefCell::new(HSTRING::from(name)),
+        id,
+        source,
+        properties,
+    }
+    .into()
+}
+
+fn frost(compositor: &Compositor) -> Result<CompositionBrush> {
+    let built = (|| -> Result<CompositionBrush> {
+        let source: IGraphicsEffectSource =
+            CompositionEffectSourceParameter::Create(&HSTRING::from("backdrop"))?.cast()?;
+        let blur = effect(
+            "frost",
+            CLSID_D2D1GaussianBlur,
+            source,
+            vec![
+                (
+                    D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
+                    PropertyValue::CreateSingle(FROST)?,
+                ),
+                (
+                    D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0 as u32,
+                    PropertyValue::CreateUInt32(D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED.0 as u32)?,
+                ),
+                (
+                    D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32,
+                    PropertyValue::CreateUInt32(D2D1_BORDER_MODE_HARD.0 as u32)?,
+                ),
+            ],
+        );
+        let vivid = effect(
+            "vivid",
+            CLSID_D2D1Saturation,
+            blur.cast()?,
+            vec![(
+                D2D1_SATURATION_PROP_SATURATION.0 as u32,
+                PropertyValue::CreateSingle(VIBRANCE)?,
+            )],
+        );
+        let brush = compositor.CreateEffectFactory(&vivid)?.CreateBrush()?;
+        brush.SetSourceParameter(
+            &HSTRING::from("backdrop"),
+            &compositor.CreateHostBackdropBrush()?,
+        )?;
+        brush.cast()
+    })();
+    match built {
+        Ok(brush) => Ok(brush),
+        Err(_) => compositor.CreateHostBackdropBrush()?.cast(),
+    }
+}
+
+fn direct2d() -> Result<ID2D1Device> {
+    let device = [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP]
+        .into_iter()
+        .find_map(|driver| create_d3d(driver).ok())
+        .ok_or_else(windows::core::Error::from_thread)?;
+    let factory: ID2D1Factory1 =
+        unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }?;
+    unsafe { factory.CreateDevice(&device.cast::<IDXGIDevice>()?) }
+}
+
+fn create_d3d(driver: D3D_DRIVER_TYPE) -> Result<ID3D11Device> {
+    let mut device = None;
+    unsafe {
+        D3D11CreateDevice(
+            None,
+            driver,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            None,
+        )
+    }?;
+    device.ok_or_else(windows::core::Error::from_thread)
+}
