@@ -115,13 +115,13 @@ In-process `Catalog + SearchIndex` benchmarks on synthetic corpora containing re
 
 | Benchmark | Sample / Workload | Measured Result |
 |---|---|---|
-| **Memory scaling (`100k` to `1.0M` items)** | `100k`, `300k`, `600k`, `1.0M` items | 7.4 MB (95 ms), 22.6 MB (373 ms), 44.3 MB (746 ms), 72.4 MB (1,006 ms); OLS fit 75.6 B/item (`R^2 = 0.9998`) |
-| **1,000,016-item query distribution** | `n = 300` (20 rounds x 15 patterns) | p50 2.95 ms, p95 11.23 ms, p99 13.49 ms, max 15.97 ms (all < 16.67 ms 60 Hz frame) |
-| **USN incremental update storm** | 20,000 events (8k create, 6k rename, 6k delete) | 25 ms including `SearchIndex::update` |
-| **16-thread parallel read throughput** | `n = 1,600` concurrent queries on 250k items | 216 ms wall time (7,407 QPS); p50 0.91 ms, p95 6.11 ms, p99 23.49 ms |
-| **Binary disk snapshot round-trip** | 250,000 items write + read + count parity | 13.1 MB (~55 B/item); write 54 ms (~243 MB/s), read 84 ms (~156 MB/s) |
-| **Adversarial input fuzzing** | 10,000 randomized inputs x 7 parsers (~70k calls) | 37 ms total, 0 panics, 0 hangs |
-| **Repeated churn leak check** | 50 cycles x 3,000 USN ops (150,000 mutations) | 59 ms total, exact baseline `(50004, 12)` preserved (0 slot leaks) |
+| **Memory scaling (`100k` to `1.0M` items)** | `100k`, `300k`, `600k`, `1.0M` items | 7.2 MB (68 ms), 21.4 MB (225 ms), 43.3 MB (434 ms), 70.1 MB (759 ms); OLS fit 73.4 B/item (`R^2 = 0.9996`) |
+| **1,000,016-item query distribution** | `n = 300` (20 rounds x 15 patterns) | p50 2.48 ms, p95 9.37 ms, p99 11.11 ms, max 13.58 ms (all < 16.67 ms 60 Hz frame) |
+| **USN incremental update storm** | 20,000 events (8k create, 6k rename, 6k delete) | 18 ms including `SearchIndex::update` |
+| **16-thread parallel read throughput** | `n = 1,600` concurrent queries on 250k items | 177 ms wall time (9,039 QPS); p50 0.84 ms, p95 3.53 ms, p99 8.75 ms |
+| **Binary disk snapshot round-trip** | 250,000 items write + read + count parity | 13.1 MB (~55 B/item); write 45 ms (~291 MB/s), read 67 ms (~196 MB/s) |
+| **Adversarial input fuzzing** | 10,000 randomized inputs x 7 parsers (~70k calls) | 30 ms total, 0 panics, 0 hangs |
+| **Repeated churn leak check** | 50 cycles x 3,000 USN ops (150,000 mutations) | 33 ms total, exact baseline `(50004, 12)` preserved (0 slot leaks) |
 
 ### 3. Live Windows Service, Real-Time USN & 97% RAM Pressure
 

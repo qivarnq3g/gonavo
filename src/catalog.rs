@@ -1,10 +1,33 @@
 use memchr::memmem::Finder;
+use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::ffi::OsString;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+
+#[derive(Default)]
+struct U32Hasher(u64);
+
+impl Hasher for U32Hasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ u64::from(b);
+        }
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.0 = u64::from(value).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+type FastU32Map = HashMap<u32, u8, BuildHasherDefault<U32Hasher>>;
 
 const MAGIC: &[u8; 8] = b"GONAVO02";
 const MFT_RECORD_MASK: u64 = (1 << 48) - 1;
@@ -405,7 +428,7 @@ impl Catalog {
 
     pub fn content_slots(&self, extensions: &[String], limit: usize) -> Vec<Slot> {
         let mut out = Vec::with_capacity(limit.min(256));
-        let mut noise_cache = HashMap::new();
+        let mut noise_cache = FastU32Map::default();
         let mut ext_buf = [0u8; 10];
         for (position, entry) in self.entries.iter().enumerate() {
             if entry.id == FREE || entry.directory {
@@ -447,7 +470,7 @@ impl Catalog {
         out
     }
 
-    fn dir_noise(&self, mut parent: u64, cache: &mut HashMap<u32, u8>) -> u8 {
+    fn dir_noise(&self, mut parent: u64, cache: &mut FastU32Map) -> u8 {
         let mut chain = [(0u32, 0u8); 16];
         let mut depth = 0usize;
         let mut inherited = 0u8;
@@ -494,7 +517,7 @@ impl Catalog {
         acc
     }
 
-    fn quick_noise(&self, position: usize, folded_leaf: &str, cache: &mut HashMap<u32, u8>) -> u8 {
+    fn quick_noise(&self, position: usize, folded_leaf: &str, cache: &mut FastU32Map) -> u8 {
         let leaf = file_noise(folded_leaf).max(segment_noise(folded_leaf));
         if leaf == 2 {
             return 2;
@@ -885,22 +908,54 @@ impl Catalog {
         (self.len() - directories, directories)
     }
 
+    pub fn shrink_to_fit(&mut self) {
+        self.entries.shrink_to_fit();
+        self.slots.shrink_to_fit();
+        self.extra.shrink_to_fit();
+        for list in self.extra.values_mut() {
+            list.shrink_to_fit();
+        }
+        self.names.shrink_to_fit();
+        self.free.shrink_to_fit();
+        if self.dirty.is_empty() {
+            self.dirty = Vec::new();
+        } else {
+            self.dirty.shrink_to_fit();
+        }
+        if self.changed.is_empty() {
+            self.changed = Vec::new();
+        } else {
+            self.changed.shrink_to_fit();
+        }
+    }
+
     fn order(&self, left: (&[u8], u32), right: (&[u8], u32)) -> std::cmp::Ordering {
         left.0.cmp(right.0).then_with(|| {
             let (left, right) = (
                 &self.entries[left.1 as usize],
                 &self.entries[right.1 as usize],
             );
-            decode(self.name(left))
-                .cmp(&decode(self.name(right)))
+            let left_raw = self.name(left);
+            let right_raw = self.name(right);
+            let name_cmp = if left_raw.is_ascii() && right_raw.is_ascii() {
+                left_raw.cmp(right_raw)
+            } else {
+                decode(left_raw).cmp(&decode(right_raw))
+            };
+            name_cmp
                 .then(left.id.cmp(&right.id))
                 .then(left.parent.cmp(&right.parent))
         })
     }
 
     fn folded(&self, positions: impl Iterator<Item = u32>) -> (Vec<u8>, Vec<(u32, u32, u32)>) {
-        let mut folded = Vec::new();
-        let mut rows = Vec::new();
+        let hint = positions.size_hint().0;
+        let mut folded = Vec::with_capacity(if hint == self.entries.len() {
+            self.names.len()
+        } else {
+            hint.saturating_mul(24)
+        });
+        let mut rows = Vec::with_capacity(hint.min(self.entries.len()));
         for position in positions {
             let entry = &self.entries[position as usize];
             if entry.id == FREE {
@@ -920,6 +975,7 @@ impl Catalog {
     pub fn search_index(&mut self) -> SearchIndex {
         self.dirty = Vec::new();
         self.changed = Vec::new();
+        self.shrink_to_fit();
         let (folded, rows) = self.folded(0..self.entries.len() as u32);
         let mut names = Vec::with_capacity(folded.len() + rows.len());
         let mut ends = Vec::with_capacity(rows.len());
@@ -930,6 +986,11 @@ impl Catalog {
             names.push(0);
             slots.push(position);
         }
+        drop(rows);
+        drop(folded);
+        names.shrink_to_fit();
+        ends.shrink_to_fit();
+        slots.shrink_to_fit();
         SearchIndex {
             names,
             ends,
@@ -1089,7 +1150,7 @@ impl SearchIndex {
         let finder = Finder::new(pattern.as_bytes()).into_owned();
         let needle = parsed.text.as_str();
         let mut heap: BinaryHeap<(u8, u8, u16, u32)> = BinaryHeap::with_capacity(limit + 1);
-        let mut dir_cache: HashMap<u32, u8> = HashMap::new();
+        let mut dir_cache = FastU32Map::default();
         let mut consider = |name_bytes: &[u8], slot: u32| {
             if !parsed.accepts(name_bytes) {
                 return;
@@ -1215,35 +1276,42 @@ impl SearchIndex {
         if tokens.len() != 1 || limit == 0 || tokens[0].len() < 2 {
             return Vec::new();
         }
-        let first = tokens[0][0];
-        let mut best: Vec<(i32, u32)> = Vec::new();
-        let mut dir_cache: HashMap<u32, u8> = HashMap::new();
-        let mut push = |name: &[u8], slot: u32| {
+        let token = tokens[0];
+        let first = token[0];
+        let rest = &token[1..];
+        let mut best: BinaryHeap<Reverse<(i32, u32)>> = BinaryHeap::with_capacity(limit + 1);
+        let mut dir_cache = FastU32Map::default();
+        let mut push = |name: &[u8], slot: u32, first_pos: Option<usize>| {
             if !query.accepts(name) {
                 return;
             }
-            if !tokens
-                .iter()
-                .all(|token| crate::fuzzy::is_subsequence(token, name))
+            let matched = match first_pos {
+                Some(pos) => crate::fuzzy::is_subsequence(rest, &name[pos + 1..]),
+                None => crate::fuzzy::is_subsequence(token, name),
+            };
+            if !matched {
+                return;
+            }
+            let Some(raw_score) = crate::fuzzy::score_subsequence(token, name) else {
+                return;
+            };
+            if best.len() == limit
+                && let Some(&Reverse((min_score, _))) = best.peek()
+                && raw_score <= min_score
             {
                 return;
             }
-            let Some(raw_score) = crate::fuzzy::score_tokens(&tokens, name) else {
-                return;
-            };
             let noise = std::str::from_utf8(name).map_or(0, |folded| {
                 catalog.quick_noise(slot as usize, folded, &mut dir_cache)
             });
             let score = raw_score - i32::from(noise) * 45;
             if best.len() < limit {
-                best.push((score, slot));
-            } else if let Some((min_index, &(min_score, _))) = best
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, (existing, _))| *existing)
+                best.push(Reverse((score, slot)));
+            } else if let Some(&Reverse((min_score, _))) = best.peek()
                 && score > min_score
             {
-                best[min_index] = (score, slot);
+                best.pop();
+                best.push(Reverse((score, slot)));
             }
         };
 
@@ -1273,17 +1341,18 @@ impl SearchIndex {
             let end = ends[row] as usize;
             let slot = self.slots[row];
             if !catalog.is_dirty(slot as usize) {
-                push(&names[start..end], slot);
+                push(&names[start..end], slot, Some(found - start));
             }
             row += 1;
             position = end + 1;
         }
 
         for &(slot, start, end) in &self.delta {
-            push(&self.delta_names[start as usize..end as usize], slot);
+            push(&self.delta_names[start as usize..end as usize], slot, None);
         }
 
-        best.sort_unstable_by(|a, b| {
+        let mut ranked: Vec<(i32, u32)> = best.into_iter().map(|Reverse(pair)| pair).collect();
+        ranked.sort_unstable_by(|a, b| {
             b.0.cmp(&a.0).then_with(|| {
                 let left = &catalog.entries[a.1 as usize];
                 let right = &catalog.entries[b.1 as usize];
@@ -1293,7 +1362,7 @@ impl SearchIndex {
                     .then(left.id.cmp(&right.id))
             })
         });
-        best.into_iter().map(|(_, slot)| Slot(slot)).collect()
+        ranked.into_iter().map(|(_, slot)| Slot(slot)).collect()
     }
 }
 

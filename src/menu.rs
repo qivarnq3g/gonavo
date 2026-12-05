@@ -97,6 +97,7 @@ pub struct Options {
     pub y: i32,
     pub right_align: bool,
     pub dark: Option<bool>,
+    pub initial_hover: bool,
 }
 
 struct Row {
@@ -402,6 +403,10 @@ pub fn show(owner: HWND, entries: Vec<Entry>, options: Options) -> usize {
     let _ = scene.set_tint(0, tint);
     let _ = scene.set_opacity(0, 1.0);
 
+    let initial_hover = options
+        .initial_hover
+        .then(|| rows.iter().position(|r| !r.entry.separator))
+        .flatten();
     let state = State {
         scene,
         factory,
@@ -413,7 +418,7 @@ pub fn show(owner: HWND, entries: Vec<Entry>, options: Options) -> usize {
         text_l,
         scale,
         dark,
-        hover: None,
+        hover: initial_hover,
         tracking: false,
         opened: Instant::now(),
         done: false,
@@ -729,11 +734,7 @@ unsafe extern "system" fn menu_proc(
         WM_MOUSELEAVE => {
             let changed = with_active(|state| {
                 state.tracking = false;
-                if state.hover.take().is_some() {
-                    true
-                } else {
-                    false
-                }
+                state.hover.take().is_some()
             })
             .unwrap_or(false);
             if changed {

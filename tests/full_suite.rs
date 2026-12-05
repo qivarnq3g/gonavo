@@ -1,0 +1,504 @@
+use flate2::Compression;
+use flate2::write::DeflateEncoder;
+use gonavo::actions;
+use gonavo::calc;
+use gonavo::catalog::{Catalog, Record};
+use gonavo::content::{self, ContentQuery};
+use gonavo::fuzzy;
+use gonavo::i18n::{
+    ALL_SETTINGS, Language, LanguageSetting, format_content_action, format_drive,
+    format_tray_update, format_update_available, strings,
+};
+use gonavo::launcher::Hotkey;
+use gonavo::menu::Entry;
+use gonavo::settings::{ALL_GLASS_STYLES, HOTKEYS, Settings};
+use gonavo::update;
+use std::fs;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+fn make_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for &(name, data) in entries {
+        let local_offset = out.len() as u32;
+        let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(data).unwrap();
+        let compressed = encoder.finish().unwrap();
+        out.extend_from_slice(&[0x50, 0x4B, 0x03, 0x04]);
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&8u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(&compressed);
+
+        central.extend_from_slice(&[0x50, 0x4B, 0x01, 0x02]);
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&8u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&local_offset.to_le_bytes());
+        central.extend_from_slice(name.as_bytes());
+    }
+    let cd_offset = out.len() as u32;
+    out.extend_from_slice(&central);
+    out.extend_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+fn temp_dir(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "gonavo_full_{label}_{}_{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn rec(id: u64, parent: u64, directory: bool, name: &str) -> Record {
+    Record {
+        id,
+        parent,
+        reason: 0,
+        directory,
+        name: name.encode_utf16().collect(),
+    }
+}
+
+#[test]
+fn full_content_search_formats_vietnamese_cancellation_and_speed() {
+    let dir = temp_dir("content");
+
+    let txt = dir.join("notes.txt");
+    fs::write(&txt, "Kế hoạch ngân sách quý 4 năm 2026\nChi phí tối ưu").unwrap();
+
+    let utf16le = dir.join("utf16le.txt");
+    let mut le = vec![0xFF, 0xFE];
+    for u in "Thông báo hội nghị đặc biệt".encode_utf16() {
+        le.extend_from_slice(&u.to_le_bytes());
+    }
+    fs::write(&utf16le, le).unwrap();
+
+    let utf16be = dir.join("utf16be.txt");
+    let mut be = vec![0xFE, 0xFF];
+    for u in "Quarterly Revenue Summary".encode_utf16() {
+        be.extend_from_slice(&u.to_be_bytes());
+    }
+    fs::write(&utf16be, be).unwrap();
+
+    let docx = dir.join("contract.docx");
+    let docx_bytes = make_zip(&[(
+        "word/document.xml",
+        b"<w:document><w:body><w:p><w:r><w:t>H\xe1\xbb\xa3p \xc4\x91\xe1\xbb\x93ng cung c\xe1\xba\xa5p thi\xe1\xba\xbft b\xe1\xbb\x8b &amp; b\xe1\xba\xa3o h\xc3\xa0nh</w:t></w:r></w:p></w:body></w:document>",
+    )]);
+    fs::write(&docx, docx_bytes).unwrap();
+
+    let xlsx = dir.join("budget.xlsx");
+    let xlsx_bytes = make_zip(&[(
+        "xl/sharedStrings.xml",
+        b"<sst><si><t>Doanh thu th\xc3\xa1ng 12</t></si><si><t>L\xe1\xbb\xa3i nhu\xe1\xba\xadn r\xc3\xb2ng</t></si></sst>",
+    )]);
+    fs::write(&xlsx, xlsx_bytes).unwrap();
+
+    let pptx = dir.join("deck.pptx");
+    let pptx_bytes = make_zip(&[(
+        "ppt/slides/slide1.xml",
+        b"<p:sld><p:cSld><a:p><a:r><a:t>Architecture Roadmap Milestone</a:t></a:r></a:p></p:cSld></p:sld>",
+    )]);
+    fs::write(&pptx, pptx_bytes).unwrap();
+
+    let binary = dir.join("fake.txt");
+    let mut bin_data = vec![0u8; 256];
+    bin_data[0..4].copy_from_slice(&[0x89, 0x50, 0x4E, 0x47]);
+    bin_data.extend_from_slice(b"ngan sach");
+    fs::write(&binary, bin_data).unwrap();
+
+    let bomb = dir.join("oversized.docx");
+    let huge_xml = vec![b'A'; 7 * 1024 * 1024];
+    fs::write(&bomb, make_zip(&[("word/document.xml", &huge_xml)])).unwrap();
+
+    let all_paths = vec![
+        txt.clone(),
+        utf16le.clone(),
+        utf16be.clone(),
+        docx.clone(),
+        xlsx.clone(),
+        pptx.clone(),
+        binary.clone(),
+        bomb.clone(),
+    ];
+
+    let cancel = AtomicU64::new(1);
+
+    let q_txt = ContentQuery::parse("in: ngan sach").unwrap();
+    let res = content::search_paths(&all_paths, &q_txt, &cancel, 1);
+    assert_eq!(res.len(), 1);
+    assert_eq!(res[0].name, "notes.txt");
+    assert!(res[0].detail.contains("ngân sách"));
+
+    let q_le = ContentQuery::parse("content: hoi nghi").unwrap();
+    let res_le = content::search_paths(&all_paths, &q_le, &cancel, 1);
+    assert_eq!(res_le.len(), 1);
+    assert_eq!(res_le[0].name, "utf16le.txt");
+
+    let q_be = ContentQuery::parse("text: revenue summary").unwrap();
+    let res_be = content::search_paths(&all_paths, &q_be, &cancel, 1);
+    assert_eq!(res_be.len(), 1);
+    assert_eq!(res_be[0].name, "utf16be.txt");
+
+    let q_docx = ContentQuery::parse("nd: hop dong").unwrap();
+    let res_docx = content::search_paths(&all_paths, &q_docx, &cancel, 1);
+    assert_eq!(res_docx.len(), 1);
+    assert_eq!(res_docx[0].name, "contract.docx");
+    assert!(res_docx[0].detail.contains('&'));
+
+    let q_xlsx = ContentQuery::parse("in: .xlsx doanh thu").unwrap();
+    assert_eq!(q_xlsx.extensions, vec!["xlsx"]);
+    let res_xlsx = content::search_paths(&all_paths, &q_xlsx, &cancel, 1);
+    assert_eq!(res_xlsx.len(), 1);
+    assert_eq!(res_xlsx[0].name, "budget.xlsx");
+
+    let q_pptx = ContentQuery::parse("in: roadmap milestone").unwrap();
+    let res_pptx = content::search_paths(&all_paths, &q_pptx, &cancel, 1);
+    assert_eq!(res_pptx.len(), 1);
+    assert_eq!(res_pptx[0].name, "deck.pptx");
+
+    let q_bomb = ContentQuery::parse("in: AAAAAA").unwrap();
+    let res_bomb = content::search_paths(&[bomb], &q_bomb, &cancel, 1);
+    assert!(res_bomb.is_empty());
+
+    let cancelled = content::search_paths(&all_paths, &q_txt, &cancel, 999);
+    assert!(cancelled.is_empty());
+
+    assert_eq!(
+        content::parse_content_action(&content::content_action_target("  test query  ")),
+        Some("test query")
+    );
+
+    let mut bulk_paths = Vec::with_capacity(200);
+    let filler = "The quick brown fox jumps over the lazy dog.\n".repeat(400);
+    for i in 0..200 {
+        let p = dir.join(format!("bulk_{i}.txt"));
+        if i == 199 {
+            fs::write(&p, format!("{filler}\nUniqueGonavoNeedle2026\n")).unwrap();
+        } else {
+            fs::write(&p, &filler).unwrap();
+        }
+        bulk_paths.push(p);
+    }
+    let start = Instant::now();
+    let q_bulk = ContentQuery::parse("in: uniquegonavoneedle2026").unwrap();
+    let res_bulk = content::search_paths(&bulk_paths, &q_bulk, &cancel, 1);
+    let elapsed_ms = start.elapsed().as_millis();
+    assert_eq!(res_bulk.len(), 1);
+    assert_eq!(res_bulk[0].name, "bulk_199.txt");
+    eprintln!("[CONTENT_BENCH] files=200 (~3.6MB total) scan={elapsed_ms}ms");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn full_calculator_and_unit_base_conversions() {
+    assert_eq!(calc::evaluate("2 + 3 * 4").as_deref(), Some("14"));
+    assert_eq!(calc::evaluate("(10 + 20) / 5").as_deref(), Some("6"));
+    assert_eq!(calc::evaluate("2^10").as_deref(), Some("1024"));
+    assert_eq!(calc::evaluate("sqrt(144)").as_deref(), Some("12"));
+    assert_eq!(calc::evaluate("200 * 15%").as_deref(), Some("30"));
+    assert_eq!(calc::evaluate("100 c to f").as_deref(), Some("212 °F"));
+    assert_eq!(calc::evaluate("32 f to c").as_deref(), Some("0 °C"));
+    assert_eq!(calc::evaluate("0 c to k").as_deref(), Some("273.15 K"));
+    assert_eq!(calc::evaluate("2 gb to mb").as_deref(), Some("2048 MB"));
+    assert_eq!(calc::evaluate("255 to hex").as_deref(), Some("0xFF"));
+    assert_eq!(calc::evaluate("0xff to dec").as_deref(), Some("255"));
+    assert_eq!(calc::evaluate("42 to bin").as_deref(), Some("0b101010"));
+    assert!(calc::evaluate("10 km to mi").unwrap().contains("mi"));
+    assert!(calc::evaluate("5 kg to lb").unwrap().contains("lb"));
+    assert!(calc::evaluate("2.5 hours to min").unwrap().contains("150"));
+    assert!(calc::candidate("2+2", Language::Vi).is_some());
+    assert!(calc::evaluate("2026-12-05").is_none());
+    assert!(calc::evaluate("hello world").is_none());
+    assert!(calc::evaluate("42").is_none());
+}
+
+#[test]
+fn full_i18n_all_nine_languages_complete_and_non_empty() {
+    let all_langs = [
+        Language::En,
+        Language::Vi,
+        Language::ZhCn,
+        Language::Ja,
+        Language::Ru,
+        Language::Ko,
+        Language::Es,
+        Language::Fr,
+        Language::De,
+    ];
+    for lang in all_langs {
+        let s = strings(lang);
+        let fields = [
+            s.placeholder,
+            s.mode_apps,
+            s.mode_files,
+            s.mode_actions,
+            s.mode_clipboard,
+            s.chip_app,
+            s.chip_action,
+            s.chip_document,
+            s.chip_folder,
+            s.chip_image,
+            s.chip_media,
+            s.chip_other,
+            s.chip_web,
+            s.chip_calc,
+            s.head_recent,
+            s.head_web,
+            s.searching,
+            s.loading_apps,
+            s.no_apps,
+            s.no_actions,
+            s.loading_recent,
+            s.no_recent,
+            s.no_results,
+            s.service_unavailable,
+            s.open_failed,
+            s.tray_open,
+            s.tray_settings,
+            s.tray_update,
+            s.tray_exit,
+            s.menu_open,
+            s.menu_open_browser,
+            s.menu_copy_result,
+            s.menu_reveal,
+            s.menu_copy_path,
+            s.menu_copy_url,
+            s.menu_run_admin,
+            s.menu_pin_quick,
+            s.menu_properties,
+            s.footer_open,
+            s.footer_copy,
+            s.footer_reveal,
+            s.footer_menu,
+            s.web_search_prefix,
+            s.web_search_detail,
+            s.web_suggestion_detail,
+            s.web_direct_detail,
+            s.calc_detail,
+            s.content_action_prefix,
+            s.content_action_detail,
+            s.content_hint,
+            s.hotkey_busy_start,
+            s.hotkey_busy_keep,
+            s.settings_title,
+            s.settings_open_error,
+            s.settings_save_error,
+            s.settings_startup_error,
+            s.version_prefix,
+            s.page_general,
+            s.page_search,
+            s.page_about,
+            s.general_hotkey,
+            s.general_language,
+            s.general_appearance,
+            s.style_standard,
+            s.style_liquid,
+            s.style_light,
+            s.style_lite,
+            s.general_startup,
+            s.general_note,
+            s.lang_auto,
+            s.search_drives_title,
+            s.search_drives_note,
+            s.search_no_drives,
+            s.drive_prefix,
+            s.search_web_title,
+            s.search_web_note,
+            s.search_web_toggle,
+            s.search_service_title,
+            s.search_service_status,
+            s.service_running,
+            s.service_stopped,
+            s.service_stopped_note,
+            s.service_missing,
+            s.service_missing_note,
+            s.service_portable,
+            s.service_portable_active,
+            s.service_portable_note,
+            s.about_desc,
+            s.update_section,
+            s.update_idle,
+            s.update_checking,
+            s.update_uptodate,
+            s.update_available,
+            s.update_downloading,
+            s.update_launched,
+            s.update_failed,
+            s.update_btn_check,
+            s.update_btn_install,
+            s.update_btn_releases,
+            s.about_feedback,
+            s.about_email,
+            s.group_system,
+            s.group_settings,
+            s.group_tools,
+            s.confirm_restart,
+            s.confirm_shutdown,
+            s.confirm_signout,
+        ];
+        for field in fields {
+            assert!(!field.trim().is_empty(), "empty field in {lang:?}");
+        }
+        assert!(!format_drive(lang, 'C', "Windows").is_empty());
+        assert!(!format_drive(lang, 'D', "").is_empty());
+        assert!(format_update_available(lang, "0.2.17").contains("0.2.17"));
+        assert!(format_tray_update(lang, "0.2.17").contains("0.2.17"));
+        assert!(format_content_action(lang, "report").contains("report"));
+        assert!(!actions::candidates(lang).is_empty());
+        for style in ALL_GLASS_STYLES {
+            assert!(!style.label(lang).is_empty());
+        }
+        for setting in ALL_SETTINGS {
+            assert!(!setting.menu_label(lang).is_empty());
+        }
+    }
+}
+
+#[test]
+fn full_menu_settings_and_update_helpers() {
+    let e1 = Entry::item(1, "Open\tEnter");
+    assert_eq!(e1.id, 1);
+    assert_eq!(e1.label, "Open");
+    assert_eq!(e1.shortcut, "Enter");
+    assert!(!e1.checked && !e1.separator);
+
+    let e2 = Entry::checked_item(2, "Liquid Glass", true);
+    assert_eq!(e2.id, 2);
+    assert_eq!(e2.label, "Liquid Glass");
+    assert!(e2.shortcut.is_empty());
+    assert!(e2.checked && !e2.separator);
+
+    let sep = Entry::separator();
+    assert!(sep.separator);
+    assert_eq!(sep.id, 0);
+
+    for hotkey in HOTKEYS {
+        assert!(Hotkey::parse(hotkey).is_some());
+    }
+    for style in ALL_GLASS_STYLES {
+        for lang_setting in ALL_SETTINGS {
+            let s = Settings {
+                hotkey: "Ctrl+Space".to_owned(),
+                excluded: "DE".to_owned(),
+                web_suggestions: false,
+                language: lang_setting,
+                glass_style: style,
+            };
+            let parsed = Settings::parse(&s.render());
+            assert_eq!(parsed, s);
+            assert!(parsed.searches(std::path::Path::new(r"C:\test.txt")));
+            assert!(!parsed.searches(std::path::Path::new(r"D:\test.txt")));
+            assert!(!parsed.searches(std::path::Path::new(r"E:\test.txt")));
+        }
+    }
+    assert_eq!(
+        LanguageSetting::parse("vi-VN"),
+        LanguageSetting::Fixed(Language::Vi)
+    );
+    assert!(update::is_newer("0.2.16", "0.2.17"));
+    assert!(!update::is_newer("0.2.17", "0.2.17"));
+    assert!(!update::is_newer("0.2.17", "0.2.16"));
+}
+
+#[test]
+fn full_fuzzy_and_catalog_engine_invariants() {
+    let pairs = [
+        ("vsc", "visual studio code"),
+        ("bctk", "bao cao tong ket quy 4.pdf"),
+        ("gmv", "gonavo menu viewer"),
+        ("cfg", "config.toml"),
+        ("rs", "launcher_window.rs"),
+        ("xyz", "alpha beta gamma"),
+    ];
+    for &(needle, hay) in &pairs {
+        let nb = needle.as_bytes();
+        let hb = hay.as_bytes();
+        let full = fuzzy::score(nb, hb);
+        if fuzzy::is_subsequence(nb, hb) {
+            assert_eq!(full, fuzzy::score_subsequence(nb, hb));
+        } else {
+            assert!(full.is_none());
+        }
+        let nc: Vec<char> = needle.chars().collect();
+        let hc: Vec<char> = hay.chars().collect();
+        if let Some(pos) = fuzzy::match_positions(&nc, &hc) {
+            assert_eq!(pos.len(), nc.len());
+            for (idx, &p) in pos.iter().enumerate() {
+                assert_eq!(hc[p], nc[idx]);
+                if idx > 0 {
+                    assert!(p > pos[idx - 1]);
+                }
+            }
+        }
+    }
+
+    let mut catalog = Catalog::new(42, 100);
+    catalog.insert_link(rec(20, 5, true, "Users"));
+    catalog.insert_link(rec(21, 20, true, "Documents"));
+    catalog.insert_link(rec(22, 20, true, "node_modules"));
+    catalog.insert_link(rec(30, 21, false, "Báo cáo tổng kết.docx"));
+    catalog.insert_link(rec(31, 21, false, "notes.txt"));
+    catalog.insert_link(rec(32, 22, false, "package.json"));
+    catalog.insert_link(rec(33, 22, false, "readme.txt"));
+    catalog.remove_unreachable();
+    let index = catalog.search_index();
+
+    let fuzzy_hits = index.fuzzy_ids(&catalog, "bctk", 10);
+    assert!(!fuzzy_hits.is_empty());
+    let first = catalog.path("C:\\", fuzzy_hits[0]).unwrap();
+    assert!(first.to_string_lossy().contains("Báo cáo tổng kết.docx"));
+
+    let content_all = catalog.content_slots(&[], 10);
+    assert!(content_all.len() >= 2);
+    let top_content = catalog.path("C:\\", content_all[0]).unwrap();
+    assert!(top_content.to_string_lossy().contains("Documents"));
+
+    let content_docx = catalog.content_slots(&["docx".to_owned()], 10);
+    assert_eq!(content_docx.len(), 1);
+    assert!(
+        catalog
+            .path("C:\\", content_docx[0])
+            .unwrap()
+            .to_string_lossy()
+            .ends_with(".docx")
+    );
+}

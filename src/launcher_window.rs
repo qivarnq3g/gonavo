@@ -95,7 +95,9 @@ const CARET_TIMER: usize = 3;
 const FRAME_TIMER: usize = 4;
 const CLIPBOARD_TIMER: usize = 5;
 const WEB_DEBOUNCE_TIMER: usize = 6;
+const IDLE_TRIM_TIMER: usize = 7;
 const WEB_DEBOUNCE_MS: u32 = 140;
+const IDLE_TRIM_MS: u32 = 15_000;
 const WORK_DONE: u32 = WM_APP + 1;
 const ICON_DONE: u32 = WM_APP + 2;
 const TRAY_EVENT: u32 = WM_APP + 3;
@@ -718,6 +720,8 @@ fn run_window(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
         settings_window::open(hwnd);
     } else if visible {
         ui.show(false);
+    } else {
+        unsafe { SetTimer(hwnd, IDLE_TRIM_TIMER, IDLE_TRIM_MS, None) };
     }
     let mut message = MSG::default();
     loop {
@@ -897,6 +901,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                 if let Some(job) = ui.web_pending.borrow_mut().take() {
                     let _ = ui.web_outgoing.send(job);
                 }
+            }
+            IDLE_TRIM_TIMER => {
+                unsafe { KillTimer(hwnd, IDLE_TRIM_TIMER) };
+                ui.trim_idle_memory();
             }
             _ => {}
         },
@@ -1284,6 +1292,7 @@ impl Ui {
                 y: cursor.y,
                 right_align: false,
                 dark: None,
+                initial_hover: false,
             },
         );
         match chosen {
@@ -1384,6 +1393,7 @@ impl Ui {
 
     fn show(&self, select: bool) {
         let hwnd = self.hwnd.get();
+        unsafe { KillTimer(hwnd, IDLE_TRIM_TIMER) };
         self.maybe_refresh_apps();
         self.theme.set(theme(self.settings.borrow().glass_style));
         self.place();
@@ -1421,7 +1431,42 @@ impl Ui {
         self.cursor.set(None);
         self.settings_hover.set(false);
         self.presence.set(Presence::Closing(Instant::now()));
+        unsafe { SetTimer(self.hwnd.get(), IDLE_TRIM_TIMER, IDLE_TRIM_MS, None) };
         self.animate();
+    }
+
+    fn trim_idle_memory(&self) {
+        if self.presence.get() != Presence::Hidden {
+            return;
+        }
+        {
+            let mut found = self.found.borrow_mut();
+            found.clear();
+            found.shrink_to_fit();
+        }
+        {
+            let mut items = self.items.borrow_mut();
+            items.clear();
+            items.shrink_to_fit();
+        }
+        {
+            let mut slots = self.slots.borrow_mut();
+            slots.clear();
+            slots.shrink_to_fit();
+        }
+        {
+            let mut web = self.web_suggestions.borrow_mut();
+            web.clear();
+            web.shrink_to_fit();
+        }
+        self.web_cache.borrow_mut().clear();
+        self.recent.borrow_mut().take();
+        {
+            let mut icons = self.icons.borrow_mut();
+            icons.retain(|key, _| key.starts_with("glyph:") || key.starts_with("app:"));
+            icons.shrink_to_fit();
+        }
+        broker::compact_heap();
     }
 
     fn animate(&self) {
@@ -2557,6 +2602,7 @@ impl Ui {
                 y,
                 right_align: false,
                 dark: None,
+                initial_hover: at.is_none(),
             },
         );
         self.menu_open.set(false);

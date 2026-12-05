@@ -9,7 +9,8 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
-use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapCompact};
+use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapCompact, SetProcessWorkingSetSizeEx};
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
 
 const RESULT_LIMIT: usize = 20;
@@ -17,12 +18,13 @@ const DRIVE_LIMIT: usize = 26;
 const CONTENT_PREFIX: &str = "\x01content\t";
 const CONTENT_LIMIT: usize = 320;
 
-fn compact_heap() {
+pub fn compact_heap() {
     unsafe {
         let heap = GetProcessHeap();
         if !heap.is_null() {
             HeapCompact(heap, 0);
         }
+        SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0);
     }
 }
 
@@ -255,6 +257,7 @@ fn build(volume: &Volume) -> io::Result<(Catalog, SearchIndex)> {
         if volume.refresh(&mut catalog, volume.journal()?)?.is_some() {
             catalog.remove_unreachable();
             let index = catalog.search_index();
+            compact_heap();
             return Ok((catalog, index));
         }
     }

@@ -375,10 +375,12 @@ impl Volume {
     }
 
     pub fn build(&self, journal: Journal) -> io::Result<Catalog> {
-        match self.build_mft(journal) {
-            Ok(catalog) => Ok(catalog),
-            Err(_) => self.build_enum_usn(journal),
-        }
+        let mut catalog = match self.build_mft(journal) {
+            Ok(catalog) => catalog,
+            Err(_) => self.build_enum_usn(journal)?,
+        };
+        catalog.shrink_to_fit();
+        Ok(catalog)
     }
 
     fn build_mft(&self, journal: Journal) -> io::Result<Catalog> {

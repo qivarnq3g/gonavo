@@ -190,8 +190,8 @@ def plot_scaling_and_1m_latency():
     ax = axes[0]
     style_axes(ax, "both")
     counts_k = np.array([100, 300, 600, 1000], dtype=float)
-    priv_mb = np.array([7.4, 22.6, 44.3, 72.4], dtype=float)
-    build_ms = [95, 373, 746, 1006]
+    priv_mb = np.array([7.2, 21.4, 43.3, 70.1], dtype=float)
+    build_ms = [68, 225, 434, 759]
 
     slope, intercept = np.polyfit(counts_k, priv_mb, 1)
     pred = slope * counts_k + intercept
@@ -233,7 +233,7 @@ def plot_scaling_and_1m_latency():
     ax = axes[1]
     style_axes(ax, "y")
     pcts = ["p50\n(Median)", "p95", "p99", "Max"]
-    vals = [2.95, 11.23, 13.49, 15.97]
+    vals = [2.48, 9.37, 11.11, 13.58]
     bars = ax.bar(pcts, vals, width=0.62, color=BLUE)
     ax.axhline(
         16.67,
@@ -282,7 +282,7 @@ def plot_scaling_and_1m_latency():
         0.07,
         0.03,
         "Scope: In-process Catalog + SearchIndex (no IPC/ACL). 1M benchmark: 20 rounds x 15 queries (nearest-rank percentiles).\n"
-        "Additional checks: 20,000-event USN storm in 25 ms; 16-thread parallel throughput 7,407 QPS (250k items); 10k adversarial fuzz 0 panics.",
+        "Additional checks: 20,000-event USN storm in 18 ms; 16-thread parallel throughput 9,039 QPS (250k items); 10k adversarial fuzz 0 panics.",
         fontsize=7.8,
         color=MUTED,
         linespacing=1.35,

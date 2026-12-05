@@ -53,6 +53,13 @@ pub fn score(needle: &[u8], hay: &[u8]) -> Option<i32> {
     if !is_subsequence(needle, hay) {
         return None;
     }
+    score_subsequence(needle, hay)
+}
+
+pub fn score_subsequence(needle: &[u8], hay: &[u8]) -> Option<i32> {
+    if needle.is_empty() {
+        return Some(0);
+    }
     let raw = if needle.len() <= MAX_DP_NEEDLE && hay.len() <= MAX_DP_HAY {
         score_dp(needle, hay)
     } else {
@@ -69,61 +76,46 @@ fn score_dp(needle: &[u8], hay: &[u8]) -> i32 {
     const NEG: i32 = i32::MIN / 4;
     let m = needle.len();
     let n = hay.len();
-    let mut prev_match = [NEG; MAX_DP_HAY];
-    let mut prev_best = [NEG; MAX_DP_HAY];
-    let mut curr_match = [NEG; MAX_DP_HAY];
-    let mut curr_best = [NEG; MAX_DP_HAY];
+    let mut prev_buf = [NEG; MAX_DP_HAY];
+    let mut curr_buf = [NEG; MAX_DP_HAY];
+    let mut prev_match = &mut prev_buf[..n];
+    let mut curr_match = &mut curr_buf[..n];
 
+    let first = needle[0];
     for j in 0..n {
-        if hay[j] == needle[0] {
+        if hay[j] == first {
             prev_match[j] = 16 + byte_bonus(hay, j) - (j as i32).min(12);
         }
-        prev_best[j] = if j == 0 {
-            prev_match[0]
-        } else {
-            prev_best[j - 1].max(prev_match[j])
-        };
     }
 
     for i in 1..m {
         let want = needle[i];
         let mut best_gap = NEG;
-        for j in 0..n {
-            curr_match[j] = NEG;
-            if j > 0 {
-                let start_gap = if prev_match[j - 1] > NEG / 2 {
-                    prev_match[j - 1] - 3
-                } else {
-                    NEG
-                };
-                let extend_gap = if best_gap > NEG / 2 {
-                    best_gap - 1
-                } else {
-                    NEG
-                };
-                best_gap = start_gap.max(extend_gap);
-            }
-            if j >= i && hay[j] == want {
-                let consec = if prev_match[j - 1] > NEG / 2 {
-                    prev_match[j - 1] + 12
-                } else {
-                    NEG
-                };
-                let prior = consec.max(best_gap);
-                if prior > NEG / 2 {
-                    curr_match[j] = prior + 16 + byte_bonus(hay, j);
-                }
-            }
-            curr_best[j] = if j == 0 {
-                curr_match[0]
+        curr_match[0] = NEG;
+        for j in 1..n {
+            let prev = prev_match[j - 1];
+            let start_gap = if prev > NEG / 2 { prev - 3 } else { NEG };
+            let extend_gap = if best_gap > NEG / 2 {
+                best_gap - 1
             } else {
-                curr_best[j - 1].max(curr_match[j])
+                NEG
             };
+            best_gap = start_gap.max(extend_gap);
+            if j >= i && hay[j] == want {
+                let consec = if prev > NEG / 2 { prev + 12 } else { NEG };
+                let prior = consec.max(best_gap);
+                curr_match[j] = if prior > NEG / 2 {
+                    prior + 16 + byte_bonus(hay, j)
+                } else {
+                    NEG
+                };
+            } else {
+                curr_match[j] = NEG;
+            }
         }
-        prev_match[..n].copy_from_slice(&curr_match[..n]);
-        prev_best[..n].copy_from_slice(&curr_best[..n]);
+        std::mem::swap(&mut prev_match, &mut curr_match);
     }
-    prev_best[n - 1]
+    prev_match.iter().copied().max().unwrap_or(NEG)
 }
 
 fn score_greedy(needle: &[u8], hay: &[u8]) -> i32 {
@@ -188,12 +180,12 @@ pub fn match_positions(needle: &[char], hay: &[char]) -> Option<Vec<usize>> {
         return Some(out);
     }
     const NEG: i32 = i32::MIN / 4;
-    let mut match_score = vec![vec![NEG; n]; m];
-    let mut back = vec![vec![0usize; n]; m];
+    let mut match_score = vec![NEG; m * n];
+    let mut back = vec![0usize; m * n];
 
     for j in 0..n {
         if hay[j] == needle[0] {
-            match_score[0][j] = 16 + char_bonus(hay, j) - (j as i32).min(12);
+            match_score[j] = 16 + char_bonus(hay, j) - (j as i32).min(12);
         }
     }
 
@@ -201,13 +193,12 @@ pub fn match_positions(needle: &[char], hay: &[char]) -> Option<Vec<usize>> {
         let want = needle[i];
         let mut best_gap = NEG;
         let mut best_gap_pos = 0usize;
+        let prev_row = (i - 1) * n;
+        let curr_row = i * n;
         for j in 0..n {
             if j > 0 {
-                let start_gap = if match_score[i - 1][j - 1] > NEG / 2 {
-                    match_score[i - 1][j - 1] - 3
-                } else {
-                    NEG
-                };
+                let prev = match_score[prev_row + j - 1];
+                let start_gap = if prev > NEG / 2 { prev - 3 } else { NEG };
                 let extend_gap = if best_gap > NEG / 2 {
                     best_gap - 1
                 } else {
@@ -221,26 +212,24 @@ pub fn match_positions(needle: &[char], hay: &[char]) -> Option<Vec<usize>> {
                 }
             }
             if j >= i && hay[j] == want {
-                let consec = if match_score[i - 1][j - 1] > NEG / 2 {
-                    match_score[i - 1][j - 1] + 12
-                } else {
-                    NEG
-                };
+                let prev = match_score[prev_row + j - 1];
+                let consec = if prev > NEG / 2 { prev + 12 } else { NEG };
                 if consec >= best_gap && consec > NEG / 2 {
-                    match_score[i][j] = consec + 16 + char_bonus(hay, j);
-                    back[i][j] = j - 1;
+                    match_score[curr_row + j] = consec + 16 + char_bonus(hay, j);
+                    back[curr_row + j] = j - 1;
                 } else if best_gap > NEG / 2 {
-                    match_score[i][j] = best_gap + 16 + char_bonus(hay, j);
-                    back[i][j] = best_gap_pos;
+                    match_score[curr_row + j] = best_gap + 16 + char_bonus(hay, j);
+                    back[curr_row + j] = best_gap_pos;
                 }
             }
         }
     }
 
     let (mut best_j, mut best_val) = (0, NEG);
+    let last_row = (m - 1) * n;
     for j in 0..n {
-        if match_score[m - 1][j] > best_val {
-            best_val = match_score[m - 1][j];
+        if match_score[last_row + j] > best_val {
+            best_val = match_score[last_row + j];
             best_j = j;
         }
     }
@@ -252,7 +241,7 @@ pub fn match_positions(needle: &[char], hay: &[char]) -> Option<Vec<usize>> {
     for i in (0..m).rev() {
         positions[i] = cur;
         if i > 0 {
-            cur = back[i][cur];
+            cur = back[i * n + cur];
         }
     }
     Some(positions)

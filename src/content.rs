@@ -213,7 +213,9 @@ pub fn search_paths(
         return Vec::new();
     }
     let deadline = Instant::now() + SCAN_BUDGET;
+    let finder = memchr::memmem::Finder::new(query.folded.as_bytes());
     let mut buffer = Vec::new();
+    let mut lower_buf = Vec::new();
     let mut results = Vec::new();
     let mut seen = HashSet::new();
     for path in paths {
@@ -224,7 +226,8 @@ pub fn search_paths(
         if !seen.insert(key) {
             continue;
         }
-        if let Some(snippet) = match_file(path, &query.folded, &mut buffer)
+        if let Some(snippet) =
+            match_file_with(path, &query.folded, &finder, &mut buffer, &mut lower_buf)
             && let Some(mut candidate) = crate::launcher::from_path(path.clone())
         {
             candidate.kind = Kind::File;
@@ -244,6 +247,18 @@ pub fn search_paths(
 }
 
 pub fn match_file(path: &Path, folded_needle: &str, buffer: &mut Vec<u8>) -> Option<String> {
+    let finder = memchr::memmem::Finder::new(folded_needle.as_bytes());
+    let mut lower_buf = Vec::new();
+    match_file_with(path, folded_needle, &finder, buffer, &mut lower_buf)
+}
+
+fn match_file_with(
+    path: &Path,
+    folded_needle: &str,
+    finder: &memchr::memmem::Finder<'_>,
+    buffer: &mut Vec<u8>,
+    lower_buf: &mut Vec<u8>,
+) -> Option<String> {
     if folded_needle.is_empty() {
         return None;
     }
@@ -252,8 +267,8 @@ pub fn match_file(path: &Path, folded_needle: &str, buffer: &mut Vec<u8>) -> Opt
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
-    let meta = fs::metadata(path).ok()?;
-    let size = meta.len();
+    let mut file = File::open(path).ok()?;
+    let size = file.metadata().ok()?.len();
     if size == 0 {
         return None;
     }
@@ -263,21 +278,28 @@ pub fn match_file(path: &Path, folded_needle: &str, buffer: &mut Vec<u8>) -> Opt
             return None;
         }
         buffer.clear();
-        File::open(path).ok()?.read_to_end(buffer).ok()?;
+        file.read_to_end(buffer).ok()?;
         let text = extract_office_text(buffer, &ext)?;
-        return find_snippet(&text, folded_needle);
+        return find_snippet_with(&text, finder, folded_needle.len());
     }
     if size > MAX_TEXT_BYTES {
         return None;
     }
     buffer.clear();
-    let mut file = File::open(path).ok()?;
     file.read_to_end(buffer).ok()?;
     if looks_binary(buffer) {
         return None;
     }
+    if buffer.is_ascii() {
+        lower_buf.clear();
+        lower_buf.extend(buffer.iter().map(u8::to_ascii_lowercase));
+        finder.find(lower_buf)?;
+        if let Ok(text) = std::str::from_utf8(buffer) {
+            return find_snippet_with(text, finder, folded_needle.len());
+        }
+    }
     let text = decode_text(buffer);
-    find_snippet(&text, folded_needle)
+    find_snippet_with(&text, finder, folded_needle.len())
 }
 
 fn looks_binary(bytes: &[u8]) -> bool {
@@ -502,30 +524,45 @@ pub fn find_snippet(text: &str, folded_needle: &str) -> Option<String> {
     if folded_needle.is_empty() {
         return None;
     }
-    let needle_bytes = folded_needle.as_bytes();
+    let finder = memchr::memmem::Finder::new(folded_needle.as_bytes());
+    find_snippet_with(text, &finder, folded_needle.len())
+}
+
+fn find_snippet_with(
+    text: &str,
+    finder: &memchr::memmem::Finder<'_>,
+    needle_len: usize,
+) -> Option<String> {
+    if needle_len == 0 {
+        return None;
+    }
+    let mut folded_line = String::new();
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let folded_line = fold(trimmed);
-        if let Some(pos) = memchr::memmem::find(folded_line.as_bytes(), needle_bytes) {
-            return Some(format_snippet(
-                trimmed,
-                pos,
-                folded_line.len(),
-                needle_bytes.len(),
-            ));
+        folded_line.clear();
+        if trimmed.is_ascii() {
+            folded_line.reserve(trimmed.len());
+            for b in trimmed.bytes() {
+                folded_line.push(b.to_ascii_lowercase() as char);
+            }
+        } else {
+            folded_line.push_str(&fold(trimmed));
+        }
+        if let Some(pos) = finder.find(folded_line.as_bytes()) {
+            return Some(format_snippet(trimmed, pos, folded_line.len(), needle_len));
         }
     }
     let collapsed = collapse_whitespace(text);
     let folded_all = fold(&collapsed);
-    let pos = memchr::memmem::find(folded_all.as_bytes(), needle_bytes)?;
+    let pos = finder.find(folded_all.as_bytes())?;
     Some(format_snippet(
         &collapsed,
         pos,
         folded_all.len(),
-        needle_bytes.len(),
+        needle_len,
     ))
 }
 

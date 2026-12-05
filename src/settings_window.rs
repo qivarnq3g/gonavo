@@ -776,25 +776,25 @@ impl Window {
         hits.push((Hit::Hotkey, area));
         y += ROW_H;
         let row = rect(x0, y, x1, y + ROW_H);
+        let lang_label = self.settings.language.menu_label(lang);
+        let area = self.popup(painter, pal, row, &lang_label, Hit::Language);
         painter.text(
             text.general_language,
             &self.fonts.body,
-            rect(x0 + 10.0, row.top, x1 - 190.0, row.bottom),
+            rect(x0 + 10.0, row.top, area.left - 12.0, row.bottom),
             pal.text,
         );
-        let lang_label = self.settings.language.menu_label(lang);
-        let area = self.popup(painter, pal, row, &lang_label, Hit::Language);
         hits.push((Hit::Language, area));
         y += ROW_H;
         let row = rect(x0, y, x1, y + ROW_H);
+        let style_label = self.settings.glass_style.label(lang);
+        let area = self.popup(painter, pal, row, style_label, Hit::Appearance);
         painter.text(
             text.general_appearance,
             &self.fonts.body,
-            rect(x0 + 10.0, row.top, x1 - 210.0, row.bottom),
+            rect(x0 + 10.0, row.top, area.left - 12.0, row.bottom),
             pal.text,
         );
-        let style_label = self.settings.glass_style.label(lang);
-        let area = self.popup(painter, pal, row, style_label, Hit::Appearance);
         hits.push((Hit::Appearance, area));
         y += ROW_H;
         let row = rect(x0, y, x1, y + ROW_H);
@@ -921,17 +921,17 @@ impl Window {
             None => (text.service_missing, 0xFF3B30, text.service_missing_note),
         };
         let bottom = self.group(painter, pal, x0, x1, y, &[ROW_H]);
-        painter.text(
-            text.search_service_status,
-            &self.fonts.body,
-            rect(x0 + 12.0, y, x1 - 170.0, bottom),
-            pal.text,
-        );
         let width = self.fonts.width(status, &self.fonts.value);
         let pill_h = 22.0;
         let pill_y = (y + bottom - pill_h) / 2.0;
         let pill_right = x1 - 12.0;
         let pill_left = pill_right - width - 26.0;
+        painter.text(
+            text.search_service_status,
+            &self.fonts.body,
+            rect(x0 + 12.0, y, pill_left - 12.0, bottom),
+            pal.text,
+        );
         painter.round(
             rect(pill_left, pill_y, pill_right, pill_y + pill_h),
             pill_h / 2.0,
@@ -1010,24 +1010,34 @@ impl Window {
             }
             _ => (text.update_btn_check, false, true),
         };
-        painter.text(
-            text.update_section,
-            &self.fonts.bold,
-            rect(x0 + 12.0, card_top + 7.0, x1 - 160.0, card_top + 25.0),
-            pal.text,
-        );
-        painter.text(
-            &status_text,
-            &self.fonts.small,
-            rect(x0 + 12.0, card_top + 27.0, x1 - 155.0, card_top + 51.0),
-            pal.text2,
-        );
         let btn_w = (self.fonts.width(btn_label, &self.fonts.body) + 26.0).clamp(112.0, 170.0);
         let btn_rect = rect(
             x1 - 12.0 - btn_w,
             card_top + 13.0,
             x1 - 12.0,
             card_top + 41.0,
+        );
+        painter.text(
+            text.update_section,
+            &self.fonts.bold,
+            rect(
+                x0 + 12.0,
+                card_top + 7.0,
+                btn_rect.left - 12.0,
+                card_top + 25.0,
+            ),
+            pal.text,
+        );
+        painter.text(
+            &status_text,
+            &self.fonts.small,
+            rect(
+                x0 + 12.0,
+                card_top + 27.0,
+                btn_rect.left - 12.0,
+                card_top + 51.0,
+            ),
+            pal.text2,
         );
         let btn_hover = btn_enabled && self.hovered == Some(Hit::UpdateAction);
         let btn_fill = if btn_primary {
@@ -1129,16 +1139,19 @@ impl Window {
                 pal.hover,
             );
         }
+        let email_value = format!("{EMAIL_ADDRESS} \u{2197}");
+        let email_w = self.fonts.width(&email_value, &self.fonts.value);
+        let email_left = (x1 - 12.0 - email_w - 6.0).max(x0 + 150.0);
         painter.text(
             text.about_email,
             &self.fonts.body,
-            rect(x0 + 12.0, row4.top, x1 - 210.0, row4.bottom),
+            rect(x0 + 12.0, row4.top, email_left - 10.0, row4.bottom),
             pal.accent,
         );
         painter.text(
-            &format!("{EMAIL_ADDRESS} \u{2197}"),
+            &email_value,
             &self.fonts.value,
-            rect(x1 - 220.0, row4.top, x1 - 12.0, row4.bottom),
+            rect(email_left, row4.top, x1 - 12.0, row4.bottom),
             if self.hovered == Some(Hit::OpenEmail) {
                 pal.accent
             } else {
@@ -1643,6 +1656,7 @@ fn choose_appearance(hwnd: HWND) {
             y: point.y + 4,
             right_align: true,
             dark: Some(dark),
+            initial_hover: false,
         },
     );
     let Some(&picked) = chosen
@@ -1700,6 +1714,7 @@ fn choose_language(hwnd: HWND) {
             y: point.y + 4,
             right_align: true,
             dark: Some(dark),
+            initial_hover: false,
         },
     );
     let Some(&picked) = chosen
@@ -1758,6 +1773,7 @@ fn choose_hotkey(hwnd: HWND) {
             y: point.y + 4,
             right_align: true,
             dark: Some(dark),
+            initial_hover: false,
         },
     );
     let Some(label) = chosen.checked_sub(1).and_then(|index| options.get(index)) else {
@@ -1908,6 +1924,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                     *state = None;
                 }
             });
+            crate::broker::compact_heap();
             0
         }
         _ => unsafe { DefWindowProcW(hwnd, message, w, l) },
