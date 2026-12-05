@@ -1,0 +1,92 @@
+# Gonavo
+
+[![CI](https://github.com/qivarnq3g/gonavo/actions/workflows/ci.yml/badge.svg)](https://github.com/qivarnq3g/gonavo/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/qivarnq3g/gonavo)](https://github.com/qivarnq3g/gonavo/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Platform: Windows 11 x64](https://img.shields.io/badge/Platform-Windows%2011%20x64-0078D6.svg)](https://github.com/qivarnq3g/gonavo/releases)
+
+A fast, lightweight Windows 11 x64 keyboard launcher and real-time NTFS file indexer written in Rust.
+
+Gonavo reads the NTFS Master File Table (MFT) and tracks changes live through the USN Journal in a lightweight Windows service, paired with a native Direct2D / Windows.UI.Composition frosted-glass launcher that stays out of your way until you press `Alt+Space`.
+
+## Features
+
+- **Real-time NTFS indexing:** Reads the NTFS MFT directly (including all hard links) and updates incrementally via the USN Journal with millisecond query latency and strict per-user ACL visibility checks.
+- **Smart relevance and fuzzy search:** fzf-style subsequence matching (`vsc` -> Visual Studio Code, `ae` -> Adobe After Effects), accent-insensitive matching, extension filters (`report .pdf`, `.docx`), noise demotion for build/crash/cache directories, and per-query choice learning.
+- **Native frosted-glass UI:** Built directly on Win32, Direct2D, DirectWrite, and Windows.UI.Composition with smooth animations, high-DPI support, and high-contrast fallback.
+- **Built-in everyday tools:**
+  - Offline inline calculator (`12+34`, `200 * 15%`, `sqrt(144)`, `2 ^ 10`) with one-key copy to clipboard.
+  - Direct URL (`https://...`, `www....`) and absolute local path (`D:\Projects\...`) opening.
+  - Windows Actions mode (power/session controls, Settings pages, system tools) and optional Google web search suggestions.
+  - Right-click context menu (and `Shift+F10`) with shortcut hints, Open file location, Copy path, Run as administrator, Pin to Quick Access, and Properties.
+
+## Installation
+
+1. Download the latest `gonavo-v*-x86_64-pc-windows-msvc.zip` from [GitHub Releases](https://github.com/qivarnq3g/gonavo/releases/latest) and extract it.
+2. Open **PowerShell as Administrator** in the extracted folder and run:
+
+```powershell
+.\gonavo.exe install
+```
+
+This copies `gonavo.exe` and `gonavo-launcher.exe` to `C:\Program Files\Gonavo`, installs the `Gonavo` Windows service (which indexes fixed NTFS volumes), registers `gonavo-launcher.exe --background` at sign-in, and starts the launcher.
+
+To uninstall everything cleanly (run as Administrator):
+
+```powershell
+& "C:\Program Files\Gonavo\gonavo.exe" uninstall
+```
+
+## Keyboard Shortcuts
+
+| Shortcut | Action |
+|---|---|
+| `Alt+Space` | Show or hide Gonavo (configurable in Settings) |
+| `Enter` | Open selected item, or copy calculator result |
+| `Ctrl+Enter` | Open file location in Explorer (files, folders, desktop apps) |
+| `Ctrl+Shift+C` | Copy full file path or web URL |
+| `Ctrl+Shift+Enter` | Run selected app or executable as Administrator |
+| `Shift+F10` / `Menu` | Open item action menu (same as right-click) |
+| `Tab` | Accept inline autocomplete suggestion |
+| `Ctrl+Backspace` | Delete previous word |
+| `Ctrl+1` | Applications grid (empty search box) |
+| `Ctrl+2` | Recent files (empty search box) |
+| `Ctrl+3` | System Actions (empty search box) |
+| `Ctrl+4` | Windows Clipboard History (empty search box) |
+| `Esc` | Clear query, return to mode list, or hide |
+
+## CLI Commands
+
+```powershell
+gonavo query "report .pdf"   # Query the running Gonavo service as a standard user
+gonavo launch [Ctrl+Shift+J] # Run the launcher directly with a custom hotkey
+gonavo install               # Install service and launcher (Administrator)
+gonavo uninstall             # Remove service, files and autostart (Administrator)
+gonavo index D:              # Build or refresh an index cache (Administrator)
+gonavo search D: "report"    # Diagnostic direct NTFS search (Administrator)
+```
+
+## Building from Source
+
+Requires Windows 11 x64 and the Rust MSVC toolchain (`x86_64-pc-windows-msvc`, Rust edition 2024).
+
+```powershell
+git clone https://github.com/qivarnq3g/gonavo.git
+cd gonavo
+cargo test
+cargo build --release
+```
+
+Built binaries are written to `target\release\gonavo.exe` and `target\release\gonavo-launcher.exe`.
+
+## Architecture
+
+- `src/ntfs.rs` & `src/catalog.rs` - Direct NTFS MFT scanner, USN Journal incremental updater, and compact in-memory search index.
+- `src/service.rs`, `src/broker.rs`, `src/pipe.rs`, `src/visibility.rs` - Windows service serving queries over a named pipe while impersonating the caller to enforce NTFS permissions.
+- `src/fuzzy.rs`, `src/usage.rs`, `src/launcher.rs` - fzf-style scoring, usage/learned ranking, Start Menu / AppsFolder discovery, and file location resolution.
+- `src/calc.rs`, `src/actions.rs`, `src/web.rs` - Offline math evaluator, Windows system actions, direct URL handling, and Google Suggest WinHTTP client.
+- `src/launcher_window.rs`, `src/glass.rs`, `src/icons.rs`, `src/settings_window.rs` - Native Win32 + Direct2D + Windows.UI.Composition UI and Settings app.
+
+## License
+
+MIT License. See [LICENSE](LICENSE) for details.
