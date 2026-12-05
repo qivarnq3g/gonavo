@@ -3,11 +3,11 @@
 [![CI](https://github.com/qivarnq3g/gonavo/actions/workflows/ci.yml/badge.svg)](https://github.com/qivarnq3g/gonavo/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/qivarnq3g/gonavo)](https://github.com/qivarnq3g/gonavo/releases/latest)
 [![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-orange.svg)](LICENSE)
-[![Platform: Windows 11 x64](https://img.shields.io/badge/Platform-Windows%2011%20x64-0078D6.svg)](https://github.com/qivarnq3g/gonavo/releases)
+[![Platform: Windows 10/11 x64](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6.svg)](https://github.com/qivarnq3g/gonavo/releases)
 
-A fast, lightweight Windows 11 x64 keyboard launcher and real-time NTFS file indexer written in Rust.
+A fast, lightweight Windows 10 (1809+) and Windows 11 x64 keyboard launcher and real-time NTFS file indexer written in Rust.
 
-Gonavo reads the NTFS Master File Table (MFT) and tracks changes live through the USN Journal in a lightweight Windows service, paired with a native Direct2D / Windows.UI.Composition frosted-glass launcher that stays out of your way until you press `Alt+Space`.
+Gonavo reads the NTFS Master File Table (MFT) and tracks changes live through the USN Journal in a lightweight Windows service, paired with a native Direct2D / Windows.UI.Composition frosted-glass launcher that stays out of your way until you press `Alt+Space`. Release binaries statically link the C runtime (no Visual C++ Redistributable required) and fall back cleanly to translucent color and software WARP rendering when backdrop blur or hardware GPU acceleration is unavailable.
 
 ## Preview
 
@@ -87,7 +87,7 @@ gonavo search D: "report"    # Diagnostic direct NTFS search (Administrator)
 
 ## Building from Source
 
-Requires Windows 11 x64 and the Rust MSVC toolchain (`x86_64-pc-windows-msvc`, Rust edition 2024).
+Requires Windows 10 (1809+) or Windows 11 x64 and the Rust MSVC toolchain (`x86_64-pc-windows-msvc`, Rust edition 2024). Windows 7, 8, and 8.1 are not supported because Rust 1.76+ and the WinRT Composition / Per-Monitor DPI v2 APIs require Windows 10+.
 
 ```powershell
 git clone https://github.com/qivarnq3g/gonavo.git

@@ -377,7 +377,19 @@ fn frost(compositor: &Compositor) -> Result<CompositionBrush> {
     })();
     match built {
         Ok(brush) => Ok(brush),
-        Err(_) => compositor.CreateHostBackdropBrush()?.cast(),
+        Err(_) => compositor
+            .CreateHostBackdropBrush()
+            .and_then(|brush| brush.cast())
+            .or_else(|_| {
+                compositor
+                    .CreateColorBrushWithColor(Color {
+                        A: 230,
+                        R: 22,
+                        G: 20,
+                        B: 20,
+                    })
+                    .and_then(|brush| brush.cast())
+            }),
     }
 }
 
