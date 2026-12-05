@@ -260,8 +260,8 @@ mod tests {
 
     #[test]
     fn prefers_word_boundaries_and_consecutive_matches() {
-        let exact = score(b"uuexe", b"uthseb-updater.exe").unwrap();
-        let noisy = score(b"uuexe", b"x_u_something_u_else_x_end.txt").unwrap();
+        let exact = score(b"mtexe", b"my-tool.exe").unwrap();
+        let noisy = score(b"mtexe", b"x_m_something_t_else_x_end.txt").unwrap();
         assert!(exact > noisy);
 
         let vsc = score(b"vsc", b"visual studio code").unwrap();

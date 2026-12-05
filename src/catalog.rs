@@ -137,10 +137,7 @@ pub fn segment_noise(folded: &str) -> u8 {
         | "dawngpucache"
         | "dawngraphitecache"
         | "shadercache"
-        | "obj"
-        | "mergetools"
-        | "microsoft shared"
-        | "windows kits" => 2,
+        | "obj" => 2,
         "deps"
         | "debug"
         | "build"
@@ -149,29 +146,20 @@ pub fn segment_noise(folded: &str) -> u8 {
         | "wer"
         | "program files"
         | "program files (x86)"
-        | "windows"
-        | "auxiliary"
-        | "fingerprint" => 1,
+        | "windows" => 1,
         other if other.starts_with('.') && other.len() > 1 => 1,
         _ => 0,
     }
 }
 
 pub fn file_noise(folded: &str) -> u8 {
-    if folded.starts_with("appcrash_")
-        || folded.starts_with("bin-")
-        || folded.starts_with("dep-")
-        || folded.starts_with("test-bin-")
-        || folded.starts_with("test-lib-")
-        || folded.starts_with("invoked-")
-        || has_hash_suffix(folded)
-    {
+    if folded.starts_with("appcrash_") || has_hash_suffix(folded) {
         return 2;
     }
     if let Some((_, ext)) = folded.rsplit_once('.') {
         match ext {
-            "dmp" | "tmp" | "rlib" | "rmeta" | "o" | "obj" | "pdb" | "ilk" | "exp" | "lib"
-            | "d" | "rcgu" | "pf" | "etl" | "mui" | "cat" => return 1,
+            "dmp" | "tmp" | "rlib" | "rmeta" | "o" | "obj" | "pdb" | "ilk" | "exp" | "d"
+            | "rcgu" | "pf" | "etl" | "mui" | "cat" => return 1,
             _ => {}
         }
     }

@@ -565,29 +565,25 @@ mod tests {
 
     #[test]
     fn prioritizes_prefix_and_initials_applications_over_program_files_and_duplicates() {
-        let sunbird = item("Sunbird", Kind::Application, "sunbird");
-        let sun_lm = item(
-            "sun.lm",
+        let app = item("Starlight", Kind::Application, "starlight");
+        let internal = item(
+            "star.dat",
             Kind::File,
-            r"C:\Program Files\LibreOffice\share\fingerprint\sun.lm",
+            r"C:\Program Files\Vendor\share\star.dat",
         );
-        let sun_results = ranked("sun", [&sun_lm, &sunbird]);
-        assert_eq!(sun_results[0].target, sunbird.target);
+        let results = ranked("star", [&internal, &app]);
+        assert_eq!(results[0].target, app.target);
 
-        let vscode = item("Visual Studio Code", Kind::Application, "vscode-app");
-        let vs = item("Visual Studio", Kind::Application, "vs-app");
-        let vs_dir = item(
-            "VS",
-            Kind::Directory,
-            r"C:\Program Files\Microsoft Visual Studio\Auxiliary\VS",
-        );
-        let vsc_file = item("vscontent.md", Kind::File, r"C:\Users\me\docs\vscontent.md");
-        let vsc_results = ranked("vsc", [&vsc_file, &vscode]);
-        assert_eq!(vsc_results[0].target, vscode.target);
+        let editor = item("Code Editor Studio", Kind::Application, "ces-app");
+        let suite = item("Code Editor", Kind::Application, "ce-app");
+        let internal_dir = item("CE", Kind::Directory, r"C:\Program Files\Vendor\Tool\CE");
+        let doc = item("ces_notes.md", Kind::File, r"C:\Users\me\docs\ces_notes.md");
+        let ces_results = ranked("ces", [&doc, &editor]);
+        assert_eq!(ces_results[0].target, editor.target);
 
-        let vs_results = ranked("vs", [&vs_dir, &vscode, &vs]);
-        assert_eq!(vs_results[0].target, vs.target);
-        assert_eq!(vs_results[1].target, vscode.target);
+        let ce_results = ranked("ce", [&internal_dir, &editor, &suite]);
+        assert_eq!(ce_results[0].target, suite.target);
+        assert_eq!(ce_results[1].target, editor.target);
     }
 
     #[test]
