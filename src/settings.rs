@@ -23,16 +23,16 @@ const RUN_VALUE: &str = "Gonavo";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum GlassStyle {
-    #[default]
     Standard,
+    #[default]
     Liquid,
     Light,
     Lite,
 }
 
 pub const ALL_GLASS_STYLES: [GlassStyle; 4] = [
-    GlassStyle::Standard,
     GlassStyle::Liquid,
+    GlassStyle::Standard,
     GlassStyle::Light,
     GlassStyle::Lite,
 ];
@@ -40,10 +40,10 @@ pub const ALL_GLASS_STYLES: [GlassStyle; 4] = [
 impl GlassStyle {
     pub fn parse(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "liquid" => Self::Liquid,
+            "standard" | "classic" => Self::Standard,
             "light" => Self::Light,
             "lite" | "solid" | "minimal" => Self::Lite,
-            _ => Self::Standard,
+            _ => Self::Liquid,
         }
     }
 
@@ -83,7 +83,7 @@ impl Default for Settings {
             excluded: String::new(),
             web_suggestions: true,
             language: LanguageSetting::Auto,
-            glass_style: GlassStyle::Standard,
+            glass_style: GlassStyle::Liquid,
         }
     }
 }
@@ -232,6 +232,7 @@ mod tests {
         assert_eq!(settings.hotkey, "Alt+Space");
         assert!(settings.searches(std::path::Path::new(r"C:\Windows")));
         assert!(settings.web_suggestions);
+        assert_eq!(settings.glass_style, GlassStyle::Liquid);
     }
 
     #[test]
@@ -257,8 +258,12 @@ mod tests {
             GlassStyle::Lite
         );
         assert_eq!(
-            Settings::parse("glass_style=unknown\n").glass_style,
+            Settings::parse("glass_style=standard\n").glass_style,
             GlassStyle::Standard
+        );
+        assert_eq!(
+            Settings::parse("glass_style=unknown\n").glass_style,
+            GlassStyle::Liquid
         );
     }
 }

@@ -42,8 +42,8 @@ use windows::Win32::System::WinRT::{
 use windows::core::{GUID, HSTRING, IInspectable, Interface, PCWSTR, Result, implement};
 use windows_numerics::{Matrix3x2, Vector2, Vector3};
 
-const FROST: f32 = 16.0;
-const VIBRANCE: f32 = 1.65;
+const FROST: f32 = 24.0;
+const VIBRANCE: f32 = 2.0;
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct Shape {
