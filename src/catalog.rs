@@ -1,18 +1,21 @@
 use memchr::memmem::Finder;
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
-const MAGIC: &[u8; 8] = b"GONAVO01";
+const MAGIC: &[u8; 8] = b"GONAVO02";
 const MFT_RECORD_MASK: u64 = (1 << 48) - 1;
 const MAX_RECORDS: usize = 1 << 32;
 pub const FILE_CREATE: u32 = 0x100;
 pub const FILE_DELETE: u32 = 0x200;
 pub const RENAME_OLD_NAME: u32 = 0x1000;
 pub const RENAME_NEW_NAME: u32 = 0x2000;
-pub const CHANGE_REASONS: u32 = FILE_CREATE | FILE_DELETE | RENAME_OLD_NAME | RENAME_NEW_NAME;
+pub const HARD_LINK_CHANGE: u32 = 0x10000;
+pub const CHANGE_REASONS: u32 =
+    FILE_CREATE | FILE_DELETE | RENAME_OLD_NAME | RENAME_NEW_NAME | HARD_LINK_CHANGE;
 
 pub struct Record {
     pub id: u64,
@@ -38,6 +41,7 @@ pub struct Catalog {
     pub cursor: i64,
     entries: Vec<Entry>,
     slots: Vec<u32>,
+    extra: HashMap<u32, Vec<u32>>,
     names: Vec<u8>,
     free: Vec<u32>,
     dirty: Vec<u64>,
@@ -216,6 +220,7 @@ impl Catalog {
             cursor,
             entries: Vec::new(),
             slots: Vec::new(),
+            extra: HashMap::new(),
             names: Vec::new(),
             free: Vec::new(),
             dirty: Vec::new(),
@@ -231,6 +236,18 @@ impl Catalog {
         let slot = *self.slots.get(record_number(id)?)?;
         let position = slot.checked_sub(1)? as usize;
         (self.entries[position].id == id).then_some(position)
+    }
+
+    pub fn is_directory(&self, id: u64) -> Option<bool> {
+        self.position(id)
+            .map(|position| self.entries[position].directory)
+    }
+
+    pub fn is_multi_link(&self, id: u64) -> bool {
+        let Some(number) = record_number(id) else {
+            return false;
+        };
+        self.position(id).is_some() && self.extra.contains_key(&(number as u32))
     }
 
     fn name(&self, entry: &Entry) -> &[u8] {
@@ -254,29 +271,8 @@ impl Catalog {
         }
     }
 
-    pub fn insert(&mut self, record: Record) {
-        if !is_indexable(record.id) {
-            return;
-        }
-        let Some(number) = record_number(record.id) else {
-            return;
-        };
-        let start = self.names.len();
-        encode(&record.name, &mut self.names);
-        let entry = Entry {
-            id: record.id,
-            parent: record.parent,
-            start: start as u32,
-            length: (self.names.len() - start) as u16,
-            directory: record.directory,
-        };
-        if number >= self.slots.len() {
-            self.slots.resize(number + 1, 0);
-        }
-        let position = match self.slots[number]
-            .checked_sub(1)
-            .or_else(|| self.free.pop())
-        {
+    fn allocate(&mut self, entry: Entry) -> usize {
+        let position = match self.free.pop() {
             Some(position) => {
                 self.entries[position as usize] = entry;
                 position as usize
@@ -286,20 +282,175 @@ impl Catalog {
                 self.entries.len() - 1
             }
         };
-        self.slots[number] = position as u32 + 1;
         self.mark(position);
+        position
     }
 
-    fn remove(&mut self, id: u64) -> bool {
-        let Some(position) = self.position(id) else {
-            return false;
-        };
-        self.slots[record_number(id).unwrap()] = 0;
+    fn free_position(&mut self, position: usize) {
         let entry = &mut self.entries[position];
         entry.id = FREE;
         entry.length = 0;
         self.free.push(position as u32);
         self.mark(position);
+    }
+
+    fn clear_number(&mut self, number: usize) {
+        if let Some(slot) = self.slots.get_mut(number) {
+            let head = *slot;
+            *slot = 0;
+            if let Some(position) = head.checked_sub(1) {
+                self.free_position(position as usize);
+            }
+        }
+        if let Some(positions) = self.extra.remove(&(number as u32)) {
+            for position in positions {
+                self.free_position(position as usize);
+            }
+        }
+    }
+
+    fn has_link(&self, number: usize, id: u64, parent: u64, encoded: &[u8]) -> bool {
+        let Some(head) = self
+            .slots
+            .get(number)
+            .and_then(|slot| slot.checked_sub(1))
+            .map(|position| position as usize)
+        else {
+            return false;
+        };
+        let matches = |position: usize| {
+            let entry = &self.entries[position];
+            entry.id == id && entry.parent == parent && self.name(entry) == encoded
+        };
+        if matches(head) {
+            return true;
+        }
+        self.extra
+            .get(&(number as u32))
+            .is_some_and(|positions| positions.iter().any(|&position| matches(position as usize)))
+    }
+
+    pub fn insert_link(&mut self, record: Record) {
+        if !is_indexable(record.id) {
+            return;
+        }
+        let Some(number) = record_number(record.id) else {
+            return;
+        };
+        if number >= self.slots.len() {
+            self.slots.resize(number + 1, 0);
+        }
+        let mut encoded = Vec::with_capacity(record.name.len());
+        encode(&record.name, &mut encoded);
+        if let Some(head) = self.slots[number].checked_sub(1) {
+            let head = head as usize;
+            if self.entries[head].id != record.id {
+                self.clear_number(number);
+            } else if record.directory || self.entries[head].directory {
+                let start = self.names.len();
+                self.names.extend_from_slice(&encoded);
+                self.entries[head] = Entry {
+                    id: record.id,
+                    parent: record.parent,
+                    start: start as u32,
+                    length: encoded.len() as u16,
+                    directory: record.directory,
+                };
+                self.mark(head);
+                return;
+            } else if self.has_link(number, record.id, record.parent, &encoded) {
+                return;
+            } else {
+                let start = self.names.len();
+                self.names.extend_from_slice(&encoded);
+                let position = self.allocate(Entry {
+                    id: record.id,
+                    parent: record.parent,
+                    start: start as u32,
+                    length: encoded.len() as u16,
+                    directory: false,
+                });
+                self.extra
+                    .entry(number as u32)
+                    .or_default()
+                    .push(position as u32);
+                return;
+            }
+        }
+        let start = self.names.len();
+        self.names.extend_from_slice(&encoded);
+        let position = self.allocate(Entry {
+            id: record.id,
+            parent: record.parent,
+            start: start as u32,
+            length: encoded.len() as u16,
+            directory: record.directory,
+        });
+        self.slots[number] = position as u32 + 1;
+    }
+
+    pub fn insert(&mut self, record: Record) {
+        if !is_indexable(record.id) {
+            return;
+        }
+        let Some(number) = record_number(record.id) else {
+            return;
+        };
+        if number < self.slots.len() && self.slots[number] != 0 {
+            self.clear_number(number);
+        }
+        self.insert_link(record);
+    }
+
+    pub fn replace_links(&mut self, id: u64, records: Vec<Record>) -> bool {
+        if !is_indexable(id) {
+            return false;
+        }
+        let Some(number) = record_number(id) else {
+            return false;
+        };
+        if records.is_empty() {
+            return self.remove(id);
+        }
+        let mut desired: Vec<(u64, bool, Vec<u8>)> = Vec::with_capacity(records.len());
+        for record in &records {
+            let mut encoded = Vec::with_capacity(record.name.len());
+            encode(&record.name, &mut encoded);
+            let key = (record.parent, record.directory, encoded);
+            if !desired.contains(&key) {
+                desired.push(key);
+            }
+        }
+        let mut current = Vec::new();
+        if let Some(head) = self.position(id) {
+            let entry = &self.entries[head];
+            current.push((entry.parent, entry.directory, self.name(entry).to_vec()));
+            if let Some(extra) = self.extra.get(&(number as u32)) {
+                for &position in extra {
+                    let entry = &self.entries[position as usize];
+                    if entry.id == id {
+                        current.push((entry.parent, entry.directory, self.name(entry).to_vec()));
+                    }
+                }
+            }
+        }
+        if current.len() == desired.len() && current.iter().all(|item| desired.contains(item)) {
+            return false;
+        }
+        if number < self.slots.len() && self.slots[number] != 0 {
+            self.clear_number(number);
+        }
+        for record in records {
+            self.insert_link(record);
+        }
+        true
+    }
+
+    pub fn remove(&mut self, id: u64) -> bool {
+        if self.position(id).is_none() {
+            return false;
+        }
+        self.clear_number(record_number(id).unwrap());
         true
     }
 
@@ -397,12 +548,22 @@ impl Catalog {
             entries.push(Entry { start, ..*entry });
         }
         let mut slots = vec![0; highest];
+        let mut extra: HashMap<u32, Vec<u32>> = HashMap::new();
         for (position, entry) in entries.iter().enumerate() {
-            slots[record_number(entry.id).unwrap()] = position as u32 + 1;
+            let number = record_number(entry.id).unwrap();
+            if slots[number] == 0 {
+                slots[number] = position as u32 + 1;
+            } else {
+                extra
+                    .entry(number as u32)
+                    .or_default()
+                    .push(position as u32);
+            }
         }
         self.entries = entries;
         self.names = names;
         self.slots = slots;
+        self.extra = extra;
         self.free = Vec::new();
         self.dirty = Vec::new();
         self.changed = Vec::new();
@@ -478,6 +639,7 @@ impl Catalog {
             decode(self.name(left))
                 .cmp(&decode(self.name(right)))
                 .then(left.id.cmp(&right.id))
+                .then(left.parent.cmp(&right.parent))
         })
     }
 
@@ -555,14 +717,23 @@ impl Catalog {
             let number = record_number(id)
                 .filter(|&number| number < record_limit)
                 .ok_or_else(invalid_data)?;
-            if !is_indexable(id) || catalog.slots.get(number).is_some_and(|&slot| slot != 0) {
+            let directory = record[16] != 0;
+            if !is_indexable(id) {
                 return Err(invalid_data());
             }
-            catalog.insert(Record {
+            if let Some(&slot) = catalog.slots.get(number)
+                && let Some(position) = slot.checked_sub(1)
+            {
+                let existing = &catalog.entries[position as usize];
+                if existing.id != id || directory || existing.directory {
+                    return Err(invalid_data());
+                }
+            }
+            catalog.insert_link(Record {
                 id,
                 parent: u64::from_le_bytes(record[8..16].try_into().unwrap()),
                 reason: 0,
-                directory: record[16] != 0,
+                directory,
                 name,
             });
         }
@@ -935,5 +1106,56 @@ mod tests {
         );
         assert_eq!(full(&mut catalog, "D:\\", "d", 20).total, 2);
         assert_eq!(full(&mut catalog, "D:\\", "a", 20).total, 2);
+    }
+
+    #[test]
+    fn indexes_searches_updates_and_persists_hard_links() {
+        let mut catalog = Catalog::new(3, 99);
+        catalog.insert_link(record(20, 5, true, "release", 0));
+        catalog.insert_link(record(21, 20, true, "deps", 0));
+        catalog.insert_link(record(30, 21, false, "my_tool.exe", 0));
+        catalog.insert_link(record(30, 20, false, "my-tool.exe", 0));
+        catalog.insert_link(record(30, 20, false, "my-tool.exe", 0));
+        catalog.remove_unreachable();
+        assert_eq!(catalog.counts(), (2, 2));
+        assert!(catalog.is_multi_link(30));
+
+        let mut index = catalog.search_index();
+        assert_eq!(
+            index.search(&catalog, "D:\\", "my-tool.exe", 20).paths,
+            [PathBuf::from(r"D:\release\my-tool.exe")]
+        );
+        assert_eq!(
+            index.search(&catalog, "D:\\", "my_tool.exe", 20).paths,
+            [PathBuf::from(r"D:\release\deps\my_tool.exe")]
+        );
+
+        let path = std::env::temp_dir().join(format!("gonavo-hardlink-{}.bin", std::process::id()));
+        catalog
+            .write(&std::fs::File::create(&path).unwrap())
+            .unwrap();
+        let mut loaded = Catalog::read(std::fs::File::open(&path).unwrap()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(loaded.counts(), (2, 2));
+        assert_eq!(
+            full(&mut loaded, "D:\\", "my-tool.exe", 20).paths,
+            [PathBuf::from(r"D:\release\my-tool.exe")]
+        );
+
+        assert!(!catalog.replace_links(
+            30,
+            vec![
+                record(30, 20, false, "my-tool.exe", 0),
+                record(30, 21, false, "my_tool.exe", 0),
+            ],
+        ));
+        assert!(catalog.replace_links(30, vec![record(30, 20, false, "my-tool.exe", 0)]));
+        assert!(!catalog.is_multi_link(30));
+        index.update(&mut catalog);
+        assert_eq!(index.search(&catalog, "D:\\", "my_tool.exe", 20).total, 0);
+        assert_eq!(
+            index.search(&catalog, "D:\\", "my-tool.exe", 20).paths,
+            [PathBuf::from(r"D:\release\my-tool.exe")]
+        );
     }
 }
