@@ -180,6 +180,7 @@ Built binaries are written to `target\release\gonavo.exe` and `target\release\go
 
 - **GitHub Issues:** Report bugs or request features at [github.com/qivarnq3g/gonavo/issues](https://github.com/qivarnq3g/gonavo/issues).
 - **Facebook:** If you do not use GitHub, you can send feedback directly via [facebook.com/qivarn](https://www.facebook.com/qivarn).
+- **Email:** [qivarnq3g@gmail.com](mailto:qivarnq3g@gmail.com)
 
 ## License
 

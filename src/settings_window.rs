@@ -56,6 +56,8 @@ const PAGE_ICONS: [(u16, u32); 3] = [(0xE713, 0x6366F1), (0xE721, 0x0A84FF), (0x
 const FAMILIES: [&str; 4] = ["SF Pro Text", "Inter", "Segoe UI Variable Text", "Segoe UI"];
 const ICON_FAMILIES: [&str; 2] = ["Segoe Fluent Icons", "Segoe MDL2 Assets"];
 const FEEDBACK_URL: &str = "https://www.facebook.com/qivarn";
+const EMAIL_ADDRESS: &str = "qivarnq3g@gmail.com";
+const EMAIL_URL: &str = "mailto:qivarnq3g@gmail.com?subject=Gonavo%20Feedback";
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Switch {
@@ -74,6 +76,7 @@ enum Hit {
     UpdateAction,
     OpenReleases,
     OpenFeedback,
+    OpenEmail,
 }
 
 #[derive(Clone)]
@@ -964,27 +967,27 @@ impl Window {
         painter.text(
             "Gonavo",
             &self.fonts.hero,
-            rect(x0, top + 80.0, x1, top + 110.0),
+            rect(x0, top + 78.0, x1, top + 108.0),
             pal.text,
         );
         let version = format!("{} {}", text.version_prefix, env!("CARGO_PKG_VERSION"));
         let vw = self.fonts.width(&version, &self.fonts.centered) + 20.0;
         let vpill = rect(
             middle - vw / 2.0,
-            top + 111.0,
+            top + 109.0,
             middle + vw / 2.0,
-            top + 131.0,
+            top + 129.0,
         );
         painter.round(vpill, 10.0, pal.control);
         painter.text(&version, &self.fonts.centered, vpill, pal.text2);
         painter.text(
             text.about_desc,
             &self.fonts.centered_small,
-            rect(middle - 180.0, top + 140.0, middle + 180.0, top + 176.0),
+            rect(middle - 180.0, top + 137.0, middle + 180.0, top + 173.0),
             pal.text2,
         );
-        let card_top = top + 184.0;
-        let card_bottom = self.group(painter, pal, x0, x1, card_top, &[54.0, 42.0, 42.0]);
+        let card_top = top + 180.0;
+        let card_bottom = self.group(painter, pal, x0, x1, card_top, &[54.0, 40.0, 40.0, 40.0]);
         let status_text = match &self.update_state {
             UpdateState::Idle => text.update_idle.to_owned(),
             UpdateState::Checking => text.update_checking.to_owned(),
@@ -1047,7 +1050,7 @@ impl Window {
         if btn_enabled {
             hits.push((Hit::UpdateAction, btn_rect));
         }
-        let row2 = rect(x0, card_top + 54.0, x1, card_top + 96.0);
+        let row2 = rect(x0, card_top + 54.0, x1, card_top + 94.0);
         if self.hovered == Some(Hit::OpenReleases) {
             painter.round(
                 rect(
@@ -1077,7 +1080,7 @@ impl Window {
             },
         );
         hits.push((Hit::OpenReleases, row2));
-        let row3 = rect(x0, card_top + 96.0, x1, card_bottom);
+        let row3 = rect(x0, card_top + 94.0, x1, card_top + 134.0);
         if self.hovered == Some(Hit::OpenFeedback) {
             painter.round(
                 rect(
@@ -1107,6 +1110,36 @@ impl Window {
             },
         );
         hits.push((Hit::OpenFeedback, row3));
+        let row4 = rect(x0, card_top + 134.0, x1, card_bottom);
+        if self.hovered == Some(Hit::OpenEmail) {
+            painter.round(
+                rect(
+                    row4.left + 4.0,
+                    row4.top + 3.0,
+                    row4.right - 4.0,
+                    row4.bottom - 3.0,
+                ),
+                8.0,
+                pal.hover,
+            );
+        }
+        painter.text(
+            text.about_email,
+            &self.fonts.body,
+            rect(x0 + 12.0, row4.top, x1 - 210.0, row4.bottom),
+            pal.accent,
+        );
+        painter.text(
+            &format!("{EMAIL_ADDRESS} \u{2197}"),
+            &self.fonts.value,
+            rect(x1 - 220.0, row4.top, x1 - 12.0, row4.bottom),
+            if self.hovered == Some(Hit::OpenEmail) {
+                pal.accent
+            } else {
+                pal.text2
+            },
+        );
+        hits.push((Hit::OpenEmail, row4));
     }
 
     fn toggle(
@@ -1508,6 +1541,7 @@ fn click(hwnd: HWND, x: i32, y: i32) {
         Hit::UpdateAction => trigger_update_action(hwnd),
         Hit::OpenReleases => open_releases_page(),
         Hit::OpenFeedback => open_url(FEEDBACK_URL),
+        Hit::OpenEmail => open_url(EMAIL_URL),
     }
 }
 

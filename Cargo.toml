@@ -1,6 +1,6 @@
 [package]
 name = "gonavo"
-version = "0.2.11"
+version = "0.2.12"
 edition = "2024"
 description = "Fast Windows 10/11 NTFS file indexer and keyboard launcher written in Rust"
 license = "PolyForm-Noncommercial-1.0.0"
