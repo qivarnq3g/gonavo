@@ -3,7 +3,9 @@ use crate::catalog::fold;
 use crate::glass::{Scene, Shape};
 use crate::icons::{self, Image, Request, Source};
 use crate::launcher::{self, Candidate, Hotkey, Kind};
-use crate::pipe::{Endpoint, wide};
+use crate::pipe::wide;
+use crate::settings::Settings;
+use crate::settings_window;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -51,17 +53,20 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::{BOOL, BSTR, Interface, PCWSTR};
 use windows_numerics::Vector2;
+use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows_sys::Win32::UI::Controls::{EM_GETSEL, EM_SETLIMITTEXT, EM_SETSEL};
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::Ime::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::Shell::{
-    SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, ShellExecuteExW, ShellExecuteW,
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, SEE_MASK_INVOKEIDLIST,
+    SHELLEXECUTEINFOW, Shell_NotifyIconW, ShellExecuteExW, ShellExecuteW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -73,6 +78,13 @@ const FRAME_TIMER: usize = 4;
 const CLIPBOARD_TIMER: usize = 5;
 const WORK_DONE: u32 = WM_APP + 1;
 const ICON_DONE: u32 = WM_APP + 2;
+const TRAY_EVENT: u32 = WM_APP + 3;
+const SHOW_LAUNCHER: u32 = WM_APP + 5;
+const MENU_OPEN: usize = 1;
+const MENU_SETTINGS: usize = 2;
+const MENU_EXIT: usize = 3;
+const CLASS: &str = "GonavoLauncherWindow";
+const UNAVAILABLE: &str = "Dịch vụ Gonavo chưa chạy nên chưa tìm được tệp. Mở Cài đặt từ biểu tượng Gonavo ở khay hệ thống để xem cách bật.";
 const USE_HOST_BACKDROP: u32 = 17;
 const EDIT_OFFSET: i32 = -32_000;
 const WIDTH: f32 = 520.0;
@@ -294,7 +306,11 @@ struct Fonts {
 }
 
 struct Ui {
-    hotkey: Hotkey,
+    hotkey: RefCell<Hotkey>,
+    fixed_hotkey: bool,
+    registered: Cell<bool>,
+    settings: RefCell<Settings>,
+    taskbar_created: u32,
     hwnd: Cell<HWND>,
     edit: Cell<HWND>,
     edit_font: Cell<HFONT>,
@@ -345,32 +361,64 @@ impl Drop for Ui {
     }
 }
 
-pub fn run(drive: &str, hotkey: Hotkey) -> io::Result<()> {
-    if Endpoint::current(drive)?.is_elevated() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "Chạy trình khởi chạy từ PowerShell có quyền thông thường.",
-        ));
+pub fn alert(text: &str) {
+    unsafe {
+        MessageBoxW(
+            null_mut(),
+            wide(text).as_ptr(),
+            wide("Gonavo").as_ptr(),
+            MB_OK | MB_ICONWARNING | MB_SETFOREGROUND,
+        )
+    };
+}
+
+pub fn start(background: bool) -> io::Result<()> {
+    let name = wide(r"Local\GonavoLauncher");
+    let mutex = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
+    if mutex.is_null() {
+        return Err(io::Error::last_os_error());
     }
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        let class = wide(CLASS);
+        let existing = unsafe { FindWindowW(class.as_ptr(), null()) };
+        if !existing.is_null() {
+            unsafe { PostMessageW(existing, SHOW_LAUNCHER, 0, 0) };
+        }
+        return Ok(());
+    }
+    run(None, !background)
+}
+
+pub fn run(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED)
             .ok()
             .map_err(io::Error::other)?
     };
-    let result = run_window(drive, hotkey);
+    let result = run_window(hotkey, visible);
     unsafe { CoUninitialize() };
     result
 }
 
-fn run_window(drive: &str, hotkey: Hotkey) -> io::Result<()> {
+fn run_window(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let settings = Settings::load();
+    let fixed_hotkey = hotkey.is_some();
+    let hotkey = hotkey
+        .or_else(|| Hotkey::parse(&settings.hotkey))
+        .or_else(|| Hotkey::parse(crate::settings::DEFAULT_HOTKEY))
+        .ok_or_else(|| io::Error::other("Phím tắt mặc định không hợp lệ"))?;
     let (outgoing, work) = mpsc::channel();
     let (updates, incoming) = mpsc::channel();
     let trace = std::env::var_os("GONAVO_UI_TIMING_FILE")
         .map(|path| OpenOptions::new().append(true).create(true).open(path))
         .transpose()?;
     let ui = Box::new(Ui {
-        hotkey,
+        hotkey: RefCell::new(hotkey),
+        fixed_hotkey,
+        registered: Cell::new(false),
+        settings: RefCell::new(settings),
+        taskbar_created: unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) },
         hwnd: Cell::new(null_mut()),
         edit: Cell::new(null_mut()),
         edit_font: Cell::new(null_mut()),
@@ -411,7 +459,7 @@ fn run_window(drive: &str, hotkey: Hotkey) -> io::Result<()> {
         incoming,
         trace: RefCell::new(trace),
     });
-    let class = wide("GonavoLauncherWindow");
+    let class = wide(CLASS);
     let instance = unsafe { GetModuleHandleW(null()) };
     let registration = WNDCLASSW {
         lpfnWndProc: Some(window_proc),
@@ -457,23 +505,9 @@ fn run_window(drive: &str, hotkey: Hotkey) -> io::Result<()> {
         .map_err(io::Error::other)?;
     ui.scene.replace(Some(scene));
     ui.icon_channel.replace(Some(icons::spawn(hwnd, ICON_DONE)));
-    if unsafe {
-        RegisterHotKey(
-            hwnd,
-            ID_HOTKEY,
-            ui.hotkey.modifiers | MOD_NOREPEAT,
-            ui.hotkey.key,
-        )
-    } == 0
-    {
-        unsafe { DestroyWindow(hwnd) };
-        return Err(io::Error::other(format!(
-            "Không đăng ký được {}. Hãy chọn phím tắt khác.",
-            ui.hotkey.label
-        )));
-    }
+    ui.add_tray();
+    let registered = ui.register_hotkey();
     let handle = hwnd as usize;
-    let drive = drive.to_owned();
     thread::spawn(move || {
         if updates
             .send(Update::Apps(launcher::applications()))
@@ -495,7 +529,7 @@ fn run_window(drive: &str, hotkey: Hotkey) -> io::Result<()> {
                 continue;
             }
             let start = Instant::now();
-            let response = broker::query(&drive, &job.query)
+            let response = broker::query(&job.query)
                 .map(|paths| paths.into_iter().filter_map(launcher::from_path).collect());
             if updates
                 .send(Update::Results(job, start.elapsed(), response))
@@ -506,7 +540,15 @@ fn run_window(drive: &str, hotkey: Hotkey) -> io::Result<()> {
             unsafe { PostMessageW(handle as HWND, WORK_DONE, 0, 0) };
         }
     });
-    ui.show(false);
+    if !registered {
+        alert(&format!(
+            "Phím tắt {} đang được ứng dụng khác dùng. Hãy chọn phím tắt khác trong cửa sổ Cài đặt.",
+            ui.hotkey.borrow().label
+        ));
+        settings_window::open(hwnd);
+    } else if visible {
+        ui.show(false);
+    }
     let mut message = MSG::default();
     loop {
         match unsafe { GetMessageW(&mut message, null_mut(), 0, 0) } {
@@ -516,6 +558,10 @@ fn run_window(drive: &str, hotkey: Hotkey) -> io::Result<()> {
             }
             0 => return Ok(()),
             _ => {}
+        }
+        let dialog = settings_window::current();
+        if !dialog.is_null() && unsafe { IsDialogMessageW(dialog, &message) } != 0 {
+            continue;
         }
         if ui.handle_key(&message) {
             continue;
@@ -587,6 +633,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
         }
         WORK_DONE => ui.receive(),
         ICON_DONE => ui.receive_icons(),
+        SHOW_LAUNCHER => ui.show(true),
+        settings_window::APPLY => ui.apply_settings(),
+        TRAY_EVENT => match (l & 0xffff) as u32 {
+            WM_LBUTTONUP => ui.show(true),
+            WM_RBUTTONUP | WM_CONTEXTMENU => ui.tray_menu(),
+            _ => {}
+        },
+        _ if message == ui.taskbar_created && message != 0 => ui.add_tray(),
         WM_TIMER => match w {
             SEARCH_STATUS_TIMER => {
                 unsafe { KillTimer(hwnd, SEARCH_STATUS_TIMER) };
@@ -630,6 +684,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
         }
         WM_DESTROY => unsafe {
             UnregisterHotKey(hwnd, ID_HOTKEY);
+            ui.remove_tray();
             PostQuitMessage(0);
         },
         WM_NCDESTROY => unsafe {
@@ -914,6 +969,127 @@ impl Ui {
         }
     }
 
+    fn tray_data(&self) -> NOTIFYICONDATAW {
+        let mut data = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.hwnd.get(),
+            uID: 1,
+            uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+            uCallbackMessage: TRAY_EVENT,
+            hIcon: crate::logo::hicon(unsafe { GetSystemMetrics(SM_CXSMICON) } as u32),
+            ..Default::default()
+        };
+        let tip = format!("Gonavo ({})", self.hotkey.borrow().label);
+        for (slot, unit) in data.szTip.iter_mut().zip(tip.encode_utf16().take(127)) {
+            *slot = unit;
+        }
+        data
+    }
+
+    fn add_tray(&self) {
+        let data = self.tray_data();
+        unsafe {
+            Shell_NotifyIconW(NIM_DELETE, &data);
+            Shell_NotifyIconW(NIM_ADD, &data);
+            DestroyIcon(data.hIcon);
+        }
+    }
+
+    fn remove_tray(&self) {
+        let data = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.hwnd.get(),
+            uID: 1,
+            ..Default::default()
+        };
+        unsafe { Shell_NotifyIconW(NIM_DELETE, &data) };
+    }
+
+    fn tray_menu(&self) {
+        let hwnd = self.hwnd.get();
+        let menu = unsafe { CreatePopupMenu() };
+        if menu.is_null() {
+            return;
+        }
+        let open = wide(&format!("Mở Gonavo\t{}", self.hotkey.borrow().label));
+        let settings = wide("Cài đặt…");
+        let exit = wide("Thoát");
+        let mut cursor = POINT::default();
+        let chosen = unsafe {
+            AppendMenuW(menu, MF_STRING, MENU_OPEN, open.as_ptr());
+            AppendMenuW(menu, MF_STRING, MENU_SETTINGS, settings.as_ptr());
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            AppendMenuW(menu, MF_STRING, MENU_EXIT, exit.as_ptr());
+            SetMenuDefaultItem(menu, MENU_OPEN as u32, 0);
+            GetCursorPos(&mut cursor);
+            SetForegroundWindow(hwnd);
+            let chosen = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                cursor.x,
+                cursor.y,
+                0,
+                hwnd,
+                null(),
+            );
+            PostMessageW(hwnd, WM_NULL, 0, 0);
+            DestroyMenu(menu);
+            chosen as usize
+        };
+        match chosen {
+            MENU_OPEN => self.show(true),
+            MENU_SETTINGS => settings_window::open(hwnd),
+            MENU_EXIT => unsafe {
+                DestroyWindow(hwnd);
+            },
+            _ => {}
+        }
+    }
+
+    fn register_hotkey(&self) -> bool {
+        let hotkey = self.hotkey.borrow();
+        let registered = unsafe {
+            RegisterHotKey(
+                self.hwnd.get(),
+                ID_HOTKEY,
+                hotkey.modifiers | MOD_NOREPEAT,
+                hotkey.key,
+            ) != 0
+        };
+        self.registered.set(registered);
+        registered
+    }
+
+    fn apply_settings(&self) {
+        let settings = Settings::load();
+        let wanted = if self.fixed_hotkey {
+            None
+        } else {
+            Hotkey::parse(&settings.hotkey)
+        };
+        self.settings.replace(settings);
+        if let Some(wanted) = wanted
+            && (wanted.label != self.hotkey.borrow().label || !self.registered.get())
+        {
+            let previous = self.hotkey.replace(wanted);
+            unsafe { UnregisterHotKey(self.hwnd.get(), ID_HOTKEY) };
+            if !self.register_hotkey() {
+                let failed = self.hotkey.replace(previous);
+                self.register_hotkey();
+                alert(&format!(
+                    "Phím tắt {} đang được ứng dụng khác dùng, nên Gonavo vẫn dùng {}.",
+                    failed.label,
+                    self.hotkey.borrow().label
+                ));
+            }
+            self.add_tray();
+        }
+        self.generation.set(self.generation.get() + 1);
+        if self.mode.get() == Mode::Search && !self.field.borrow().text.is_empty() {
+            self.changed();
+        }
+    }
+
     fn show(&self, select: bool) {
         let hwnd = self.hwnd.get();
         self.theme.set(theme());
@@ -1136,6 +1312,12 @@ impl Ui {
                     } else {
                         &apps
                     };
+                    let settings = self.settings.borrow();
+                    let files: Vec<Candidate> = files
+                        .into_iter()
+                        .filter(|file| settings.searches(Path::new(&file.target)))
+                        .collect();
+                    drop(settings);
                     let found = launcher::ranked(&job.query, pool.iter().chain(&files));
                     drop(apps);
                     let count = found.len();
@@ -1251,7 +1433,7 @@ impl Ui {
                 }
                 if items.is_empty() {
                     message = if unavailable && (chip.is_some() || found.is_empty()) {
-                        "Hãy chạy bộ lập chỉ mục để tìm tệp và thư mục."
+                        UNAVAILABLE
                     } else {
                         "Không tìm thấy kết quả phù hợp."
                     }
@@ -1647,7 +1829,7 @@ impl Ui {
             self.scroll.set(0.0);
             self.scroll_now.set(0.0);
             self.highlight.set(None);
-            let unavailable = self.message.borrow().starts_with("Hãy chạy");
+            let unavailable = self.message.borrow().as_str() == UNAVAILABLE;
             self.arrange(unavailable);
             return;
         }

@@ -1,15 +1,6 @@
-mod broker;
-mod catalog;
-mod glass;
-mod icons;
-mod launcher;
-mod launcher_window;
-mod ntfs;
-mod pipe;
-mod visibility;
-
-use catalog::Catalog;
-use ntfs::Volume;
+use gonavo::catalog::Catalog;
+use gonavo::ntfs::Volume;
+use gonavo::{broker, launcher, launcher_window, service};
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, Write};
@@ -18,21 +9,23 @@ use std::process::ExitCode;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const VERSION: &str = concat!("Gonavo ", env!("CARGO_PKG_VERSION"));
-const HELP: &str = "\
-Gonavo tìm tệp và thư mục theo tên trên một ổ NTFS.
+const HELP: &str = "Gonavo tìm và mở ứng dụng, tệp và thư mục bằng bàn phím.
 
+  gonavo install
+  gonavo uninstall
+  gonavo launch [Alt+Space]
+  gonavo query <tên>
+  gonavo broker
   gonavo index D:
   gonavo search D: <tên>
   gonavo measure D:
-  gonavo broker D:
-  gonavo query D: <tên>
-  gonavo launch D: [Ctrl+Alt+Space]
 
-Lệnh index tạo hoặc cập nhật chỉ mục. Lệnh search cập nhật rồi trả tối đa 20 đường dẫn.
+Lệnh install cài dịch vụ lập chỉ mục cho mọi ổ NTFS cố định và cho trình khởi chạy tự mở khi đăng nhập. Lệnh install và uninstall cần quyền quản trị.
+Lệnh launch mở trình khởi chạy bằng quyền thường, có thể kèm phím tắt dùng cho lượt chạy đó.
+Lệnh query tìm qua dịch vụ bằng quyền của người gọi. Lệnh broker chạy bộ lập chỉ mục trong cửa sổ hiện tại để chẩn đoán.
+Lệnh index tạo hoặc cập nhật chỉ mục một ổ. Lệnh search cập nhật rồi trả tối đa 20 đường dẫn.
 Lệnh measure in READY khi chỉ mục sẵn sàng, rồi đọc từng dòng truy vấn và in số kết quả cùng thời gian tính bằng nano giây.
-Lệnh broker chạy bằng quyền quản trị. Lệnh query dùng kênh tìm kiếm bằng quyền của người gọi.
-Lệnh launch mở trình khởi chạy bằng quyền thường và cho phép đổi phím tắt.
-Lệnh index, search và measure truy cập trực tiếp ổ NTFS nên cần quyền quản trị.";
+Lệnh broker, index, search và measure truy cập trực tiếp ổ NTFS nên cần quyền quản trị.";
 
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1);
@@ -49,69 +42,88 @@ fn main() -> ExitCode {
         println!("{VERSION}");
         return ExitCode::SUCCESS;
     }
-    let Some(command @ ("index" | "search" | "measure" | "broker" | "query" | "launch")) =
-        command.to_str()
-    else {
-        eprintln!("Lệnh không hợp lệ. Dùng gonavo --help để xem cách sử dụng.");
-        return ExitCode::from(2);
+    let Some(command) = command.to_str() else {
+        return usage();
     };
-    let expected = if matches!(command, "search" | "query") {
-        2
-    } else {
-        1
+    let outcome = match (command, rest.len()) {
+        ("install", 0) => service::install(),
+        ("uninstall", 0) => service::uninstall(),
+        ("service", 0) => service::run(),
+        ("broker", 0) => broker::serve(true),
+        ("query", 1) => {
+            let Some(query) = rest[0].to_str().filter(|term| !term.trim().is_empty()) else {
+                eprintln!("Nhập tên tệp hoặc thư mục cần tìm.");
+                return ExitCode::from(2);
+            };
+            broker::query(query).and_then(|paths| {
+                let mut output = io::stdout().lock();
+                for path in paths {
+                    writeln!(output, "{}", path.display())?;
+                }
+                Ok(())
+            })
+        }
+        ("launch", 0 | 1) => {
+            let hotkey = match rest.first() {
+                Some(argument) => match argument.to_str().and_then(launcher::Hotkey::parse) {
+                    Some(hotkey) => Some(hotkey),
+                    None => {
+                        eprintln!(
+                            "Phím tắt cần Ctrl hoặc Alt, có thể thêm Shift, và một chữ cái, chữ số hoặc Space."
+                        );
+                        return ExitCode::from(2);
+                    }
+                },
+                None => None,
+            };
+            launcher_window::run(hotkey, true)
+        }
+        ("index" | "measure", 1) | ("search", 2) => {
+            let Some(drive) = rest[0].to_str().and_then(parse_drive) else {
+                eprintln!("Chỉ định ổ đĩa bằng một ký tự ổ và dấu hai chấm, ví dụ D:.");
+                return ExitCode::from(2);
+            };
+            let query = if command == "search" {
+                let Some(query) = rest[1].to_str().filter(|term| !term.trim().is_empty()) else {
+                    eprintln!("Nhập tên tệp hoặc thư mục cần tìm.");
+                    return ExitCode::from(2);
+                };
+                query
+            } else {
+                ""
+            };
+            return match run(command, &drive, query) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    match error.raw_os_error() {
+                        Some(5) => eprintln!(
+                            "Không có quyền truy cập. Hãy chạy PowerShell bằng quyền quản trị. {error}"
+                        ),
+                        Some(1178 | 1179) => {
+                            eprintln!(
+                                "Không đọc được nhật ký thay đổi NTFS trên ổ {drive}. {error}"
+                            )
+                        }
+                        _ => eprintln!("Lỗi trên ổ {drive}. {error}"),
+                    }
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        _ => return usage(),
     };
-    if rest.len() != expected && !(command == "launch" && rest.len() == 2) {
-        eprintln!("Số đối số không hợp lệ. Dùng gonavo --help để xem cách sử dụng.");
-        return ExitCode::from(2);
-    }
-    let Some(drive) = rest[0].to_str().and_then(parse_drive) else {
-        eprintln!("Chỉ định ổ đĩa bằng một ký tự ổ và dấu hai chấm, ví dụ D:.");
-        return ExitCode::from(2);
-    };
-    if command == "launch" {
-        let hotkey = if let Some(argument) = rest.get(1) {
-            argument.to_str().and_then(launcher::Hotkey::parse)
-        } else {
-            launcher::Hotkey::parse(launcher::DEFAULT_HOTKEY)
-        };
-        let Some(hotkey) = hotkey else {
-            eprintln!(
-                "Phím tắt cần Ctrl hoặc Alt, có thể thêm Shift, và một chữ cái, chữ số hoặc Space."
-            );
-            return ExitCode::from(2);
-        };
-        return match launcher_window::run(&drive, hotkey) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("{error}");
-                ExitCode::FAILURE
-            }
-        };
-    }
-    let query = if matches!(command, "search" | "query") {
-        let Some(query) = rest[1].to_str().filter(|term| !term.trim().is_empty()) else {
-            eprintln!("Nhập tên tệp hoặc thư mục cần tìm.");
-            return ExitCode::from(2);
-        };
-        query
-    } else {
-        ""
-    };
-    match run(command, &drive, query) {
+    match outcome {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            match error.raw_os_error() {
-                Some(5) if command != "query" => eprintln!(
-                    "Không có quyền truy cập. Hãy chạy PowerShell bằng quyền quản trị. {error}"
-                ),
-                Some(1178 | 1179) => {
-                    eprintln!("Không đọc được nhật ký thay đổi NTFS trên ổ {drive}. {error}")
-                }
-                _ => eprintln!("Lỗi trên ổ {drive}. {error}"),
-            }
+            eprintln!("{error}");
             ExitCode::FAILURE
         }
     }
+}
+
+fn usage() -> ExitCode {
+    eprintln!("Lệnh hoặc số đối số không hợp lệ. Dùng gonavo --help để xem cách sử dụng.");
+    ExitCode::from(2)
 }
 
 fn parse_drive(input: &str) -> Option<String> {
@@ -124,16 +136,6 @@ fn parse_drive(input: &str) -> Option<String> {
 }
 
 fn run(command: &str, drive: &str, query: &str) -> io::Result<()> {
-    if command == "broker" {
-        return broker::serve(drive);
-    }
-    if command == "query" {
-        let mut output = io::stdout().lock();
-        for path in broker::query(drive, query)? {
-            writeln!(output, "{}", path.display())?;
-        }
-        return Ok(());
-    }
     let volume = Volume::open(drive)?;
     let mut catalog = sync_catalog(&volume)?;
     let root = format!("{drive}\\");

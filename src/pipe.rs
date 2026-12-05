@@ -10,14 +10,12 @@ use windows_sys::Win32::Foundation::{
     ERROR_PIPE_NOT_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
 };
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
-    SE_KERNEL_OBJECT,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SE_KERNEL_OBJECT,
 };
 use windows_sys::Win32::Security::{
     GetTokenInformation, IsWellKnownSid, OWNER_SECURITY_INFORMATION, RevertToSelf,
-    SECURITY_ATTRIBUTES, SecurityImpersonation, TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_USER,
-    TokenElevation, TokenImpersonationLevel, TokenSessionId, TokenUser,
-    WinBuiltinAdministratorsSid,
+    SECURITY_ATTRIBUTES, SecurityImpersonation, TOKEN_INFORMATION_CLASS, TOKEN_QUERY,
+    TokenElevation, TokenImpersonationLevel, TokenSessionId, WinBuiltinAdministratorsSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_GENERIC_READ, FILE_WRITE_DATA, OPEN_EXISTING,
@@ -37,11 +35,10 @@ pub const IO_TIMEOUT: Duration = Duration::from_secs(4);
 const PIPE_BUFFER: u32 = 256 * 1024;
 const CLIENT_ACCESS: u32 = FILE_GENERIC_READ | FILE_WRITE_DATA;
 
+const PIPE_NAME: &str = r"\\.\pipe\Gonavo-v2";
+
 pub struct Endpoint {
     name: Vec<u16>,
-    sid: String,
-    session: u32,
-    elevated: bool,
 }
 
 struct LocalMemory(*mut std::ffi::c_void);
@@ -64,37 +61,32 @@ impl Drop for Impersonation {
 
 pub struct Server(File);
 
-impl Endpoint {
-    pub fn is_elevated(&self) -> bool {
-        self.elevated
-    }
+pub fn process_elevated() -> io::Result<bool> {
+    let mut token = null_mut();
+    check(unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) })?;
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    Ok(token_value(token.as_raw_handle(), TokenElevation)? != 0)
+}
 
-    pub fn current(drive: &str) -> io::Result<Self> {
-        let mut token = null_mut();
-        check(unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) })?;
-        let token = unsafe { OwnedHandle::from_raw_handle(token) };
-        let sid = token_sid(token.as_raw_handle())?;
-        let session = token_value(token.as_raw_handle(), TokenSessionId)?;
-        let elevated = token_value(token.as_raw_handle(), TokenElevation)? != 0;
-        let name = wide(&format!(
-            r"\\.\pipe\Gonavo-v1-{session}-{sid}-{}",
-            &drive[..1]
-        ));
-        Ok(Self {
-            name,
-            sid,
-            session,
-            elevated,
-        })
+impl Default for Endpoint {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Endpoint {
+    pub fn new() -> Self {
+        Self {
+            name: wide(PIPE_NAME),
+        }
     }
 
     pub fn listen(&self) -> io::Result<Server> {
-        if !self.elevated {
+        if !process_elevated()? {
             return Err(io::Error::from_raw_os_error(5));
         }
         let sddl = wide(&format!(
-            "O:BAG:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x{CLIENT_ACCESS:x};;;{})S:(ML;;NW;;;ME)",
-            self.sid
+            "O:BAG:BAD:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x{CLIENT_ACCESS:x};;;IU)S:(ML;;NW;;;ME)"
         ));
         let mut descriptor = LocalMemory(null_mut());
         check(unsafe {
@@ -149,7 +141,7 @@ impl Endpoint {
                     if remaining.is_zero() {
                         return Err(io::Error::new(
                             io::ErrorKind::TimedOut,
-                            "Bộ lập chỉ mục đang bận",
+                            "Dịch vụ Gonavo đang bận",
                         ));
                     }
                     check(unsafe {
@@ -159,7 +151,7 @@ impl Endpoint {
                 Err(error) if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) => {
                     return Err(io::Error::new(
                         io::ErrorKind::NotFound,
-                        "Chưa chạy bộ lập chỉ mục cho ổ này trong phiên Windows hiện tại",
+                        "Dịch vụ Gonavo chưa chạy",
                     ));
                 }
                 Err(error) => return Err(error),
@@ -171,9 +163,6 @@ impl Endpoint {
         let handle = pipe.as_raw_handle();
         let mut session = 0;
         check(unsafe { GetNamedPipeClientSessionId(handle, &mut session) })?;
-        if session != self.session {
-            return Err(denied());
-        }
         check(unsafe { ImpersonateNamedPipeClient(handle) })?;
         let context = Impersonation;
         let mut token = null_mut();
@@ -181,8 +170,7 @@ impl Endpoint {
         let token = unsafe { OwnedHandle::from_raw_handle(token) };
         let handle = token.as_raw_handle();
         if token_value(handle, TokenImpersonationLevel)? < SecurityImpersonation as u32
-            || token_sid(handle)? != self.sid
-            || token_value(handle, TokenSessionId)? != self.session
+            || token_value(handle, TokenSessionId)? != session
         {
             return Err(denied());
         }
@@ -249,26 +237,6 @@ fn token_value(token: HANDLE, field: TOKEN_INFORMATION_CLASS) -> io::Result<u32>
     Ok(value)
 }
 
-fn token_sid(token: HANDLE) -> io::Result<String> {
-    let mut storage = [0usize; 32];
-    let mut size = 0;
-    check(unsafe {
-        GetTokenInformation(
-            token,
-            TokenUser,
-            storage.as_mut_ptr().cast(),
-            size_of_val(&storage) as u32,
-            &mut size,
-        )
-    })?;
-    let user = unsafe { &*storage.as_ptr().cast::<TOKEN_USER>() };
-    let mut sid = null_mut();
-    check(unsafe { ConvertSidToStringSidW(user.User.Sid, &mut sid) })?;
-    let _memory = LocalMemory(sid.cast());
-    let chars = unsafe { (0..).map(|i| *sid.add(i)).take_while(|&c| c != 0) }.collect::<Vec<_>>();
-    String::from_utf16(&chars).map_err(io::Error::other)
-}
-
 pub fn read_frame(pipe: &mut File, limit: usize) -> io::Result<Vec<u8>> {
     let deadline = Instant::now() + IO_TIMEOUT;
     let mut header = [0; 4];
@@ -327,7 +295,7 @@ pub fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
 
-pub fn open_file(handle: HANDLE) -> io::Result<File> {
+pub(crate) fn open_file(handle: HANDLE) -> io::Result<File> {
     if handle == INVALID_HANDLE_VALUE || handle.is_null() {
         return Err(io::Error::last_os_error());
     }

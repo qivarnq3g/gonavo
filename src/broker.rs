@@ -7,20 +7,84 @@ use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
 
 const RESULT_LIMIT: usize = 20;
+const DRIVE_LIMIT: usize = 26;
 
-pub fn serve(drive: &str) -> io::Result<()> {
-    let endpoint = Endpoint::current(drive)?;
+struct Drive {
+    letter: u8,
+    volume: Volume,
+    state: Option<(Catalog, SearchIndex)>,
+}
+
+impl Drive {
+    fn name(&self) -> String {
+        format!("{}:", self.letter as char)
+    }
+}
+
+pub fn fixed_drives() -> u32 {
+    let mask = unsafe { GetLogicalDrives() };
+    (0..26u8)
+        .filter(|index| mask & (1 << index) != 0)
+        .filter(|index| {
+            let root: Vec<u16> = format!("{}:\\\0", (b'A' + index) as char)
+                .encode_utf16()
+                .collect();
+            (unsafe { GetDriveTypeW(root.as_ptr()) }) == DRIVE_FIXED
+        })
+        .fold(0, |mask, index| mask | (1 << index))
+}
+
+fn sync_drives(drives: &mut Vec<Drive>, mask: u32, log: bool) {
+    drives.retain(|drive| mask & (1 << (drive.letter - b'A')) != 0);
+    for index in 0..26u8 {
+        let letter = b'A' + index;
+        if mask & (1 << index) == 0 || drives.iter().any(|drive| drive.letter == letter) {
+            continue;
+        }
+        let name = format!("{}:", letter as char);
+        let opened = Volume::open(&name).and_then(|volume| {
+            let state = build(&volume)?;
+            Ok(Drive {
+                letter,
+                volume,
+                state: Some(state),
+            })
+        });
+        match opened {
+            Ok(drive) => {
+                if log {
+                    let (files, folders) = drive.state.as_ref().unwrap().0.counts();
+                    println!("Đã lập chỉ mục ổ {name}: {files} tệp, {folders} thư mục.");
+                }
+                drives.push(drive);
+            }
+            Err(error) => {
+                if log {
+                    eprintln!("Bỏ qua ổ {name}: {error}");
+                }
+            }
+        }
+    }
+    drives.sort_by_key(|drive| drive.letter);
+}
+
+pub fn serve(log: bool) -> io::Result<()> {
+    let endpoint = Endpoint::new();
     let mut server = endpoint.listen()?;
-    let volume = Volume::open(drive)?;
-    let mut state = Some(build(&volume)?);
+    let mut mask = fixed_drives();
+    let mut drives = Vec::new();
+    sync_drives(&mut drives, mask, log);
     let mut trace = std::env::var_os("GONAVO_BROKER_TIMING_FILE")
         .map(|path| OpenOptions::new().append(true).create(true).open(path))
         .transpose()?;
-    let prefix = format!("{drive}\\");
-    println!("Bộ lập chỉ mục cho ổ {drive} đã sẵn sàng.");
+    if log {
+        println!("Bộ lập chỉ mục đã sẵn sàng.");
+    }
     loop {
         server.accept(|pipe| {
             let request = read_frame(pipe, REQUEST_LIMIT)?;
@@ -29,38 +93,42 @@ pub fn serve(drive: &str) -> io::Result<()> {
                 return Err(invalid_request());
             }
             drop(endpoint.impersonate(pipe)?);
-
-            let start = Instant::now();
-            let mut current = match state.take() {
-                Some(previous) => previous,
-                None => build(&volume)?,
-            };
-            let changes = volume.refresh(&mut current.0, volume.journal()?)?;
-            let journal = start.elapsed();
-            match changes {
-                Some(true) => current.1.update(&mut current.0),
-                Some(false) => {}
-                None => current = build(&volume)?,
+            let current = fixed_drives();
+            if current != mask {
+                mask = current;
+                sync_drives(&mut drives, mask, log);
             }
-            let refreshed = start.elapsed();
-            let mut access_time = std::time::Duration::ZERO;
-            let response = {
+            let start = Instant::now();
+            let deadline = start + IO_TIMEOUT / 2;
+            let mut response = Vec::new();
+            let mut journal = Duration::ZERO;
+            let mut access_time = Duration::ZERO;
+            for drive in drives.iter_mut() {
+                let began = Instant::now();
+                let refreshed = refresh(drive);
+                journal += began.elapsed();
+                if refreshed.is_err() {
+                    continue;
+                }
+                let Some((catalog, index)) = drive.state.as_ref() else {
+                    continue;
+                };
                 let _identity = endpoint.impersonate(pipe)?;
-                match Root::open(&volume.key) {
-                    Ok(mut root) => visible_response(
+                if let Ok(mut root) = Root::open(&drive.volume.key) {
+                    visible_response(
                         &mut root,
-                        &current.0,
-                        &current.1,
-                        &prefix,
+                        catalog,
+                        index,
+                        &format!("{}\\", drive.name()),
                         query,
+                        deadline,
                         trace.is_some(),
                         &mut access_time,
-                    ),
-                    Err(_) => Vec::new(),
+                        &mut response,
+                    );
                 }
-            };
+            }
             let searched = start.elapsed();
-            state = Some(current);
             write_frame(pipe, &response)?;
             read_frame(pipe, 0)?;
             if let Some(trace) = trace.as_mut() {
@@ -68,9 +136,10 @@ pub fn serve(drive: &str) -> io::Result<()> {
                     trace,
                     "{},{},{},{}",
                     journal.as_micros(),
-                    (refreshed - journal).as_micros(),
+                    0,
                     access_time.as_micros(),
-                    (searched - refreshed)
+                    searched
+                        .saturating_sub(journal)
                         .saturating_sub(access_time)
                         .as_micros()
                 );
@@ -78,6 +147,24 @@ pub fn serve(drive: &str) -> io::Result<()> {
             Ok(())
         })?;
     }
+}
+
+fn refresh(drive: &mut Drive) -> io::Result<()> {
+    let mut current = match drive.state.take() {
+        Some(previous) => previous,
+        None => build(&drive.volume)?,
+    };
+    let changes = drive
+        .volume
+        .refresh(&mut current.0, drive.volume.journal()?);
+    match changes {
+        Ok(Some(true)) => current.1.update(&mut current.0),
+        Ok(Some(false)) => {}
+        Ok(None) => current = build(&drive.volume)?,
+        Err(error) => return Err(error),
+    }
+    drive.state = Some(current);
+    Ok(())
 }
 
 fn build(volume: &Volume) -> io::Result<(Catalog, SearchIndex)> {
@@ -94,17 +181,18 @@ fn build(volume: &Volume) -> io::Result<(Catalog, SearchIndex)> {
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn visible_response(
     root: &mut Root,
     catalog: &Catalog,
     index: &SearchIndex,
     prefix: &str,
     query: &str,
+    deadline: Instant,
     measure_access: bool,
-    access_time: &mut std::time::Duration,
-) -> Vec<u8> {
-    let mut response = Vec::new();
-    let deadline = Instant::now() + IO_TIMEOUT / 2;
+    access_time: &mut Duration,
+    response: &mut Vec<u8>,
+) {
     let mut returned = 0;
     for slot in index.matching_ids(catalog, query) {
         if Instant::now() >= deadline {
@@ -140,14 +228,13 @@ fn visible_response(
             break;
         }
     }
-    response
 }
 
-pub fn query(drive: &str, query: &str) -> io::Result<Vec<PathBuf>> {
+pub fn query(query: &str) -> io::Result<Vec<PathBuf>> {
     if !valid_query(query) {
         return Err(invalid_request());
     }
-    let mut pipe = Endpoint::current(drive)?.connect()?;
+    let mut pipe = Endpoint::new().connect()?;
     write_frame(&mut pipe, query.as_bytes())?;
     let response = read_frame(&mut pipe, RESPONSE_LIMIT)?;
     write_frame(&mut pipe, &[])?;
@@ -159,7 +246,7 @@ fn decode_paths(mut response: &[u8]) -> io::Result<Vec<PathBuf>> {
     while !response.is_empty() {
         let (header, rest) = response.split_at_checked(4).ok_or_else(invalid_request)?;
         let length = u32::from_le_bytes(header.try_into().unwrap()) as usize;
-        if length == 0 || length > RESPONSE_LIMIT / 2 || paths.len() == RESULT_LIMIT {
+        if length == 0 || length > RESPONSE_LIMIT / 2 || paths.len() == RESULT_LIMIT * DRIVE_LIMIT {
             return Err(invalid_request());
         }
         let (raw, rest) = rest

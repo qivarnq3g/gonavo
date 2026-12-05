@@ -21,7 +21,6 @@ use windows::core::{Interface, PCWSTR};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_CONTROL, MOD_SHIFT, VK_SPACE};
 use windows_sys::Win32::UI::Shell::{ILGetSize, SHGetIDListFromObject};
 
-pub const DEFAULT_HOTKEY: &str = "Ctrl+Alt+Space";
 pub const MAX_RESULTS: usize = 20;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -366,7 +365,7 @@ mod tests {
     fn parses_hotkey_and_rejects_ambiguous_or_unmodified_keys() {
         assert_eq!(
             Hotkey::parse("alt+ ctrl +space").unwrap().label,
-            DEFAULT_HOTKEY
+            "Ctrl+Alt+Space"
         );
         assert!(Hotkey::parse("Ctrl+Ctrl+X").is_none());
         assert!(Hotkey::parse("Shift+X").is_none());

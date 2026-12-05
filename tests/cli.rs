@@ -33,39 +33,43 @@ fn help_lists_the_index_and_search_commands() {
 }
 
 #[test]
-fn help_exposes_privileged_broker_and_regular_query() {
+fn help_exposes_service_install_and_regular_query() {
     let output = Command::new(env!("CARGO_BIN_EXE_gonavo"))
         .arg("--help")
         .output()
         .unwrap();
     let help = String::from_utf8_lossy(&output.stdout);
-    assert!(help.contains("broker D:"));
-    assert!(help.contains("query D:"));
+    assert!(help.contains("gonavo install"));
+    assert!(help.contains("gonavo uninstall"));
+    assert!(help.contains("query <"));
+    assert!(help.contains("launch [Alt+Space]"));
 }
 
 #[test]
-fn regular_query_reports_unavailable_broker_without_attempting_volume_access() {
+fn rejects_blank_queries_before_contacting_the_service() {
     let output = Command::new(env!("CARGO_BIN_EXE_gonavo"))
-        .args(["query", "B:", "cargo"])
+        .args(["query", "  "])
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("bộ lập chỉ mục"));
+    assert_eq!(output.status.code(), Some(2));
 }
 
 #[test]
-fn advertises_the_desktop_launcher_and_configurable_hotkey() {
+fn query_either_answers_or_names_the_missing_service() {
     let output = Command::new(env!("CARGO_BIN_EXE_gonavo"))
-        .arg("--help")
+        .args(["query", "cargo"])
         .output()
         .unwrap();
-    assert!(String::from_utf8_lossy(&output.stdout).contains("launch D: ["));
+    if !output.status.success() {
+        assert_eq!(output.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Dịch vụ Gonavo"));
+    }
 }
 
 #[test]
 fn rejects_hotkeys_without_a_supported_modifier_before_opening_a_window() {
     let output = Command::new(env!("CARGO_BIN_EXE_gonavo"))
-        .args(["launch", "D:", "Space"])
+        .args(["launch", "Space"])
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(2));
