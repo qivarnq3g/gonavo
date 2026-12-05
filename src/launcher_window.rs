@@ -7,6 +7,7 @@ use crate::pipe::wide;
 use crate::settings::Settings;
 use crate::settings_window;
 use crate::usage::{self, Usage};
+use crate::web;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{OsString, c_void};
@@ -27,7 +28,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_NONE,
-    D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_NONE,
+    D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
     D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
     D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_LINE_JOIN_ROUND,
     D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
@@ -78,6 +79,8 @@ const SEARCH_STATUS_TIMER: usize = 2;
 const CARET_TIMER: usize = 3;
 const FRAME_TIMER: usize = 4;
 const CLIPBOARD_TIMER: usize = 5;
+const WEB_DEBOUNCE_TIMER: usize = 6;
+const WEB_DEBOUNCE_MS: u32 = 140;
 const WORK_DONE: u32 = WM_APP + 1;
 const ICON_DONE: u32 = WM_APP + 2;
 const TRAY_EVENT: u32 = WM_APP + 3;
@@ -128,6 +131,7 @@ const MODES: [(&str, &str); 4] = [
     ("Bộ nhớ tạm", "Ctrl 4"),
 ];
 const ACTION_GLYPH: usize = 2;
+const WEB_GLYPH: usize = 4;
 const CHIPS: [Category; 5] = [
     Category::Document,
     Category::Folder,
@@ -160,6 +164,7 @@ enum Category {
     Image,
     Media,
     Other,
+    Web,
 }
 
 impl Category {
@@ -167,6 +172,7 @@ impl Category {
         match item.kind {
             Kind::Application => Self::Application,
             Kind::Action => Self::Action,
+            Kind::Web => Self::Web,
             Kind::Directory => Self::Folder,
             Kind::File => {
                 let extension = Path::new(&item.target)
@@ -195,6 +201,7 @@ impl Category {
             Self::Image => "Hình ảnh",
             Self::Media => "Nhạc và phim",
             Self::Other => "Khác",
+            Self::Web => "Web",
         }
     }
 
@@ -204,7 +211,7 @@ impl Category {
             Self::Document => "Tài liệu",
             Self::Folder => "Thư mục",
             Self::Image => "Hình ảnh",
-            Self::Action | Self::Media | Self::Other => "",
+            Self::Action | Self::Media | Self::Other | Self::Web => "",
         }
     }
 }
@@ -264,6 +271,7 @@ enum Update {
     Apps(Vec<Candidate>),
     Recent(Vec<Candidate>),
     Results(Work, Duration, io::Result<Vec<Candidate>>),
+    Web(u64, String, Vec<String>),
 }
 
 enum Icon {
@@ -365,6 +373,12 @@ struct Ui {
     icon_channel: RefCell<Option<(Sender<Request>, Receiver<Image>)>>,
     outgoing: Sender<Work>,
     incoming: Receiver<Update>,
+    web_outgoing: Sender<(u64, String)>,
+    web_pending: RefCell<Option<(u64, String)>>,
+    web_query: RefCell<String>,
+    web_suggestions: RefCell<Vec<String>>,
+    web_cache: RefCell<HashMap<String, Vec<String>>>,
+    unavailable: Cell<bool>,
     trace: RefCell<Option<File>>,
 }
 
@@ -432,6 +446,7 @@ fn run_window(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
         .ok_or_else(|| io::Error::other("Phím tắt mặc định không hợp lệ"))?;
     let (outgoing, work) = mpsc::channel();
     let (updates, incoming) = mpsc::channel();
+    let (web_outgoing, web_work) = mpsc::channel::<(u64, String)>();
     let trace = std::env::var_os("GONAVO_UI_TIMING_FILE")
         .map(|path| OpenOptions::new().append(true).create(true).open(path))
         .transpose()?;
@@ -482,6 +497,12 @@ fn run_window(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
         icon_channel: RefCell::new(None),
         outgoing,
         incoming,
+        web_outgoing,
+        web_pending: RefCell::new(None),
+        web_query: RefCell::new(String::new()),
+        web_suggestions: RefCell::new(Vec::new()),
+        web_cache: RefCell::new(HashMap::new()),
+        unavailable: Cell::new(false),
         trace: RefCell::new(trace),
     });
     let class = wide(CLASS);
@@ -533,6 +554,20 @@ fn run_window(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
     ui.add_tray();
     let registered = ui.register_hotkey();
     let handle = hwnd as usize;
+    let web_updates = updates.clone();
+    thread::spawn(move || {
+        while let Ok(job) = web_work.recv() {
+            let (generation, query) = web_work.try_iter().last().unwrap_or(job);
+            let suggestions = web::suggest(&query);
+            if web_updates
+                .send(Update::Web(generation, query, suggestions))
+                .is_err()
+            {
+                return;
+            }
+            unsafe { PostMessageW(handle as HWND, WORK_DONE, 0, 0) };
+        }
+    });
     thread::spawn(move || {
         if updates
             .send(Update::Apps(launcher::applications()))
@@ -730,6 +765,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                     ui.stop_animation();
                 }
                 ui.render();
+            }
+            WEB_DEBOUNCE_TIMER => {
+                unsafe { KillTimer(hwnd, WEB_DEBOUNCE_TIMER) };
+                if let Some(job) = ui.web_pending.borrow_mut().take() {
+                    let _ = ui.web_outgoing.send(job);
+                }
             }
             _ => {}
         },
@@ -1175,7 +1216,11 @@ impl Ui {
         if matches!(self.presence.get(), Presence::Hidden | Presence::Closing(_)) {
             return;
         }
-        unsafe { KillTimer(self.hwnd.get(), CARET_TIMER) };
+        unsafe {
+            KillTimer(self.hwnd.get(), CARET_TIMER);
+            KillTimer(self.hwnd.get(), WEB_DEBOUNCE_TIMER);
+        }
+        self.web_pending.borrow_mut().take();
         self.presence.set(Presence::Closing(Instant::now()));
         self.animate();
     }
@@ -1230,6 +1275,42 @@ impl Ui {
         String::from_utf16_lossy(&self.field.borrow().text)
     }
 
+    fn web_eligible(&self, query: &str) -> bool {
+        let query = query.trim();
+        self.mode.get() == Mode::Search
+            && self.settings.borrow().web_suggestions
+            && self.chip.get().is_none()
+            && !query.is_empty()
+            && crate::catalog::Query::parse(query).extensions.is_empty()
+    }
+
+    fn cancel_web(&self) {
+        unsafe { KillTimer(self.hwnd.get(), WEB_DEBOUNCE_TIMER) };
+        self.web_pending.borrow_mut().take();
+    }
+
+    fn schedule_web(&self, generation: u64, query: &str) {
+        self.cancel_web();
+        if !self.web_eligible(query) {
+            self.web_query.borrow_mut().clear();
+            self.web_suggestions.borrow_mut().clear();
+            return;
+        }
+        let key = fold(query);
+        if let Some(cached) = self.web_cache.borrow().get(&key).cloned() {
+            self.web_query.replace(query.to_owned());
+            self.web_suggestions.replace(cached);
+            return;
+        }
+        self.web_query.replace(query.to_owned());
+        self.web_suggestions.borrow_mut().clear();
+        if self.trace.borrow().is_none() {
+            self.web_pending
+                .replace(Some((generation, query.to_owned())));
+            unsafe { SetTimer(self.hwnd.get(), WEB_DEBOUNCE_TIMER, WEB_DEBOUNCE_MS, None) };
+        }
+    }
+
     fn changed(&self) {
         let start = Instant::now();
         self.sync_field();
@@ -1238,6 +1319,9 @@ impl Ui {
         let query = self.query();
         let query = query.trim();
         if query.is_empty() {
+            self.cancel_web();
+            self.web_query.borrow_mut().clear();
+            self.web_suggestions.borrow_mut().clear();
             self.finish_search();
             self.found.borrow_mut().clear();
             self.items_query.borrow_mut().clear();
@@ -1251,6 +1335,9 @@ impl Ui {
             }
             self.arrange(false);
         } else if matches!(self.mode.get(), Mode::Apps | Mode::Actions) {
+            self.cancel_web();
+            self.web_query.borrow_mut().clear();
+            self.web_suggestions.borrow_mut().clear();
             self.finish_search();
             let found = if self.mode.get() == Mode::Apps {
                 launcher::ranked(query, self.apps.borrow().iter())
@@ -1261,6 +1348,7 @@ impl Ui {
             self.items_query.replace(query.to_owned());
             self.arrange(false);
         } else {
+            self.schedule_web(generation, query);
             if !self.searching.replace(true) {
                 unsafe { SetTimer(self.hwnd.get(), SEARCH_STATUS_TIMER, 100, None) };
             }
@@ -1394,6 +1482,7 @@ impl Ui {
                     let count = found.len();
                     self.found.replace(found);
                     self.items_query.replace(job.query.clone());
+                    self.unavailable.set(unavailable);
                     self.arrange(unavailable);
                     self.finish_search();
                     if let Some(trace) = self.trace.borrow_mut().as_mut()
@@ -1411,6 +1500,23 @@ impl Ui {
                             worker.as_micros(),
                             paint_start.elapsed().as_micros()
                         );
+                    }
+                }
+                Update::Web(generation, query, suggestions) => {
+                    if !suggestions.is_empty() {
+                        let mut cache = self.web_cache.borrow_mut();
+                        if cache.len() >= 64 {
+                            cache.clear();
+                        }
+                        cache.insert(fold(&query), suggestions.clone());
+                    }
+                    if generation == self.generation.get()
+                        && *self.items_query.borrow() == query
+                        && self.web_eligible(&query)
+                    {
+                        self.web_query.replace(query);
+                        self.web_suggestions.replace(suggestions);
+                        self.arrange(self.unavailable.get());
                     }
                 }
                 _ => {}
@@ -1549,6 +1655,29 @@ impl Ui {
                             .cloned(),
                     );
                 }
+                for index in 0..items.len() {
+                    slots.push((Slot::Row(index), rect(PAD, y, width, ROW)));
+                    y += ROW;
+                }
+                let query = self.items_query.borrow().clone();
+                if self.web_eligible(&query) {
+                    let suggestions = if *self.web_query.borrow() == query {
+                        self.web_suggestions.borrow().clone()
+                    } else {
+                        Vec::new()
+                    };
+                    let web_items = web::candidates(&query, &suggestions);
+                    if !web_items.is_empty() {
+                        slots.push((Slot::Head, rect(PAD, y, width, HEAD)));
+                        y += HEAD;
+                        let start = items.len();
+                        items.extend(web_items);
+                        for index in start..items.len() {
+                            slots.push((Slot::Row(index), rect(PAD, y, width, ROW)));
+                            y += ROW;
+                        }
+                    }
+                }
                 if items.is_empty() {
                     message = if unavailable && (chip.is_some() || found.is_empty()) {
                         UNAVAILABLE
@@ -1556,10 +1685,6 @@ impl Ui {
                         "Không tìm thấy kết quả phù hợp."
                     }
                     .to_owned();
-                }
-                for index in 0..items.len() {
-                    slots.push((Slot::Row(index), rect(PAD, y, width, ROW)));
-                    y += ROW;
                 }
             }
         }
@@ -1823,7 +1948,11 @@ impl Ui {
         if *self.items_query.borrow() != query.trim() {
             return None;
         }
-        let name = self.item_at(self.selected.get())?.name;
+        let item = self.item_at(self.selected.get())?;
+        if item.kind == Kind::Web {
+            return None;
+        }
+        let name = item.name;
         let typed = query.chars().count();
         let matches = name
             .chars()
@@ -1981,8 +2110,11 @@ impl Ui {
             self.scroll.set(0.0);
             self.scroll_now.set(0.0);
             self.highlight.set(None);
-            let unavailable = self.message.borrow().as_str() == UNAVAILABLE;
-            self.arrange(unavailable);
+            let query = self.items_query.borrow().clone();
+            if self.web_eligible(&query) && *self.web_query.borrow() != query {
+                self.schedule_web(self.generation.get(), &query);
+            }
+            self.arrange(self.unavailable.get());
             return;
         }
         if y <= BAR {
@@ -2396,7 +2528,23 @@ impl Ui {
         let top = area.top;
         let middle = top + ROW / 2.0;
         let icon = rect(area.left + 18.0, middle - ICON / 2.0, ICON, ICON);
-        if key.starts_with("glyph:") {
+        if key == "glyph:web" {
+            let fill = if theme.glass {
+                D2D1_COLOR_F {
+                    a: 0.28,
+                    ..theme.accent
+                }
+            } else {
+                theme.tile
+            };
+            painter.round(icon, ICON * 0.225, fill)?;
+            painter.glyph(
+                WEB_GLYPH,
+                (icon.left + icon.right) / 2.0,
+                (icon.top + icon.bottom) / 2.0,
+                theme.text,
+            )?;
+        } else if key.starts_with("glyph:") {
             painter.round(icon, ICON * 0.225, theme.tile)?;
             painter.glyph(
                 ACTION_GLYPH,
@@ -2408,7 +2556,8 @@ impl Ui {
             self.draw_icon(painter, icons, key, icon, &item.name)?;
         }
         let x = area.left + 68.0;
-        let width = area.right - 14.0 - x;
+        let arrow_pad = if item.kind == Kind::Web { 28.0 } else { 0.0 };
+        let width = area.right - 14.0 - arrow_pad - x;
         let title = self
             .fonts
             .layout(&utf16(&item.name), &self.fonts.title, width, 22.0)?;
@@ -2423,6 +2572,8 @@ impl Ui {
         let category = Category::of(item);
         let place = if item.kind == Kind::Application {
             String::new()
+        } else if item.kind == Kind::Web {
+            item.detail.clone()
         } else if item.kind == Kind::Action {
             if self.mode.get() == Mode::Actions && self.items_query.borrow().is_empty() {
                 String::new()
@@ -2446,16 +2597,23 @@ impl Ui {
             top + 11.0
         };
         painter.text(&title, x, title_top, text)?;
+        let muted = if selected {
+            theme.selected_text
+        } else {
+            theme.muted
+        };
         if !subtitle.is_empty() {
             let layout = self
                 .fonts
                 .layout(&utf16(&subtitle), &self.fonts.subtitle, width, 20.0)?;
-            let muted = if selected {
-                theme.selected_text
-            } else {
-                theme.muted
-            };
             painter.text(&layout, x, top + 33.0, muted)?;
+        }
+        if item.kind == Kind::Web {
+            let arrow = self
+                .fonts
+                .layout(&utf16("\u{2197}"), &self.fonts.title, 24.0, ROW)?;
+            unsafe { arrow.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING) }?;
+            painter.text(&arrow, area.right - 38.0, top, muted)?;
         }
         Ok(())
     }
@@ -2524,6 +2682,11 @@ impl Ui {
                     let heading = match slots.get(position + 1) {
                         Some((Slot::Row(next), _)) if self.mode.get() == Mode::Actions => {
                             items.get(*next).map_or("", |item| item.detail.as_str())
+                        }
+                        Some((Slot::Row(next), _))
+                            if items.get(*next).is_some_and(|item| item.kind == Kind::Web) =>
+                        {
+                            "Gợi ý trên web"
                         }
                         _ => "Gần đây",
                     };
@@ -2716,6 +2879,64 @@ impl<'a> Painter<'a> {
                     true,
                     color,
                 )?;
+            }
+            4 => {
+                let target: &ID2D1RenderTarget = self.context;
+                let brush = self.color(color);
+                let radius = 9.5;
+                let outer = D2D1_ELLIPSE {
+                    point: Vector2 { X: x, Y: y },
+                    radiusX: radius,
+                    radiusY: radius,
+                };
+                let meridian = D2D1_ELLIPSE {
+                    point: Vector2 { X: x, Y: y },
+                    radiusX: 4.5,
+                    radiusY: radius,
+                };
+                unsafe {
+                    target.DrawEllipse(&outer, brush, 1.4, None);
+                    target.DrawEllipse(&meridian, brush, 1.3, None);
+                    target.DrawLine(
+                        Vector2 {
+                            X: x - radius,
+                            Y: y,
+                        },
+                        Vector2 {
+                            X: x + radius,
+                            Y: y,
+                        },
+                        brush,
+                        1.3,
+                        None,
+                    );
+                    target.DrawLine(
+                        Vector2 {
+                            X: x - 8.2,
+                            Y: y - 4.5,
+                        },
+                        Vector2 {
+                            X: x + 8.2,
+                            Y: y - 4.5,
+                        },
+                        brush,
+                        1.2,
+                        None,
+                    );
+                    target.DrawLine(
+                        Vector2 {
+                            X: x - 8.2,
+                            Y: y + 4.5,
+                        },
+                        Vector2 {
+                            X: x + 8.2,
+                            Y: y + 4.5,
+                        },
+                        brush,
+                        1.2,
+                        None,
+                    );
+                }
             }
             _ => {
                 self.path(
@@ -3028,6 +3249,7 @@ fn icon_source(item: &Candidate) -> (String, Source) {
             Some(path) => (format!("file:{path}"), Source::Path(OsString::from(path))),
             None => (format!("glyph:{target}"), Source::Path(OsString::new())),
         },
+        Kind::Web => ("glyph:web".to_owned(), Source::Path(OsString::new())),
         Kind::Application => (
             format!("app:{target}"),
             item.shell_item

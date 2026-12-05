@@ -29,6 +29,7 @@ pub enum Kind {
     File,
     Directory,
     Action,
+    Web,
 }
 
 #[derive(Clone, PartialEq, Eq)]

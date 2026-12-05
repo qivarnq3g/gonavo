@@ -33,7 +33,7 @@ const CLASS: &str = "GonavoSettingsWindow";
 const STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
 const ANIMATION_TIMER: usize = 1;
 const WIDTH: f32 = 700.0;
-const HEIGHT: f32 = 400.0;
+const HEIGHT: f32 = 450.0;
 const SIDE_W: f32 = 231.0;
 const SIDE_ROW: f32 = 32.0;
 const SIDE_TOP: f32 = 74.0;
@@ -55,6 +55,7 @@ const ICON_FAMILIES: [&str; 2] = ["Segoe Fluent Icons", "Segoe MDL2 Assets"];
 enum Switch {
     Startup,
     Drive(char),
+    WebSuggestions,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -730,7 +731,39 @@ impl Window {
             }
             y = bottom;
         }
-        y = self.heading(painter, pal, "Dịch vụ lập chỉ mục", "", x0, x1, y + 22.0);
+        y = self.heading(
+            painter,
+            pal,
+            "Tìm kiếm trên web",
+            "Gợi ý cụm từ tìm kiếm từ Google khi gõ trong ô tìm.",
+            x0,
+            x1,
+            y + 18.0,
+        );
+        let bottom = self.group(painter, pal, x0, x1, y, &[ICON_ROW_H]);
+        let row = rect(x0, y, x1, bottom);
+        let middle = (row.top + row.bottom) / 2.0;
+        painter.tile(
+            rect(x0 + 10.0, middle - 11.0, x0 + 32.0, middle + 11.0),
+            0xE774,
+            0x0A84FF,
+        );
+        painter.text(
+            "Gợi ý tìm kiếm trên web",
+            &self.fonts.body,
+            rect(x0 + 42.0, row.top, x1 - 60.0, row.bottom),
+            pal.text,
+        );
+        let area = self.toggle(
+            painter,
+            pal,
+            row,
+            Switch::WebSuggestions,
+            self.settings.web_suggestions,
+        );
+        hits.push((Hit::Toggle(Switch::WebSuggestions), area));
+        y = bottom;
+        y = self.heading(painter, pal, "Dịch vụ lập chỉ mục", "", x0, x1, y + 18.0);
         let (status, dot, note) = match self.service {
             Some(true) => ("Đang chạy", 0x34C759, ""),
             Some(false) => (
@@ -1105,6 +1138,20 @@ fn click(hwnd: HWND, x: i32, y: i32) {
                 with(|window| {
                     window.settings = settings;
                     window.animate(Switch::Drive(letter));
+                });
+            }
+        }
+        Hit::Toggle(Switch::WebSuggestions) => {
+            let Some((mut settings, owner)) =
+                with(|window| (window.settings.clone(), window.owner))
+            else {
+                return;
+            };
+            settings.web_suggestions = !settings.web_suggestions;
+            if commit(&settings, owner) {
+                with(|window| {
+                    window.settings = settings;
+                    window.animate(Switch::WebSuggestions);
                 });
             }
         }

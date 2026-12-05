@@ -24,6 +24,7 @@ const RUN_VALUE: &str = "Gonavo";
 pub struct Settings {
     pub hotkey: String,
     pub excluded: String,
+    pub web_suggestions: bool,
 }
 
 impl Default for Settings {
@@ -31,6 +32,7 @@ impl Default for Settings {
         Self {
             hotkey: DEFAULT_HOTKEY.to_owned(),
             excluded: String::new(),
+            web_suggestions: true,
         }
     }
 }
@@ -61,6 +63,9 @@ impl Settings {
                         .map(|letter| letter.to_ascii_uppercase())
                         .collect()
                 }
+                "web_suggestions" => {
+                    settings.web_suggestions = value != "0" && !value.eq_ignore_ascii_case("false");
+                }
                 _ => {}
             }
         }
@@ -68,7 +73,12 @@ impl Settings {
     }
 
     pub fn render(&self) -> String {
-        format!("hotkey={}\nexcluded={}\n", self.hotkey, self.excluded)
+        format!(
+            "hotkey={}\nexcluded={}\nweb_suggestions={}\n",
+            self.hotkey,
+            self.excluded,
+            if self.web_suggestions { 1 } else { 0 }
+        )
     }
 
     pub fn save(&self) -> io::Result<()> {
@@ -158,6 +168,7 @@ mod tests {
         let settings = Settings::parse("");
         assert_eq!(settings.hotkey, "Alt+Space");
         assert!(settings.searches(std::path::Path::new(r"C:\Windows")));
+        assert!(settings.web_suggestions);
     }
 
     #[test]
@@ -165,11 +176,13 @@ mod tests {
         let settings = Settings {
             hotkey: "Ctrl+Space".to_owned(),
             excluded: "EF".to_owned(),
+            web_suggestions: false,
         };
         assert_eq!(Settings::parse(&settings.render()), settings);
         assert_eq!(Settings::parse("hotkey=Space\n").hotkey, "Alt+Space");
-        let parsed = Settings::parse("excluded=e, f\n");
+        let parsed = Settings::parse("excluded=e, f\nweb_suggestions=0\n");
         assert!(!parsed.searches(std::path::Path::new(r"e:\data")));
         assert!(parsed.searches(std::path::Path::new(r"D:\data")));
+        assert!(!parsed.web_suggestions);
     }
 }
