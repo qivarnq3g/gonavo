@@ -41,6 +41,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item target\release\gonavo.exe $stage
           Copy-Item target\release\gonavo-launcher.exe $stage
+          Copy-Item "scripts\Install Gonavo.cmd" $stage
           Copy-Item LICENSE $stage
           Copy-Item README.md $stage
           $zip = "gonavo-$tag-x86_64-pc-windows-msvc.zip"

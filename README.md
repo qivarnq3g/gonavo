@@ -24,16 +24,26 @@ Gonavo reads the NTFS Master File Table (MFT) and tracks changes live through th
 
 ## Installation
 
-1. Download the latest `gonavo-v*-x86_64-pc-windows-msvc.zip` from [GitHub Releases](https://github.com/qivarnq3g/gonavo/releases/latest) and extract it.
-2. Open PowerShell as Administrator in the extracted folder and run:
+### Quick install (PowerShell one-liner)
+
+Open PowerShell (standard user is fine; UAC will prompt automatically) and run:
 
 ```powershell
-.\gonavo.exe install
+irm https://raw.githubusercontent.com/qivarnq3g/gonavo/main/install.ps1 | iex
 ```
+
+The installer downloads the latest release from GitHub, verifies its SHA-256 checksum, and runs `gonavo.exe install` with UAC.
+
+### Manual install (ZIP)
+
+1. Download the latest `gonavo-v*-x86_64-pc-windows-msvc.zip` from [GitHub Releases](https://github.com/qivarnq3g/gonavo/releases/latest) and extract it.
+2. Double-click `Install Gonavo.cmd` (or run `.\gonavo.exe install` in PowerShell as Administrator).
 
 This copies `gonavo.exe` and `gonavo-launcher.exe` to `C:\Program Files\Gonavo`, installs the `Gonavo` Windows service (which indexes fixed NTFS volumes), registers `gonavo-launcher.exe --background` at sign-in, and starts the launcher.
 
-To uninstall everything cleanly (run as Administrator):
+### Uninstall
+
+Run in PowerShell as Administrator:
 
 ```powershell
 & "C:\Program Files\Gonavo\gonavo.exe" uninstall
