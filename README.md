@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/qivarnq3g/gonavo/actions/workflows/ci.yml/badge.svg)](https://github.com/qivarnq3g/gonavo/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/qivarnq3g/gonavo)](https://github.com/qivarnq3g/gonavo/releases/latest)
-[![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-orange.svg)](LICENSE)
+[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
 [![Platform: Windows 10/11 x64](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6.svg)](https://github.com/qivarnq3g/gonavo/releases)
 
 A fast, lightweight Windows 10 (1809+) and Windows 11 x64 keyboard launcher and real-time NTFS file indexer written in Rust.
@@ -37,6 +37,8 @@ Download from [GitHub Releases](https://github.com/qivarnq3g/gonavo/releases/lat
 
 1. Download `Gonavo-Setup-v*-x64.exe` and double-click to install.
 2. Gonavo installs cleanly to `C:\Program Files\Gonavo`, registers the background `Gonavo` NTFS indexing service, adds a Start Menu shortcut, and integrates with Windows Settings -> Apps for one-click uninstall.
+
+> **Windows SmartScreen note:** Release binaries are built publicly from source via GitHub Actions and published with `SHA256SUMS.txt` checksums. While our free open-source code signing certificate application with the SignPath Foundation is in progress, Windows SmartScreen or your browser may display an "Unknown publisher" warning on newly published releases. You can verify the SHA-256 hash against `SHA256SUMS.txt` and choose `More info -> Run anyway` to proceed.
 
 You can also install automatically via PowerShell (downloads the latest Setup, verifies SHA-256, and installs with UAC):
 
@@ -182,11 +184,17 @@ Built binaries are written to `target\release\gonavo.exe` and `target\release\go
 - **Facebook:** If you do not use GitHub, you can send feedback directly via [facebook.com/qivarn](https://www.facebook.com/qivarn).
 - **Email:** [qivarnq3g@gmail.com](mailto:qivarnq3g@gmail.com)
 
+## Privacy Policy
+
+Gonavo runs locally on your PC and does not collect, store, or transmit telemetry, analytics, or personal user data. Optional Google web search suggestions can be toggled off at any time in `Settings -> Search`, and update checks only query the public GitHub Releases API when requested or at startup.
+
+## Code Signing Policy
+
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/) (application submitted for public GitHub Actions releases). All release binaries are built exclusively by automated GitHub Actions workflows from this public repository with reproducible SHA-256 checksums.
+
 ## License
 
-Licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE) (`PolyForm-Noncommercial-1.0.0`).
+Licensed under the [GNU General Public License v3.0](LICENSE) (`GPL-3.0-only`).
 
-- **Allowed:** You may use, study, modify, and share Gonavo or reuse parts of its source code for any noncommercial purpose (personal use, learning, research, hobby projects, noncommercial open projects).
-- **Attribution required:** If you reuse or distribute any part of the software, you must keep the license link and include the credit line:
-  `Required Notice: Copyright (c) 2026 qivarnq3g - Gonavo (https://github.com/qivarnq3g/gonavo)`
-- **No commercial use:** Commercial use or selling products based on this code is not permitted without prior permission from the author.
+- **Allowed:** You may freely use, study, modify, and share Gonavo under the terms of GPL-3.0.
+- **Copyleft & attribution:** Any distributed modifications or derivative works must remain open source under GPL-3.0 and preserve the copyright notice (`Copyright (c) 2026 qivarnq3g`).
