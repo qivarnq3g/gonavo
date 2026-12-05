@@ -8,7 +8,7 @@ use crate::settings::Settings;
 use crate::settings_window;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::ffi::c_void;
+use std::ffi::{OsString, c_void};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::mem::{ManuallyDrop, size_of};
@@ -116,11 +116,13 @@ const CELL_H: f32 = 102.0;
 const APP_ICON: f32 = 64.0;
 const RECENT_LIMIT: usize = 40;
 const RECENT_TTL: Duration = Duration::from_secs(5);
-const MODES: [(&str, &str); 3] = [
+const MODES: [(&str, &str); 4] = [
     ("Ứng dụng", "Ctrl 1"),
     ("Tệp", "Ctrl 2"),
-    ("Bộ nhớ tạm", "Ctrl 3"),
+    ("Thao tác", "Ctrl 3"),
+    ("Bộ nhớ tạm", "Ctrl 4"),
 ];
+const ACTION_GLYPH: usize = 2;
 const CHIPS: [Category; 5] = [
     Category::Document,
     Category::Folder,
@@ -128,8 +130,9 @@ const CHIPS: [Category; 5] = [
     Category::Media,
     Category::Other,
 ];
-const GROUPS: [(Category, usize); 6] = [
+const GROUPS: [(Category, usize); 7] = [
     (Category::Application, 5),
+    (Category::Action, 4),
     (Category::Document, 4),
     (Category::Folder, 4),
     (Category::Image, 14),
@@ -146,6 +149,7 @@ const FAMILIES: [&str; 4] = [
 #[derive(Clone, Copy, PartialEq)]
 enum Category {
     Application,
+    Action,
     Document,
     Folder,
     Image,
@@ -157,6 +161,7 @@ impl Category {
     fn of(item: &Candidate) -> Self {
         match item.kind {
             Kind::Application => Self::Application,
+            Kind::Action => Self::Action,
             Kind::Directory => Self::Folder,
             Kind::File => {
                 let extension = Path::new(&item.target)
@@ -179,6 +184,7 @@ impl Category {
     fn chip(self) -> &'static str {
         match self {
             Self::Application => "Ứng dụng",
+            Self::Action => "Thao tác",
             Self::Document => "Tài liệu",
             Self::Folder => "Thư mục",
             Self::Image => "Hình ảnh",
@@ -193,7 +199,7 @@ impl Category {
             Self::Document => "Tài liệu",
             Self::Folder => "Thư mục",
             Self::Image => "Hình ảnh",
-            Self::Media | Self::Other => "",
+            Self::Action | Self::Media | Self::Other => "",
         }
     }
 }
@@ -203,6 +209,7 @@ enum Mode {
     Search,
     Apps,
     Files,
+    Actions,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -343,6 +350,7 @@ struct Ui {
     caret_on: Cell<bool>,
     mouse: Cell<(i32, i32)>,
     apps: RefCell<Vec<Candidate>>,
+    actions: Vec<Candidate>,
     found: RefCell<Vec<Candidate>>,
     items: RefCell<Vec<Candidate>>,
     items_query: RefCell<String>,
@@ -452,6 +460,7 @@ fn run_window(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
         caret_on: Cell::new(true),
         mouse: Cell::new((i32::MIN, i32::MIN)),
         apps: RefCell::new(Vec::new()),
+        actions: crate::actions::candidates(),
         found: RefCell::new(Vec::new()),
         items: RefCell::new(Vec::new()),
         items_query: RefCell::new(String::new()),
@@ -1221,12 +1230,16 @@ impl Ui {
             match self.mode.get() {
                 Mode::Search => self.chip.set(None),
                 Mode::Files => self.request_recent(generation),
-                Mode::Apps => {}
+                Mode::Apps | Mode::Actions => {}
             }
             self.arrange(false);
-        } else if self.mode.get() == Mode::Apps {
+        } else if matches!(self.mode.get(), Mode::Apps | Mode::Actions) {
             self.finish_search();
-            let found = launcher::ranked(query, self.apps.borrow().iter());
+            let found = if self.mode.get() == Mode::Apps {
+                launcher::ranked(query, self.apps.borrow().iter())
+            } else {
+                launcher::ranked(query, self.actions.iter())
+            };
             self.found.replace(found);
             self.items_query.replace(query.to_owned());
             self.arrange(false);
@@ -1263,6 +1276,7 @@ impl Ui {
         let mode = match index {
             0 => Mode::Apps,
             1 => Mode::Files,
+            2 => Mode::Actions,
             _ => {
                 let hwnd = self.hwnd.get();
                 self.stop_animation();
@@ -1344,10 +1358,10 @@ impl Ui {
                         Err(_) => (Vec::new(), true),
                     };
                     let apps = self.apps.borrow();
-                    let pool: &[Candidate] = if self.mode.get() == Mode::Files {
-                        &[]
+                    let pool: Vec<&Candidate> = if self.mode.get() == Mode::Files {
+                        Vec::new()
                     } else {
-                        &apps
+                        apps.iter().chain(&self.actions).collect()
                     };
                     let settings = self.settings.borrow();
                     let files: Vec<Candidate> = files
@@ -1355,7 +1369,7 @@ impl Ui {
                         .filter(|file| settings.searches(Path::new(&file.target)))
                         .collect();
                     drop(settings);
-                    let found = launcher::ranked(&job.query, pool.iter().chain(&files));
+                    let found = launcher::ranked(&job.query, pool.into_iter().chain(&files));
                     drop(apps);
                     let count = found.len();
                     self.found.replace(found);
@@ -1429,6 +1443,24 @@ impl Ui {
                         "Không tìm thấy ứng dụng phù hợp."
                     }
                     .to_owned();
+                }
+            }
+            (Mode::Actions, _) => {
+                items = if empty {
+                    self.actions.clone()
+                } else {
+                    self.found.borrow().clone()
+                };
+                for index in 0..items.len() {
+                    if empty && (index == 0 || items[index].detail != items[index - 1].detail) {
+                        slots.push((Slot::Head, rect(PAD, y, width, HEAD)));
+                        y += HEAD;
+                    }
+                    slots.push((Slot::Row(index), rect(PAD, y, width, ROW)));
+                    y += ROW;
+                }
+                if items.is_empty() {
+                    message = "Không tìm thấy thao tác phù hợp.".to_owned();
                 }
             }
             (Mode::Files, true) => {
@@ -1523,7 +1555,7 @@ impl Ui {
     fn has_chips(&self) -> bool {
         match self.mode.get() {
             Mode::Files => true,
-            Mode::Apps => false,
+            Mode::Apps | Mode::Actions => false,
             Mode::Search => !self.items_query.borrow().is_empty(),
         }
     }
@@ -1794,7 +1826,7 @@ impl Ui {
             && unsafe { GetKeyState(VK_MENU as i32) } >= 0;
         match key {
             VK_BACK if control && !composing(self.edit.get()) => self.delete_word(),
-            0x31..=0x33 if control => self.set_mode((key - 0x31) as usize),
+            0x31..=0x34 if control => self.set_mode((key - 0x31) as usize),
             VK_DOWN => self.vertical(true),
             VK_UP => self.vertical(false),
             VK_LEFT | VK_RIGHT if self.in_grid() && self.items_query.borrow().is_empty() => {
@@ -1939,6 +1971,9 @@ impl Ui {
 
     fn request_icon(&self, item: &Candidate) -> String {
         let (key, source) = icon_source(item);
+        if key.starts_with("glyph:") {
+            return key;
+        }
         let mut icons = self.icons.borrow_mut();
         if !icons.contains_key(&key) {
             if icons.len() > 512 {
@@ -2075,6 +2110,7 @@ impl Ui {
                 Mode::Search => PLACEHOLDER,
                 Mode::Apps => MODES[0].0,
                 Mode::Files => MODES[1].0,
+                Mode::Actions => MODES[2].0,
             };
             let layout = self
                 .fonts
@@ -2307,7 +2343,17 @@ impl Ui {
         let top = area.top;
         let middle = top + ROW / 2.0;
         let icon = rect(area.left + 18.0, middle - ICON / 2.0, ICON, ICON);
-        self.draw_icon(painter, icons, key, icon, &item.name)?;
+        if key.starts_with("glyph:") {
+            painter.round(icon, ICON * 0.225, theme.tile)?;
+            painter.glyph(
+                ACTION_GLYPH,
+                (icon.left + icon.right) / 2.0,
+                (icon.top + icon.bottom) / 2.0,
+                theme.text,
+            )?;
+        } else {
+            self.draw_icon(painter, icons, key, icon, &item.name)?;
+        }
         let x = area.left + 68.0;
         let width = area.right - 14.0 - x;
         let title = self
@@ -2321,10 +2367,15 @@ impl Ui {
         } else {
             theme.text
         };
-        painter.text(&title, x, top + 11.0, text)?;
         let category = Category::of(item);
         let place = if item.kind == Kind::Application {
             String::new()
+        } else if item.kind == Kind::Action {
+            if self.mode.get() == Mode::Actions && self.items_query.borrow().is_empty() {
+                String::new()
+            } else {
+                item.detail.clone()
+            }
         } else {
             Path::new(&item.detail)
                 .file_name()
@@ -2336,6 +2387,12 @@ impl Ui {
             (noun, true) => noun.to_owned(),
             (noun, false) => format!("{noun} · {place}"),
         };
+        let title_top = if subtitle.is_empty() {
+            top + (ROW - 22.0) / 2.0
+        } else {
+            top + 11.0
+        };
+        painter.text(&title, x, title_top, text)?;
         if !subtitle.is_empty() {
             let layout = self
                 .fonts
@@ -2403,7 +2460,7 @@ impl Ui {
         if let (Some(area), Some((slot, _))) = (self.highlight.get(), slots.get(selected)) {
             painter.round(shift(area), slot.radius(area), theme.selection)?;
         }
-        for (slot, area) in slots.iter() {
+        for (position, (slot, area)) in slots.iter().enumerate() {
             let area = shift(*area);
             if area.bottom < top || area.top > bottom {
                 continue;
@@ -2411,8 +2468,14 @@ impl Ui {
             match slot {
                 Slot::Mode(index) => self.draw_mode(painter, *index, area)?,
                 Slot::Head => {
+                    let heading = match slots.get(position + 1) {
+                        Some((Slot::Row(next), _)) if self.mode.get() == Mode::Actions => {
+                            items.get(*next).map_or("", |item| item.detail.as_str())
+                        }
+                        _ => "Gần đây",
+                    };
                     let layout = self.fonts.layout(
-                        &utf16("Gần đây"),
+                        &utf16(heading),
                         &self.fonts.head,
                         area.right - area.left - 20.0,
                         area.bottom - area.top - 8.0,
@@ -2579,6 +2642,20 @@ impl<'a> Painter<'a> {
                     color,
                 )?;
                 self.path(&at(&[(-11.0, -1.5), (11.0, -1.5)]), false, color)?;
+            }
+            2 => {
+                self.path(
+                    &at(&[
+                        (2.5, -11.0),
+                        (-7.5, 1.5),
+                        (-0.5, 1.5),
+                        (-2.5, 11.0),
+                        (7.5, -1.5),
+                        (0.5, -1.5),
+                    ]),
+                    true,
+                    color,
+                )?;
             }
             _ => {
                 self.path(
@@ -2887,6 +2964,10 @@ fn matched(name: &str, query: &str) -> Option<DWRITE_TEXT_RANGE> {
 fn icon_source(item: &Candidate) -> (String, Source) {
     let target = item.target.to_string_lossy().into_owned();
     match item.kind {
+        Kind::Action => match crate::actions::icon_path(&target) {
+            Some(path) => (format!("file:{path}"), Source::Path(OsString::from(path))),
+            None => (format!("glyph:{target}"), Source::Path(OsString::new())),
+        },
         Kind::Application => (
             format!("app:{target}"),
             item.shell_item
@@ -3011,6 +3092,9 @@ fn theme() -> Theme {
 }
 
 fn open_target(hwnd: HWND, item: &Candidate) -> bool {
+    if item.kind == Kind::Action {
+        return crate::actions::run(hwnd, &item.target.to_string_lossy());
+    }
     if item.kind == Kind::Directory {
         let shell: windows::core::Result<IShellDispatch> =
             unsafe { CoCreateInstance(&Shell, None, CLSCTX_INPROC_SERVER) };

@@ -28,6 +28,7 @@ pub enum Kind {
     Application,
     File,
     Directory,
+    Action,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -37,6 +38,7 @@ pub struct Candidate {
     pub kind: Kind,
     pub target: OsString,
     pub shell_item: Option<Arc<[u8]>>,
+    pub keywords: &'static str,
 }
 
 pub struct Hotkey {
@@ -144,6 +146,7 @@ fn shell_applications() -> windows::core::Result<Vec<Candidate>> {
                 kind: Kind::Application,
                 target: OsString::from(target),
                 shell_item: Some(pidl),
+                keywords: "",
             });
         }
     }
@@ -201,6 +204,7 @@ fn collect_shortcuts(root: &Path, items: &mut Vec<Candidate>, seen: &mut HashSet
                     kind: Kind::Application,
                     target: path.into_os_string(),
                     shell_item: None,
+                    keywords: "",
                 });
             }
         }
@@ -295,6 +299,7 @@ pub fn from_path(path: PathBuf) -> Option<Candidate> {
         kind,
         target: path.into_os_string(),
         shell_item: None,
+        keywords: "",
     })
 }
 
@@ -326,6 +331,13 @@ pub fn ranked<'a>(query: &str, items: impl IntoIterator<Item = &'a Candidate>) -
                 .all(|word| name.contains(word))
             {
                 3
+            } else if !item.keywords.is_empty() && {
+                let keywords = fold(item.keywords);
+                normalized
+                    .split_whitespace()
+                    .all(|word| keywords.contains(word) || name.contains(word))
+            } {
+                4
             } else {
                 return None;
             };
@@ -353,6 +365,7 @@ mod tests {
             kind,
             target: OsString::from(target),
             shell_item: None,
+            keywords: "",
         }
     }
 

@@ -1,3 +1,4 @@
+pub mod actions;
 pub mod broker;
 pub mod catalog;
 pub mod glass;
