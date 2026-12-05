@@ -176,6 +176,11 @@ Built binaries are written to `target\release\gonavo.exe` and `target\release\go
 - `src/calc.rs`, `src/actions.rs`, `src/web.rs`, `src/update.rs`, `src/i18n.rs` - Offline math evaluator, localized Windows system actions, direct URL handling, Google Suggest WinHTTP client, GitHub Releases updater, and 9-language localization.
 - `src/launcher_window.rs`, `src/glass.rs`, `src/icons.rs`, `src/settings_window.rs` - Native Win32 + Direct2D + Windows.UI.Composition UI and Settings app.
 
+## Feedback & Contact
+
+- **GitHub Issues:** Report bugs or request features at [github.com/qivarnq3g/gonavo/issues](https://github.com/qivarnq3g/gonavo/issues).
+- **Facebook:** If you do not use GitHub, you can send feedback directly via [facebook.com/qivarn](https://www.facebook.com/qivarn).
+
 ## License
 
 Licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE) (`PolyForm-Noncommercial-1.0.0`).
