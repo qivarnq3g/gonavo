@@ -75,8 +75,9 @@ use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::Ime::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, SEE_MASK_INVOKEIDLIST,
-    SHELLEXECUTEINFOW, Shell_NotifyIconW, ShellExecuteExW, ShellExecuteW,
+    ILCreateFromPathW, ILFree, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+    NOTIFYICONDATAW, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, SHOpenFolderAndSelectItems,
+    Shell_NotifyIconW, ShellExecuteExW, ShellExecuteW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -2177,16 +2178,11 @@ impl Ui {
         let Some(item) = self.item_at(index) else {
             return;
         };
-        if !matches!(item.kind, Kind::File | Kind::Directory) {
-            self.open(index);
+        let Some(path) = launcher::file_location(&item) else {
             return;
-        }
-        if reveal_target(self.hwnd.get(), &item.target) {
+        };
+        if reveal_target(self.hwnd.get(), &path) {
             self.hide();
-        } else {
-            self.message
-                .replace("Không mở được vị trí tệp đã chọn.".to_owned());
-            self.invalidate();
         }
     }
 
@@ -3599,11 +3595,20 @@ fn copy_to_clipboard(hwnd: HWND, text: &str) -> bool {
     }
 }
 
-fn reveal_target(hwnd: HWND, target: &OsString) -> bool {
-    let path = target.to_string_lossy().replace('"', "");
-    if path.is_empty() {
+fn reveal_target(hwnd: HWND, target: &Path) -> bool {
+    let raw: Vec<u16> = target.as_os_str().encode_wide().chain([0]).collect();
+    if raw.len() <= 1 {
         return false;
     }
+    let pidl = unsafe { ILCreateFromPathW(raw.as_ptr()) };
+    if !pidl.is_null() {
+        let hr = unsafe { SHOpenFolderAndSelectItems(pidl, 0, null(), 0) };
+        unsafe { ILFree(pidl) };
+        if hr >= 0 {
+            return true;
+        }
+    }
+    let path = target.to_string_lossy().replace('"', "");
     let explorer = wide("explorer.exe");
     let open = wide("open");
     let args = wide(&format!("/select,\"{path}\""));

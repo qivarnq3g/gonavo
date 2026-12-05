@@ -11,8 +11,8 @@ use std::ptr::null_mut;
 use std::sync::Arc;
 use std::time::SystemTime;
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-    CoTaskMemFree, CoUninitialize, IBindCtx, IPersistFile, STGM_READ,
+    CLSCTX_INPROC_SERVER, CLSIDFromString, COINIT_APARTMENTTHREADED, CoCreateInstance,
+    CoInitializeEx, CoTaskMemFree, CoUninitialize, IBindCtx, IPersistFile, STGM_READ,
 };
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, FOLDERID_AppsFolder, FOLDERID_Recent, IEnumShellItems, IShellItem, IShellLinkW,
@@ -305,6 +305,115 @@ pub fn from_path(path: PathBuf) -> Option<Candidate> {
         shell_item: None,
         keywords: "",
     })
+}
+
+fn resolve_shortcut_target(path: &Path) -> Option<PathBuf> {
+    let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+    let _apartment = initialized.then_some(Apartment);
+    let link: IShellLinkW =
+        unsafe { CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()? };
+    let file: IPersistFile = link.cast().ok()?;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    unsafe { file.Load(PCWSTR(wide.as_ptr()), STGM_READ).ok()? };
+    let mut target = [0u16; 1024];
+    unsafe { link.GetPath(&mut target, null_mut(), 0).ok()? };
+    if target[0] == 0 {
+        return None;
+    }
+    let end = target
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(target.len());
+    let resolved = PathBuf::from(String::from_utf16_lossy(&target[..end]));
+    (resolved.is_absolute() && fs::symlink_metadata(&resolved).is_ok()).then_some(resolved)
+}
+
+fn resolve_known_folder_path(raw: &str) -> Option<PathBuf> {
+    if !raw.starts_with('{') {
+        return None;
+    }
+    let close = raw.find('}')?;
+    let guid_text: Vec<u16> = raw[..=close].encode_utf16().chain([0]).collect();
+    let guid = unsafe { CLSIDFromString(PCWSTR(guid_text.as_ptr())).ok()? };
+    let base_raw = unsafe { SHGetKnownFolderPath(&guid, KF_FLAG_DEFAULT, None).ok()? };
+    let base = unsafe { base_raw.to_string().ok() };
+    unsafe { CoTaskMemFree(Some(base_raw.0.cast())) };
+    let mut resolved = PathBuf::from(base?);
+    let rest = raw[close + 1..].trim_start_matches(['\\', '/']);
+    if !rest.is_empty() {
+        resolved.push(rest);
+    }
+    fs::symlink_metadata(&resolved).is_ok().then_some(resolved)
+}
+
+fn find_start_menu_shortcut(name: &str) -> Option<PathBuf> {
+    let wanted = fold(name);
+    if wanted.is_empty() {
+        return None;
+    }
+    for environment in ["APPDATA", "ProgramData"] {
+        let Some(root) = env::var_os(environment) else {
+            continue;
+        };
+        let mut pending = vec![PathBuf::from(root).join("Microsoft/Windows/Start Menu/Programs")];
+        while let Some(directory) = pending.pop() {
+            let Ok(entries) = fs::read_dir(directory) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                let path = entry.path();
+                if file_type.is_dir() {
+                    pending.push(path);
+                } else if file_type.is_file()
+                    && path
+                        .extension()
+                        .and_then(|part| part.to_str())
+                        .is_some_and(|part| part.eq_ignore_ascii_case("lnk"))
+                    && path
+                        .file_stem()
+                        .and_then(|stem| stem.to_str())
+                        .is_some_and(|stem| fold(stem) == wanted)
+                {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn file_location(item: &Candidate) -> Option<PathBuf> {
+    match item.kind {
+        Kind::File | Kind::Directory => {
+            let path = PathBuf::from(&item.target);
+            fs::symlink_metadata(&path).is_ok().then_some(path)
+        }
+        Kind::Application => {
+            let direct = PathBuf::from(&item.target);
+            if direct.is_absolute() && fs::symlink_metadata(&direct).is_ok() {
+                if direct
+                    .extension()
+                    .and_then(|part| part.to_str())
+                    .is_some_and(|part| part.eq_ignore_ascii_case("lnk"))
+                {
+                    return resolve_shortcut_target(&direct).or(Some(direct));
+                }
+                return Some(direct);
+            }
+            let raw = item.target.to_string_lossy();
+            if let Some(known) = resolve_known_folder_path(&raw) {
+                return Some(known);
+            }
+            if let Some(shortcut) = find_start_menu_shortcut(&item.name) {
+                return resolve_shortcut_target(&shortcut).or(Some(shortcut));
+            }
+            None
+        }
+        Kind::Action | Kind::Web | Kind::Calc => None,
+    }
 }
 
 fn initials(folded: &str) -> String {
@@ -701,5 +810,27 @@ mod tests {
         let unrelated_app = item("Browser Studio Alpha", Kind::Application, "bsa-app");
         let multi = ranked("bao cao", [&unrelated_app, &report_a, &report_b]);
         assert!(!multi.iter().any(|item| item.target == unrelated_app.target));
+    }
+
+    #[test]
+    fn resolves_file_locations_for_files_and_known_folder_apps() {
+        let dir = std::env::temp_dir();
+        let folder = item("temp", Kind::Directory, &dir.to_string_lossy());
+        assert_eq!(file_location(&folder), Some(dir));
+
+        let system_app = item(
+            "Notepad",
+            Kind::Application,
+            r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\notepad.exe",
+        );
+        let resolved = file_location(&system_app).unwrap();
+        assert!(
+            resolved
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("notepad.exe"))
+        );
+
+        let web = item("Search", Kind::Web, "https://example.com");
+        assert!(file_location(&web).is_none());
     }
 }
