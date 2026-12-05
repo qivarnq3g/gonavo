@@ -1,12 +1,13 @@
 use crate::broker;
 use crate::catalog::fold;
+use crate::fuzzy;
 use crate::glass::{Scene, Shape};
 use crate::icons::{self, Image, Request, Source};
 use crate::launcher::{self, Candidate, Hotkey, Kind};
 use crate::pipe::wide;
 use crate::settings::Settings;
 use crate::settings_window;
-use crate::usage::{self, Usage};
+use crate::usage::{self, Learned, Usage};
 use crate::web;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -354,6 +355,7 @@ struct Ui {
     clipboard_wait: Cell<u32>,
     recent: RefCell<Option<(Instant, Vec<Candidate>)>>,
     usage: RefCell<Usage>,
+    learned: RefCell<Learned>,
     scroll: Cell<f32>,
     scroll_now: Cell<f32>,
     last_frame: Cell<Instant>,
@@ -478,6 +480,7 @@ fn run_window(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
         clipboard_wait: Cell::new(0),
         recent: RefCell::new(None),
         usage: RefCell::new(Usage::default()),
+        learned: RefCell::new(Learned::load()),
         scroll: Cell::new(0.0),
         scroll_now: Cell::new(0.0),
         last_frame: Cell::new(Instant::now()),
@@ -1339,11 +1342,13 @@ impl Ui {
             self.web_query.borrow_mut().clear();
             self.web_suggestions.borrow_mut().clear();
             self.finish_search();
+            let learned = self.learned.borrow();
             let found = if self.mode.get() == Mode::Apps {
-                launcher::ranked(query, self.apps.borrow().iter())
+                launcher::ranked_with(query, self.apps.borrow().iter(), &learned)
             } else {
-                launcher::ranked(query, self.actions.iter())
+                launcher::ranked_with(query, self.actions.iter(), &learned)
             };
+            drop(learned);
             self.found.replace(found);
             self.items_query.replace(query.to_owned());
             self.arrange(false);
@@ -1472,12 +1477,26 @@ impl Ui {
                         apps.iter().chain(&self.actions).collect()
                     };
                     let settings = self.settings.borrow();
-                    let files: Vec<Candidate> = files
+                    let mut files: Vec<Candidate> = files
                         .into_iter()
                         .filter(|file| settings.searches(Path::new(&file.target)))
                         .collect();
+                    let learned = self.learned.borrow();
+                    for saved in learned.targets_for(&job.query) {
+                        let path = Path::new(&saved);
+                        if path.is_absolute()
+                            && settings.searches(path)
+                            && !files.iter().any(|file| file.target == saved.as_str())
+                            && std::fs::symlink_metadata(path).is_ok()
+                            && let Some(candidate) = launcher::from_path(path.to_path_buf())
+                        {
+                            files.push(candidate);
+                        }
+                    }
                     drop(settings);
-                    let found = launcher::ranked(&job.query, pool.into_iter().chain(&files));
+                    let found =
+                        launcher::ranked_with(&job.query, pool.into_iter().chain(&files), &learned);
+                    drop(learned);
                     drop(apps);
                     let count = found.len();
                     self.found.replace(found);
@@ -2049,10 +2068,16 @@ impl Ui {
                 let Some(item) = self.item_at(index) else {
                     return;
                 };
+                let query = self.items_query.borrow().clone();
                 if open_target(self.hwnd.get(), &item) {
                     if item.kind == Kind::Application {
                         let target = item.target.clone();
                         thread::spawn(move || usage::record(&target));
+                    }
+                    if item.kind != Kind::Web && !query.trim().is_empty() {
+                        self.learned.borrow_mut().add(&query, &item.target);
+                        let target = item.target.clone();
+                        thread::spawn(move || usage::record_learned(&query, &target));
                     }
                     self.hide();
                 } else {
@@ -2561,7 +2586,7 @@ impl Ui {
         let title = self
             .fonts
             .layout(&utf16(&item.name), &self.fonts.title, width, 22.0)?;
-        if let Some(range) = matched(&item.name, &self.items_query.borrow()) {
+        for range in matched_ranges(&item.name, &self.items_query.borrow()) {
             unsafe { title.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, range) }?;
         }
         let text = if selected {
@@ -3219,27 +3244,64 @@ fn plain(character: char) -> char {
     base.to_lowercase().next().unwrap_or(base)
 }
 
-fn matched(name: &str, query: &str) -> Option<DWRITE_TEXT_RANGE> {
+fn matched_ranges(name: &str, query: &str) -> Vec<DWRITE_TEXT_RANGE> {
     let parsed = crate::catalog::Query::parse(query);
     let query = if parsed.extensions.is_empty() {
         query
     } else {
         parsed.text.as_str()
     };
-    let needle: Vec<char> = query.trim().chars().map(plain).collect();
-    if needle.is_empty() {
-        return None;
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
     }
     let hay: Vec<char> = name.chars().collect();
     let folded: Vec<char> = hay.iter().copied().map(plain).collect();
-    let start = folded
-        .windows(needle.len())
-        .position(|window| window == needle.as_slice())?;
-    let units = |chars: &[char]| chars.iter().map(|c| c.len_utf16()).sum::<usize>() as u32;
-    Some(DWRITE_TEXT_RANGE {
-        startPosition: units(&hay[..start]),
-        length: units(&hay[start..start + needle.len()]),
-    })
+    let needle: Vec<char> = trimmed.chars().map(plain).collect();
+    let mut positions = if let Some(found) = fuzzy::match_positions(&needle, &folded) {
+        found
+    } else {
+        let mut combined = Vec::new();
+        for token in trimmed.split_whitespace() {
+            let token_chars: Vec<char> = token.chars().map(plain).collect();
+            if let Some(found) = fuzzy::match_positions(&token_chars, &folded) {
+                combined.extend(found);
+            }
+        }
+        combined
+    };
+    if positions.is_empty() {
+        return Vec::new();
+    }
+    positions.sort_unstable();
+    positions.dedup();
+    let mut utf16_offsets = Vec::with_capacity(hay.len() + 1);
+    let mut offset = 0u32;
+    for ch in &hay {
+        utf16_offsets.push(offset);
+        offset += ch.len_utf16() as u32;
+    }
+    utf16_offsets.push(offset);
+    let mut ranges = Vec::new();
+    let mut run_start = positions[0];
+    let mut run_end = positions[0];
+    for &pos in &positions[1..] {
+        if pos == run_end + 1 {
+            run_end = pos;
+        } else {
+            ranges.push(DWRITE_TEXT_RANGE {
+                startPosition: utf16_offsets[run_start],
+                length: utf16_offsets[run_end + 1] - utf16_offsets[run_start],
+            });
+            run_start = pos;
+            run_end = pos;
+        }
+    }
+    ranges.push(DWRITE_TEXT_RANGE {
+        startPosition: utf16_offsets[run_start],
+        length: utf16_offsets[run_end + 1] - utf16_offsets[run_start],
+    });
+    ranges
 }
 
 fn icon_source(item: &Candidate) -> (String, Source) {

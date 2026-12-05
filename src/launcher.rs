@@ -1,4 +1,6 @@
 use crate::catalog::{Query, fold};
+use crate::fuzzy;
+use crate::usage::Learned;
 use std::collections::HashSet;
 use std::env;
 use std::ffi::OsString;
@@ -305,11 +307,25 @@ pub fn from_path(path: PathBuf) -> Option<Candidate> {
 }
 
 pub fn ranked<'a>(query: &str, items: impl IntoIterator<Item = &'a Candidate>) -> Vec<Candidate> {
+    ranked_with(query, items, &Learned::default())
+}
+
+pub fn ranked_with<'a>(
+    query: &str,
+    items: impl IntoIterator<Item = &'a Candidate>,
+    learned: &Learned,
+) -> Vec<Candidate> {
     let parsed = Query::parse(query.trim());
     let normalized = parsed.text.trim().to_owned();
     if normalized.is_empty() && parsed.extensions.is_empty() {
         return Vec::new();
     }
+    let tokens: Vec<&[u8]> = normalized
+        .split_whitespace()
+        .filter(|word| !word.is_empty())
+        .map(str::as_bytes)
+        .collect();
+    let allow_fuzzy = tokens.iter().map(|token| token.len()).sum::<usize>() >= 2;
     let mut matches: Vec<_> = items
         .into_iter()
         .filter_map(|item| {
@@ -319,37 +335,73 @@ pub fn ranked<'a>(query: &str, items: impl IntoIterator<Item = &'a Candidate>) -
             {
                 return None;
             }
-            let quality = if normalized.is_empty() {
-                1
+            let boost = learned.boost(query, &item.target);
+            let (quality, fuzzy_rank) = if normalized.is_empty() {
+                (1u8, 0i32)
             } else if name == normalized {
-                0
+                (0, 0)
             } else if name.starts_with(&normalized) {
-                1
+                (1, 0)
             } else if name.contains(&normalized) {
-                2
+                (2, 0)
             } else if normalized
                 .split_whitespace()
                 .all(|word| name.contains(word))
             {
-                3
+                (3, 0)
             } else if !item.keywords.is_empty() && {
                 let keywords = fold(item.keywords);
                 normalized
                     .split_whitespace()
                     .all(|word| keywords.contains(word) || name.contains(word))
             } {
-                4
+                (4, 0)
+            } else if allow_fuzzy && let Some(score) = fuzzy::score_tokens(&tokens, name.as_bytes())
+            {
+                (5, -score)
+            } else if allow_fuzzy
+                && !item.keywords.is_empty()
+                && let Some(score) = fuzzy::score_tokens(&tokens, fold(item.keywords).as_bytes())
+            {
+                (6, -score)
+            } else if boost >= 100 {
+                (7, 0)
             } else {
                 return None;
             };
-            Some((quality, item.kind != Kind::Application, name, item))
+            let learned_tier = if boost >= 100 {
+                0u8
+            } else if boost > 0 {
+                1
+            } else {
+                2
+            };
+            Some((
+                learned_tier,
+                std::cmp::Reverse(boost),
+                quality,
+                fuzzy_rank,
+                item.kind != Kind::Application,
+                name,
+                item,
+            ))
         })
         .collect();
-    matches.sort_by(|a, b| (&a.0, &a.1, &a.2, &a.3.target).cmp(&(&b.0, &b.1, &b.2, &b.3.target)));
+    matches.sort_by(|a, b| {
+        (&a.0, &a.1, &a.2, &a.3, &a.4, &a.5, &a.6.target).cmp(&(
+            &b.0,
+            &b.1,
+            &b.2,
+            &b.3,
+            &b.4,
+            &b.5,
+            &b.6.target,
+        ))
+    });
     let mut seen = HashSet::new();
     matches
         .into_iter()
-        .filter_map(|(_, _, _, item)| seen.insert(&item.target).then_some(item))
+        .filter_map(|(_, _, _, _, _, _, item)| seen.insert(&item.target).then_some(item))
         .take(MAX_RESULTS)
         .cloned()
         .collect()
@@ -408,5 +460,20 @@ mod tests {
         assert!(Hotkey::parse("Ctrl+Ctrl+X").is_none());
         assert!(Hotkey::parse("Shift+X").is_none());
         assert!(Hotkey::parse("Win+F12").is_none());
+    }
+
+    #[test]
+    fn fuzzy_matches_abbreviations_and_prioritizes_learned_choices() {
+        let vscode = item("Visual Studio Code", Kind::Application, "vscode");
+        let random = item("Archive System Cache", Kind::File, "cache");
+        let matches = ranked("vsc", [&random, &vscode]);
+        assert_eq!(matches[0].target, OsString::from("vscode"));
+
+        let report_a = item("Báo cáo A.pdf", Kind::File, r"D:\a.pdf");
+        let report_b = item("Báo cáo cuối kỳ.pdf", Kind::File, r"D:\b.pdf");
+        let mut learned = Learned::default();
+        learned.add("bc", std::ffi::OsStr::new(r"D:\b.pdf"));
+        let boosted = ranked_with("bc", [&report_a, &report_b], &learned);
+        assert_eq!(boosted[0].target, OsString::from(r"D:\b.pdf"));
     }
 }

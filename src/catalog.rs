@@ -821,6 +821,96 @@ impl SearchIndex {
         }
         matches
     }
+
+    pub fn fuzzy_ids(&self, catalog: &Catalog, query: &str, limit: usize) -> Vec<Slot> {
+        let query = Query::parse(query);
+        let tokens: Vec<&[u8]> = query
+            .text
+            .split_whitespace()
+            .filter(|token| !token.is_empty())
+            .map(str::as_bytes)
+            .collect();
+        if tokens.is_empty()
+            || limit == 0
+            || tokens.iter().map(|token| token.len()).sum::<usize>() < 2
+        {
+            return Vec::new();
+        }
+        let first = tokens[0][0];
+        let mut best: Vec<(i32, u32)> = Vec::new();
+        let mut push = |name: &[u8], slot: u32| {
+            if !query.accepts(name) {
+                return;
+            }
+            if !tokens
+                .iter()
+                .all(|token| crate::fuzzy::is_subsequence(token, name))
+            {
+                return;
+            }
+            let Some(score) = crate::fuzzy::score_tokens(&tokens, name) else {
+                return;
+            };
+            if best.len() < limit {
+                best.push((score, slot));
+            } else if let Some((min_index, &(min_score, _))) = best
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (existing, _))| *existing)
+                && score > min_score
+            {
+                best[min_index] = (score, slot);
+            }
+        };
+
+        let names = &self.names;
+        let ends = &self.ends;
+        let mut position = 0usize;
+        let mut row = 0usize;
+        while position < names.len() {
+            let Some(offset) = memchr::memchr(first, &names[position..]) else {
+                break;
+            };
+            let found = position + offset;
+            let mut step = 0;
+            while ends[row] as usize <= found {
+                row += 1;
+                step += 1;
+                if step == 8 {
+                    row += ends[row..].partition_point(|&end| end as usize <= found);
+                    break;
+                }
+            }
+            let start = if row == 0 {
+                0
+            } else {
+                ends[row - 1] as usize + 1
+            };
+            let end = ends[row] as usize;
+            let slot = self.slots[row];
+            if !catalog.is_dirty(slot as usize) {
+                push(&names[start..end], slot);
+            }
+            row += 1;
+            position = end + 1;
+        }
+
+        for &(slot, start, end) in &self.delta {
+            push(&self.delta_names[start as usize..end as usize], slot);
+        }
+
+        best.sort_unstable_by(|a, b| {
+            b.0.cmp(&a.0).then_with(|| {
+                let left = &catalog.entries[a.1 as usize];
+                let right = &catalog.entries[b.1 as usize];
+                catalog
+                    .name(left)
+                    .cmp(catalog.name(right))
+                    .then(left.id.cmp(&right.id))
+            })
+        });
+        best.into_iter().map(|(_, slot)| Slot(slot)).collect()
+    }
 }
 
 struct Scan<'a> {
@@ -1157,5 +1247,27 @@ mod tests {
             index.search(&catalog, "D:\\", "my-tool.exe", 20).paths,
             [PathBuf::from(r"D:\release\my-tool.exe")]
         );
+    }
+
+    #[test]
+    fn fuzzy_ids_ranks_boundary_abbreviations_and_respects_extensions() {
+        let mut catalog = Catalog::new(1, 0);
+        catalog.insert(record(20, 5, false, "my-tool.exe", 0));
+        catalog.insert(record(21, 5, false, "memory_total_extra_data.txt", 0));
+        catalog.insert(record(22, 5, false, "my-tool.pdf", 0));
+        let index = catalog.search_index();
+        let fuzzy: Vec<PathBuf> = index
+            .fuzzy_ids(&catalog, "mtexe", 10)
+            .into_iter()
+            .filter_map(|slot| catalog.path("D:\\", slot))
+            .collect();
+        assert_eq!(fuzzy[0], PathBuf::from(r"D:\my-tool.exe"));
+
+        let filtered: Vec<PathBuf> = index
+            .fuzzy_ids(&catalog, "mtl .pdf", 10)
+            .into_iter()
+            .filter_map(|slot| catalog.path("D:\\", slot))
+            .collect();
+        assert_eq!(filtered, [PathBuf::from(r"D:\my-tool.pdf")]);
     }
 }

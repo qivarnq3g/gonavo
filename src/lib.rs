@@ -1,6 +1,7 @@
 pub mod actions;
 pub mod broker;
 pub mod catalog;
+pub mod fuzzy;
 pub mod glass;
 pub mod icons;
 pub mod launcher;

@@ -15,6 +15,154 @@ const USER_ASSIST: [&str; 2] = [
     "{F4E57C4B-2036-45F0-A9AB-443BCFE33D9F}",
 ];
 const OWN_WEIGHT: u32 = 3;
+const LEARNED_LIMIT: usize = 500;
+
+#[derive(Default, Clone)]
+pub struct Learned {
+    entries: Vec<(String, String, u32)>,
+}
+
+impl Learned {
+    pub fn load() -> Self {
+        Self {
+            entries: parse_learned(&read_learned()),
+        }
+    }
+
+    pub fn add(&mut self, query: &str, target: &OsStr) {
+        let query = fold(query.trim());
+        let target = target.to_string_lossy().into_owned();
+        if query.is_empty()
+            || target.is_empty()
+            || query.contains(['\t', '\n', '\r'])
+            || target.contains(['\t', '\n', '\r'])
+        {
+            return;
+        }
+        let target_lower = target.to_lowercase();
+        match self
+            .entries
+            .iter_mut()
+            .find(|(q, t, _)| *q == query && t.to_lowercase() == target_lower)
+        {
+            Some((_, stored, count)) => {
+                *stored = target;
+                *count = count.saturating_add(1);
+            }
+            None => self.entries.push((query, target, 1)),
+        }
+        if self.entries.len() > LEARNED_LIMIT {
+            self.entries.sort_by(|a, b| b.2.cmp(&a.2));
+            self.entries.truncate(LEARNED_LIMIT);
+        }
+    }
+
+    pub fn boost(&self, query: &str, target: &OsStr) -> u32 {
+        let query = fold(query.trim());
+        if query.is_empty() {
+            return 0;
+        }
+        let target = target.to_string_lossy().to_lowercase();
+        let mut exact = 0u32;
+        let mut prefix = 0u32;
+        for (stored_query, stored_target, count) in &self.entries {
+            if stored_target.to_lowercase() != target {
+                continue;
+            }
+            if *stored_query == query {
+                exact = exact.saturating_add(*count);
+            } else if query.len() >= 2 && stored_query.starts_with(&query) {
+                prefix = prefix.saturating_add(*count);
+            }
+        }
+        if exact > 0 {
+            exact.saturating_mul(100).saturating_add(prefix)
+        } else {
+            prefix
+        }
+    }
+
+    pub fn targets_for(&self, query: &str) -> Vec<String> {
+        let query = fold(query.trim());
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let mut ranked: Vec<(u32, &str)> = Vec::new();
+        for (stored_query, stored_target, count) in &self.entries {
+            let weight = if *stored_query == query {
+                count.saturating_mul(100)
+            } else if query.len() >= 2 && stored_query.starts_with(&query) {
+                *count
+            } else {
+                0
+            };
+            if weight > 0 {
+                ranked.push((weight, stored_target.as_str()));
+            }
+        }
+        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        let mut out = Vec::new();
+        for (_, target) in ranked {
+            let lower = target.to_lowercase();
+            if !out
+                .iter()
+                .any(|existing: &String| existing.to_lowercase() == lower)
+            {
+                out.push(target.to_owned());
+                if out.len() >= 5 {
+                    break;
+                }
+            }
+        }
+        out
+    }
+}
+
+pub fn record_learned(query: &str, target: &OsStr) {
+    let Some(path) = learned_path() else { return };
+    let mut learned = Learned::load();
+    let before = learned.entries.clone();
+    learned.add(query, target);
+    if learned.entries == before {
+        return;
+    }
+    let text: String = learned
+        .entries
+        .iter()
+        .map(|(q, t, count)| format!("{count}\t{q}\t{t}\n"))
+        .collect();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let temporary = path.with_extension("tmp");
+    if fs::write(&temporary, text).is_ok() && fs::rename(&temporary, &path).is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+}
+
+fn learned_path() -> Option<PathBuf> {
+    env::var_os("APPDATA")
+        .filter(|value| !value.is_empty())
+        .map(|root| PathBuf::from(root).join("Gonavo").join("learned.txt"))
+}
+
+fn read_learned() -> String {
+    learned_path()
+        .and_then(|path| fs::read_to_string(path).ok())
+        .unwrap_or_default()
+}
+
+fn parse_learned(text: &str) -> Vec<(String, String, u32)> {
+    text.lines()
+        .filter_map(|line| {
+            let (count, rest) = line.split_once('\t')?;
+            let (query, target) = rest.split_once('\t')?;
+            let count = count.trim().parse().ok()?;
+            (!query.is_empty() && !target.is_empty())
+                .then(|| (fold(query), target.to_owned(), count))
+        })
+        .collect()
+}
 
 #[derive(Default)]
 pub struct Usage {
@@ -234,6 +382,25 @@ mod tests {
         assert_eq!(
             opens,
             [("chrome".to_owned(), 3), ("c:\\a.lnk".to_owned(), 2)]
+        );
+    }
+
+    #[test]
+    fn learns_query_choices_and_boosts_exact_and_prefix_queries() {
+        let mut learned = Learned::default();
+        learned.add("bc", OsStr::new(r"D:\Docs\Bao cao.pdf"));
+        learned.add("bc", OsStr::new(r"D:\Docs\Bao cao.pdf"));
+        learned.add("bao cao", OsStr::new(r"D:\Docs\Bao cao.pdf"));
+        assert_eq!(learned.boost("BC", OsStr::new(r"d:\docs\bao cao.pdf")), 200);
+        assert_eq!(learned.boost("bao", OsStr::new(r"D:\Docs\Bao cao.pdf")), 1);
+        assert_eq!(
+            learned.targets_for("bc"),
+            [r"D:\Docs\Bao cao.pdf".to_owned()]
+        );
+        let parsed = parse_learned("2\tbc\tD:\\Docs\\Bao cao.pdf\nbad\n");
+        assert_eq!(
+            parsed,
+            [("bc".to_owned(), r"D:\Docs\Bao cao.pdf".to_owned(), 2)]
         );
     }
 }

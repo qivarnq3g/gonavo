@@ -228,6 +228,42 @@ fn visible_response(
             break;
         }
     }
+    if returned == 0 && Instant::now() < deadline {
+        for slot in index.fuzzy_ids(catalog, query, RESULT_LIMIT * 4) {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let Some(components) = catalog.path_components(slot) else {
+                continue;
+            };
+            let start = measure_access.then(Instant::now);
+            let visible = root.visible(&components);
+            if let Some(start) = start {
+                *access_time += start.elapsed();
+            }
+            if !visible {
+                continue;
+            }
+            let mut path: Vec<u16> = prefix.encode_utf16().collect();
+            for (position, component) in components.iter().enumerate() {
+                if position > 0 {
+                    path.push(u16::from(b'\\'));
+                }
+                path.extend_from_slice(&component.name);
+            }
+            if response.len() + 4 + path.len() * 2 > RESPONSE_LIMIT {
+                break;
+            }
+            response.extend_from_slice(&(path.len() as u32).to_le_bytes());
+            for unit in path {
+                response.extend_from_slice(&unit.to_le_bytes());
+            }
+            returned += 1;
+            if returned == RESULT_LIMIT {
+                break;
+            }
+        }
+    }
 }
 
 pub fn query(query: &str) -> io::Result<Vec<PathBuf>> {
