@@ -147,6 +147,7 @@ const MODE_SHORTCUTS: [(&str, &str); 4] =
 const ACTION_GLYPH: usize = 2;
 const WEB_GLYPH: usize = 4;
 const CALC_GLYPH: usize = 5;
+const GEAR_GLYPH: usize = 6;
 const CHIPS: [Category; 5] = [
     Category::Document,
     Category::Folder,
@@ -369,6 +370,7 @@ struct Ui {
     theme: Cell<Theme>,
     luminance: Cell<f32>,
     cursor: Cell<Option<(f32, f32)>>,
+    settings_hover: Cell<bool>,
     dpi: Cell<u32>,
     generation: Cell<u64>,
     searching: Cell<bool>,
@@ -503,6 +505,7 @@ fn run_window(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
         theme: Cell::new(theme(initial_style)),
         luminance: Cell::new(0.35),
         cursor: Cell::new(None),
+        settings_hover: Cell::new(false),
         dpi: Cell::new(96),
         generation: Cell::new(0),
         searching: Cell::new(false),
@@ -771,6 +774,18 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
             }
         }
         WM_MOUSEMOVE => ui.hover(point(l)),
+        WM_SETCURSOR => {
+            if (l & 0xffff) as u32 == HTCLIENT {
+                let cursor = if ui.settings_hover.get() {
+                    IDC_HAND
+                } else {
+                    IDC_ARROW
+                };
+                unsafe { SetCursor(LoadCursorW(null_mut(), cursor)) };
+                return 1;
+            }
+            return unsafe { DefWindowProcW(hwnd, message, w, l) };
+        }
         WM_LBUTTONDOWN => ui.click(point(l)),
         WM_RBUTTONDOWN => ui.right_press(point(l)),
         WM_RBUTTONUP => ui.right_click(point(l)),
@@ -1370,6 +1385,7 @@ impl Ui {
         }
         self.web_pending.borrow_mut().take();
         self.cursor.set(None);
+        self.settings_hover.set(false);
         self.presence.set(Presence::Closing(Instant::now()));
         self.animate();
     }
@@ -2215,6 +2231,7 @@ impl Ui {
         match key {
             VK_BACK if control && !composing(self.edit.get()) => self.delete_word(),
             0x31..=0x34 if control => self.set_mode((key - 0x31) as usize),
+            VK_OEM_COMMA if control => settings_window::open(self.hwnd.get()),
             0x43 if control && shift => {
                 if self.highlight_visible() {
                     self.copy_path(self.selected.get());
@@ -2517,9 +2534,28 @@ impl Ui {
         })
     }
 
+    fn settings_button_visible(&self) -> bool {
+        let field = self.field.borrow();
+        field.text.is_empty() && field.composition.is_empty()
+    }
+
+    fn on_settings_button(&self, x: f32, y: f32) -> bool {
+        if !self.settings_button_visible() {
+            return false;
+        }
+        let dx = x - (WIDTH - 38.0);
+        let dy = y - (BAR / 2.0);
+        dx * dx + dy * dy <= 17.0 * 17.0
+    }
+
     fn hover(&self, position: (i32, i32)) {
         if self.mouse.replace(position) == position {
             return;
+        }
+        let (x, y) = self.dip(position);
+        let over_settings = self.on_settings_button(x, y);
+        if self.settings_hover.replace(over_settings) != over_settings {
+            self.invalidate();
         }
         if let Some(index) = self.row_at(position) {
             self.pointing.set(true);
@@ -2533,6 +2569,11 @@ impl Ui {
             return;
         }
         let (x, y) = self.dip(position);
+        if self.on_settings_button(x, y) {
+            self.settings_hover.set(false);
+            settings_window::open(self.hwnd.get());
+            return;
+        }
         let chip =
             self.chip_rects.borrow().iter().position(|area| {
                 x >= area.left && x < area.right && y >= area.top && y < area.bottom
@@ -2772,8 +2813,30 @@ impl Ui {
                 Mode::Files => self.mode_name(1),
                 Mode::Actions => self.mode_name(2),
             };
-            let layout = fonts.layout(&utf16(placeholder), &fonts.field, width, BAR)?;
+            let layout = fonts.layout(&utf16(placeholder), &fonts.field, width - 36.0, BAR)?;
             painter.text(&layout, left, 0.0, theme.placeholder)?;
+            let cx = WIDTH - 38.0;
+            let cy = BAR / 2.0;
+            let hovered = self.settings_hover.get();
+            if hovered {
+                let halo = if theme.high_contrast {
+                    theme.selection
+                } else if theme.dark {
+                    color(1.0, 1.0, 1.0, 0.14)
+                } else {
+                    color(0.0, 0.0, 0.0, 0.08)
+                };
+                painter.round(rect(cx - 16.0, cy - 16.0, 32.0, 32.0), 16.0, halo)?;
+            }
+            let icon_color = if hovered {
+                theme.text
+            } else {
+                D2D1_COLOR_F {
+                    a: theme.muted.a * 0.85,
+                    ..theme.muted
+                }
+            };
+            painter.glyph(GEAR_GLYPH, cx, cy, icon_color)?;
             return Ok(());
         }
         let caret = field.end;
@@ -3462,6 +3525,41 @@ impl<'a> Painter<'a> {
                 self.path(&at(&[(-4.5, -5.0), (4.5, -5.0)]), false, color)?;
                 self.path(&at(&[(-4.5, 0.5), (4.5, 0.5)]), false, color)?;
                 self.path(&at(&[(-4.5, 5.0), (4.5, 5.0)]), false, color)?;
+            }
+            6 => {
+                let target: &ID2D1RenderTarget = self.context;
+                let brush = self.color(color);
+                let inner = D2D1_ELLIPSE {
+                    point: Vector2 { X: x, Y: y },
+                    radiusX: 3.1,
+                    radiusY: 3.1,
+                };
+                let ring = D2D1_ELLIPSE {
+                    point: Vector2 { X: x, Y: y },
+                    radiusX: 6.4,
+                    radiusY: 6.4,
+                };
+                unsafe {
+                    target.DrawEllipse(&inner, brush, 1.5, None);
+                    target.DrawEllipse(&ring, brush, 1.5, None);
+                    for step in 0..8 {
+                        let angle = (step as f32) * std::f32::consts::FRAC_PI_4;
+                        let (sin, cos) = angle.sin_cos();
+                        target.DrawLine(
+                            Vector2 {
+                                X: x + cos * 6.4,
+                                Y: y + sin * 6.4,
+                            },
+                            Vector2 {
+                                X: x + cos * 8.9,
+                                Y: y + sin * 8.9,
+                            },
+                            brush,
+                            1.8,
+                            None,
+                        );
+                    }
+                }
             }
             _ => {
                 self.path(

@@ -60,6 +60,7 @@ Run in PowerShell as Administrator:
 | Shortcut | Action |
 |---|---|
 | `Alt+Space` | Show or hide Gonavo (configurable in Settings) |
+| `Ctrl+,` | Open Gonavo Settings |
 | `Enter` | Open selected item, or copy calculator result |
 | `Ctrl+Enter` | Open file location in Explorer (files, folders, desktop apps) |
 | `Ctrl+Shift+C` | Copy full file path or web URL |
