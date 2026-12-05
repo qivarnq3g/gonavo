@@ -1564,7 +1564,8 @@ impl Ui {
     fn receive(&self) {
         for update in self.incoming.try_iter() {
             match update {
-                Update::Apps(apps) => {
+                Update::Apps(mut apps) => {
+                    apps.shrink_to_fit();
                     self.apps.replace(apps);
                     self.apps_at.set(Some(Instant::now()));
                     self.apps_refreshing.set(false);
@@ -2555,7 +2556,7 @@ impl Ui {
         }
         let mut icons = self.icons.borrow_mut();
         if !icons.contains_key(&key) {
-            if icons.len() > 512 {
+            if icons.len() > 192 {
                 icons.clear();
             }
             if let Some((requests, _)) = self.icon_channel.borrow().as_ref() {

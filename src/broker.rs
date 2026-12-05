@@ -9,10 +9,20 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapCompact};
 use windows_sys::Win32::System::WindowsProgramming::DRIVE_FIXED;
 
 const RESULT_LIMIT: usize = 20;
 const DRIVE_LIMIT: usize = 26;
+
+fn compact_heap() {
+    unsafe {
+        let heap = GetProcessHeap();
+        if !heap.is_null() {
+            HeapCompact(heap, 0);
+        }
+    }
+}
 
 struct Drive {
     letter: u8,
@@ -71,6 +81,7 @@ fn sync_drives(drives: &mut Vec<Drive>, mask: u32, log: bool) {
         }
     }
     drives.sort_by_key(|drive| drive.letter);
+    compact_heap();
 }
 
 pub fn serve(log: bool) -> io::Result<()> {
@@ -186,7 +197,10 @@ fn refresh(drive: &mut Drive) -> io::Result<()> {
     match changes {
         Ok(Some(true)) => current.1.update(&mut current.0),
         Ok(Some(false)) => {}
-        Ok(None) => current = build(&drive.volume)?,
+        Ok(None) => {
+            current = build(&drive.volume)?;
+            compact_heap();
+        }
         Err(error) => return Err(error),
     }
     drive.state = Some(current);

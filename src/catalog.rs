@@ -394,42 +394,62 @@ impl Catalog {
         &self.names[entry.start as usize..entry.start as usize + usize::from(entry.length)]
     }
 
-    fn quick_noise(&self, position: usize, folded_leaf: &str) -> u8 {
-        let mut level = file_noise(folded_leaf).max(segment_noise(folded_leaf));
-        if level == 2 {
-            return 2;
-        }
-        let Some(entry) = self.entries.get(position).filter(|entry| entry.id != FREE) else {
-            return level;
-        };
-        let mut parent = entry.parent;
+    fn dir_noise(&self, mut parent: u64, cache: &mut HashMap<u32, u8>) -> u8 {
+        let mut chain = [(0u32, 0u8); 16];
+        let mut depth = 0usize;
+        let mut inherited = 0u8;
         let mut buf = [0u8; 32];
-        for _ in 0..16 {
+        while depth < chain.len() {
             if is_root(parent) {
                 break;
             }
             let Some(next) = self.position(parent) else {
                 break;
             };
+            let key = next as u32;
+            if let Some(&cached) = cache.get(&key) {
+                inherited = cached;
+                break;
+            }
             let dir = &self.entries[next];
             if !dir.directory {
                 break;
             }
             let raw = self.name(dir);
+            let mut own = 0u8;
             if raw.len() <= buf.len() && raw.is_ascii() {
                 for (dst, &src) in buf.iter_mut().zip(raw.iter()) {
                     *dst = src.to_ascii_lowercase();
                 }
                 if let Ok(text) = std::str::from_utf8(&buf[..raw.len()]) {
-                    level = level.max(segment_noise(text));
-                    if level == 2 {
-                        return 2;
-                    }
+                    own = segment_noise(text);
                 }
+            }
+            chain[depth] = (key, own);
+            depth += 1;
+            if own == 2 {
+                inherited = 2;
+                break;
             }
             parent = dir.parent;
         }
-        level
+        let mut acc = inherited;
+        for &(key, own) in chain[..depth].iter().rev() {
+            acc = acc.max(own);
+            cache.insert(key, acc);
+        }
+        acc
+    }
+
+    fn quick_noise(&self, position: usize, folded_leaf: &str, cache: &mut HashMap<u32, u8>) -> u8 {
+        let leaf = file_noise(folded_leaf).max(segment_noise(folded_leaf));
+        if leaf == 2 {
+            return 2;
+        }
+        let Some(entry) = self.entries.get(position).filter(|entry| entry.id != FREE) else {
+            return leaf;
+        };
+        leaf.max(self.dir_noise(entry.parent, cache))
     }
 
     fn is_dirty(&self, position: usize) -> bool {
@@ -738,6 +758,10 @@ impl Catalog {
                     .push(position as u32);
             }
         }
+        extra.shrink_to_fit();
+        for list in extra.values_mut() {
+            list.shrink_to_fit();
+        }
         self.entries = entries;
         self.names = names;
         self.slots = slots;
@@ -1012,6 +1036,7 @@ impl SearchIndex {
         let finder = Finder::new(pattern.as_bytes()).into_owned();
         let needle = parsed.text.as_str();
         let mut heap: BinaryHeap<(u8, u8, u16, u32)> = BinaryHeap::with_capacity(limit + 1);
+        let mut dir_cache: HashMap<u32, u8> = HashMap::new();
         let mut consider = |name_bytes: &[u8], slot: u32| {
             if !parsed.accepts(name_bytes) {
                 return;
@@ -1027,12 +1052,16 @@ impl SearchIndex {
             let len = name_bytes.len().min(usize::from(u16::MAX)) as u16;
             if heap.len() == limit
                 && let Some(&(worst_noise, worst_tier, worst_len, _)) = heap.peek()
-                && worst_noise == 0
-                && (tier, len) >= (worst_tier, worst_len)
             {
-                return;
+                if worst_noise == 0 && (tier, len) >= (worst_tier, worst_len) {
+                    return;
+                }
+                let leaf_noise = file_noise(folded).max(segment_noise(folded));
+                if (leaf_noise, tier, len) >= (worst_noise, worst_tier, worst_len) {
+                    return;
+                }
             }
-            let noise = catalog.quick_noise(slot as usize, folded);
+            let noise = catalog.quick_noise(slot as usize, folded, &mut dir_cache);
             let key = (noise, tier, len, slot);
             if heap.len() < limit {
                 heap.push(key);
@@ -1135,6 +1164,7 @@ impl SearchIndex {
         }
         let first = tokens[0][0];
         let mut best: Vec<(i32, u32)> = Vec::new();
+        let mut dir_cache: HashMap<u32, u8> = HashMap::new();
         let mut push = |name: &[u8], slot: u32| {
             if !query.accepts(name) {
                 return;
@@ -1148,8 +1178,9 @@ impl SearchIndex {
             let Some(raw_score) = crate::fuzzy::score_tokens(&tokens, name) else {
                 return;
             };
-            let noise = std::str::from_utf8(name)
-                .map_or(0, |folded| catalog.quick_noise(slot as usize, folded));
+            let noise = std::str::from_utf8(name).map_or(0, |folded| {
+                catalog.quick_noise(slot as usize, folded, &mut dir_cache)
+            });
             let score = raw_score - i32::from(noise) * 45;
             if best.len() < limit {
                 best.push((score, slot));
