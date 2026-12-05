@@ -17,18 +17,20 @@ use windows::Win32::Foundation::{E_INVALIDARG, HMODULE, HWND, POINT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_BORDER_MODE_HARD, D2D1_COLOR_F};
 use windows::Win32::Graphics::Direct2D::{
     CLSID_D2D1GaussianBlur, CLSID_D2D1Saturation, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED, D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,
+    D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED, D2D1_GAUSSIANBLUR_PROP_BORDER_MODE,
     D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION, D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION,
     D2D1_SATURATION_PROP_SATURATION, D2D1CreateFactory, ID2D1Device, ID2D1DeviceContext,
     ID2D1Factory1,
 };
 use windows::Win32::Graphics::Direct3D::{
-    D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP,
+    D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP,
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
 };
-use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter, IDXGIDevice, IDXGIFactory1,
+};
 use windows::Win32::System::WinRT::Composition::{
     ICompositionDrawingSurfaceInterop, ICompositionGraphicsDeviceInterop,
     ICompositorDesktopInterop, ICompositorInterop,
@@ -42,8 +44,8 @@ use windows::Win32::System::WinRT::{
 use windows::core::{GUID, HSTRING, IInspectable, Interface, PCWSTR, Result, implement};
 use windows_numerics::{Matrix3x2, Vector2, Vector3};
 
-const FROST: f32 = 24.0;
-const VIBRANCE: f32 = 2.0;
+const FROST: f32 = 18.0;
+const VIBRANCE: f32 = 1.9;
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct Shape {
@@ -371,7 +373,7 @@ fn frost(compositor: &Compositor, blur_radius: f32, vibrance: f32) -> Result<Com
                 ),
                 (
                     D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0 as u32,
-                    PropertyValue::CreateUInt32(D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED.0 as u32)?,
+                    PropertyValue::CreateUInt32(D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED.0 as u32)?,
                 ),
                 (
                     D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32,
@@ -413,21 +415,43 @@ fn frost(compositor: &Compositor, blur_radius: f32, vibrance: f32) -> Result<Com
     }
 }
 
+fn display_adapter() -> Option<IDXGIAdapter> {
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.ok()?;
+    let mut index = 0u32;
+    while let Ok(adapter) = unsafe { factory.EnumAdapters1(index) } {
+        index += 1;
+        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+            continue;
+        };
+        if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 {
+            continue;
+        }
+        if unsafe { adapter.EnumOutputs(0) }.is_ok() {
+            return adapter.cast().ok();
+        }
+    }
+    None
+}
+
 fn direct2d() -> Result<ID2D1Device> {
-    let device = [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP]
-        .into_iter()
-        .find_map(|driver| create_d3d(driver).ok())
+    let device = display_adapter()
+        .and_then(|adapter| create_d3d(Some(&adapter), D3D_DRIVER_TYPE_UNKNOWN).ok())
+        .or_else(|| {
+            [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP]
+                .into_iter()
+                .find_map(|driver| create_d3d(None, driver).ok())
+        })
         .ok_or_else(windows::core::Error::from_thread)?;
     let factory: ID2D1Factory1 =
         unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }?;
     unsafe { factory.CreateDevice(&device.cast::<IDXGIDevice>()?) }
 }
 
-fn create_d3d(driver: D3D_DRIVER_TYPE) -> Result<ID3D11Device> {
+fn create_d3d(adapter: Option<&IDXGIAdapter>, driver: D3D_DRIVER_TYPE) -> Result<ID3D11Device> {
     let mut device = None;
     unsafe {
         D3D11CreateDevice(
-            None,
+            adapter,
             driver,
             HMODULE::default(),
             D3D11_CREATE_DEVICE_BGRA_SUPPORT,

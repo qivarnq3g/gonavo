@@ -112,28 +112,26 @@ const ITEM_PROPERTIES: usize = 15;
 const CLASS: &str = "GonavoLauncherWindow";
 const USE_HOST_BACKDROP: u32 = 17;
 const EDIT_OFFSET: i32 = -32_000;
-const WIDTH: f32 = 580.0;
-const BAR: f32 = 68.0;
-const GAP: f32 = 10.0;
+const WIDTH: f32 = 520.0;
+const BAR: f32 = 85.0;
+const GAP: f32 = 11.0;
 const PANEL_TOP: f32 = BAR + GAP;
-const FOOTER: f32 = 34.0;
 const LIST_MAX: f32 = 470.0;
 const HEIGHT: f32 = BAR + 1.0 + GAP + LIST_MAX;
 const LIST_PAD_TOP: f32 = 7.5;
 const LIST_PAD_BOTTOM: f32 = 6.0;
-const ROW: f32 = 62.0;
+const ROW: f32 = 63.5;
 const PAD: f32 = 12.0;
-const PANEL_RADIUS: f32 = 24.0;
-const FIELD_X: f32 = 58.0;
-const FIELD_RIGHT: f32 = 54.0;
-const FIELD_SIZE: f32 = 21.0;
-const CARET_HALF: f32 = 14.5;
+const PANEL_RADIUS: f32 = 30.0;
+const FIELD_X: f32 = 38.0;
+const FIELD_SIZE: f32 = 22.0;
+const CARET_HALF: f32 = 16.0;
 const ICON: f32 = 36.0;
-const CHIP_CENTER: f32 = PANEL_TOP + 31.0;
+const CHIP_CENTER: f32 = PANEL_TOP + 33.0;
 const CHIP_HALF: f32 = 13.0;
 const EDGE_FADE: f32 = 26.0;
 const PANEL_FADE: f32 = 0.140;
-const MODE_ROW: f32 = 48.0;
+const MODE_ROW: f32 = 47.0;
 const HEAD: f32 = 28.0;
 const COLUMNS: usize = 4;
 const GRID_PAD: f32 = 18.5;
@@ -149,9 +147,6 @@ const MODE_SHORTCUTS: [(&str, &str); 4] =
 const ACTION_GLYPH: usize = 2;
 const WEB_GLYPH: usize = 4;
 const CALC_GLYPH: usize = 5;
-const SEARCH_GLYPH: usize = 6;
-const CLEAR_GLYPH: usize = 7;
-const GEAR_GLYPH: usize = 8;
 const CHIPS: [Category; 5] = [
     Category::Document,
     Category::Folder,
@@ -356,7 +351,6 @@ struct Fonts {
     head: IDWriteTextFormat,
     initial: IDWriteTextFormat,
     keycap: IDWriteTextFormat,
-    footer: IDWriteTextFormat,
     family: Vec<u16>,
 }
 
@@ -375,7 +369,6 @@ struct Ui {
     theme: Cell<Theme>,
     luminance: Cell<f32>,
     cursor: Cell<Option<(f32, f32)>>,
-    bar_hover: Cell<u8>,
     dpi: Cell<u32>,
     generation: Cell<u64>,
     searching: Cell<bool>,
@@ -510,7 +503,6 @@ fn run_window(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
         theme: Cell::new(theme(initial_style)),
         luminance: Cell::new(0.35),
         cursor: Cell::new(None),
-        bar_hover: Cell::new(0),
         dpi: Cell::new(96),
         generation: Cell::new(0),
         searching: Cell::new(false),
@@ -934,17 +926,15 @@ impl Fonts {
             keycap.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
             keycap.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
         }
-        let footer = make(12.0, true)?;
         Ok(Self {
             field: make(FIELD_SIZE, false)?,
-            title: make(16.5, true)?,
-            subtitle: make(14.0, true)?,
+            title: make(17.0, true)?,
+            subtitle: make(15.0, true)?,
             chip,
             cell,
             head,
             initial,
             keycap,
-            footer,
             factory,
             family,
         })
@@ -1084,6 +1074,9 @@ impl Ui {
     }
 
     fn measure_backdrop(&self) {
+        if !self.theme.get().glass {
+            return;
+        }
         let mut window = RECT::default();
         unsafe { GetWindowRect(self.hwnd.get(), &mut window) };
         let top = window.top + self.px(PANEL_TOP);
@@ -1091,8 +1084,8 @@ impl Ui {
         if width <= 0 || height <= 0 {
             return;
         }
-        const SAMPLE_W: i32 = 24;
-        const SAMPLE_H: i32 = 16;
+        const SAMPLE_W: i32 = 12;
+        const SAMPLE_H: i32 = 8;
         let mut luminance = None;
         unsafe {
             let screen = GetDC(null_mut());
@@ -1113,7 +1106,7 @@ impl Ui {
             let bitmap = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
             if !bitmap.is_null() && !bits.is_null() {
                 let previous = SelectObject(memory, bitmap);
-                SetStretchBltMode(memory, HALFTONE);
+                SetStretchBltMode(memory, COLORONCOLOR);
                 StretchBlt(
                     memory,
                     0,
@@ -1127,7 +1120,6 @@ impl Ui {
                     height,
                     SRCCOPY,
                 );
-                GdiFlush();
                 let pixels = std::slice::from_raw_parts(
                     bits as *const u8,
                     (SAMPLE_W * SAMPLE_H * 4) as usize,
@@ -1378,7 +1370,6 @@ impl Ui {
         }
         self.web_pending.borrow_mut().take();
         self.cursor.set(None);
-        self.bar_hover.set(0);
         self.presence.set(Presence::Closing(Instant::now()));
         self.animate();
     }
@@ -1966,12 +1957,11 @@ impl Ui {
 
     fn panel_bottom(&self) -> f32 {
         let top = self.list_top();
-        let available = (LIST_MAX - (top - BAR - 1.0) - FOOTER).max(0.0);
-        top + available.min(self.content_height()) + FOOTER
+        top + (LIST_MAX - (top - BAR - 1.0)).min(self.content_height())
     }
 
     fn list_height(&self) -> f32 {
-        (self.panel_bottom() - self.list_top() - FOOTER).max(0.0)
+        self.panel_bottom() - self.list_top()
     }
 
     fn highlight_visible(&self) -> bool {
@@ -2508,26 +2498,13 @@ impl Ui {
         }
     }
 
-    fn bar_button_at(&self, x: f32, y: f32) -> u8 {
-        if !(12.0..=BAR - 12.0).contains(&y) {
-            return 0;
-        }
-        if (12.0..=48.0).contains(&x) && self.mode.get() != Mode::Search {
-            return 1;
-        }
-        if (WIDTH - 48.0..=WIDTH - 12.0).contains(&x) {
-            return 2;
-        }
-        0
-    }
-
     fn row_at(&self, position: (i32, i32)) -> Option<usize> {
         if !self.panel_visible() {
             return None;
         }
         let (x, y) = self.dip(position);
         let top = self.list_top();
-        if y < top || y >= self.panel_bottom() - FOOTER {
+        if y < top || y >= self.panel_bottom() {
             return None;
         }
         let y = y - top + self.scroll_now.get();
@@ -2544,19 +2521,9 @@ impl Ui {
         if self.mouse.replace(position) == position {
             return;
         }
-        let (x, y) = self.dip(position);
-        let moved_light = self.theme.get().liquid;
-        if moved_light {
-            self.cursor.set(Some((x, y)));
-        }
-        let next_hover = self.bar_button_at(x, y);
-        let hover_changed = self.bar_hover.replace(next_hover) != next_hover;
         if let Some(index) = self.row_at(position) {
             self.pointing.set(true);
             self.select(index);
-        }
-        if moved_light || hover_changed {
-            self.invalidate();
         }
     }
 
@@ -2566,47 +2533,6 @@ impl Ui {
             return;
         }
         let (x, y) = self.dip(position);
-        match self.bar_button_at(x, y) {
-            1 => {
-                self.enter(Mode::Search);
-                unsafe { SetFocus(self.edit.get()) };
-                return;
-            }
-            2 => {
-                let empty = {
-                    let field = self.field.borrow();
-                    field.text.is_empty() && field.composition.is_empty()
-                };
-                if empty {
-                    settings_window::open(self.hwnd.get());
-                } else {
-                    let zero = [0u16];
-                    unsafe {
-                        SendMessageW(self.edit.get(), WM_SETTEXT, 0, zero.as_ptr() as isize);
-                        SetFocus(self.edit.get());
-                    }
-                    self.sync_field();
-                    self.changed();
-                }
-                return;
-            }
-            _ => {}
-        }
-        if self.panel_visible() {
-            let bottom = self.panel_bottom();
-            if y >= bottom - FOOTER && y <= bottom && x >= WIDTH - 140.0 {
-                let selected = self.selected.get();
-                if matches!(
-                    self.slot(selected).map(|(slot, _)| slot),
-                    Some(Slot::Row(_) | Slot::Cell(_))
-                ) {
-                    let mut cursor = POINT::default();
-                    unsafe { GetCursorPos(&mut cursor) };
-                    self.item_menu(selected, Some((cursor.x, cursor.y)));
-                    return;
-                }
-            }
-        }
         let chip =
             self.chip_rects.borrow().iter().position(|area| {
                 x >= area.left && x < area.right && y >= area.top && y < area.bottom
@@ -2795,7 +2721,6 @@ impl Ui {
             if theme.rim_strength > 0.0 {
                 painter.rim(bar, BAR / 2.0, theme.rim_strength, pointer)?;
             }
-            self.draw_bar_chrome(&painter)?;
             self.draw_field(&painter)?;
             if panel && alpha > 0.0 {
                 painter.push_opacity(alpha, None);
@@ -2821,7 +2746,6 @@ impl Ui {
                     self.draw_chips(&painter)?;
                 }
                 self.draw_rows(&painter, &keys, bottom)?;
-                self.draw_footer(&painter, bottom)?;
                 painter.pop();
             }
             Ok(())
@@ -2833,63 +2757,12 @@ impl Ui {
         }
     }
 
-    fn draw_bar_chrome(&self, painter: &Painter) -> windows::core::Result<()> {
-        let theme = painter.theme;
-        let cy = BAR / 2.0;
-        let hover = self.bar_hover.get();
-        let has_text = {
-            let field = self.field.borrow();
-            !field.text.is_empty() || !field.composition.is_empty()
-        };
-        match self.mode.get() {
-            Mode::Search => {
-                let tint = if has_text { theme.accent } else { theme.muted };
-                painter.glyph(SEARCH_GLYPH, 30.0, cy, tint)?;
-            }
-            mode => {
-                let index = match mode {
-                    Mode::Apps => 0,
-                    Mode::Files => 1,
-                    Mode::Actions => 2,
-                    Mode::Search => 0,
-                };
-                let (top_c, bot_c) = mode_tile_colors(index);
-                let tile = rect(16.0, cy - 14.0, 28.0, 28.0);
-                if theme.high_contrast {
-                    painter.round(tile, 8.0, theme.accent)?;
-                } else {
-                    painter.tile_gradient(tile, 8.0, top_c, bot_c)?;
-                }
-                if hover == 1 {
-                    painter.outline(tile, 8.0, color(1.0, 1.0, 1.0, 0.55), 1.2);
-                }
-                painter.glyph_scaled(index, 30.0, cy, color(1.0, 1.0, 1.0, 0.98), 0.72)?;
-            }
-        }
-        let rx = WIDTH - 30.0;
-        let btn = rect(rx - 14.0, cy - 14.0, 28.0, 28.0);
-        if hover == 2 {
-            let fill = if theme.dark {
-                color(1.0, 1.0, 1.0, 0.14)
-            } else {
-                color(0.0, 0.0, 0.0, 0.08)
-            };
-            painter.round(btn, 14.0, fill)?;
-        } else if has_text {
-            painter.round(btn, 14.0, theme.chip)?;
-        }
-        let glyph = if has_text { CLEAR_GLYPH } else { GEAR_GLYPH };
-        let icon_color = if hover == 2 { theme.text } else { theme.muted };
-        painter.glyph(glyph, rx, cy, icon_color)?;
-        Ok(())
-    }
-
     fn draw_field(&self, painter: &Painter) -> windows::core::Result<()> {
         let fonts = self.fonts.borrow();
         let field = self.field.borrow();
         let theme = painter.theme;
         let left = FIELD_X;
-        let width = WIDTH - FIELD_X - FIELD_RIGHT;
+        let width = WIDTH - FIELD_X * 2.0;
         let focused = unsafe { GetFocus() } == self.edit.get();
         let caret_top = BAR / 2.0 - CARET_HALF;
         if field.text.is_empty() && field.composition.is_empty() {
@@ -3095,26 +2968,12 @@ impl Ui {
         let name = self.mode_name(index);
         let (modifier, key) = MODE_SHORTCUTS[index];
         let middle = (area.top + area.bottom) / 2.0;
-        let tile = rect(area.left + 14.0, middle - 15.0, 30.0, 30.0);
-        if theme.high_contrast {
-            painter.round(tile, 8.0, theme.tile)?;
-            painter.glyph_scaled(index, tile.left + 15.0, middle, theme.text, 0.74)?;
-        } else {
-            let (top_c, bot_c) = mode_tile_colors(index);
-            painter.tile_gradient(tile, 8.0, top_c, bot_c)?;
-            painter.glyph_scaled(
-                index,
-                tile.left + 15.0,
-                middle,
-                color(1.0, 1.0, 1.0, 0.98),
-                0.74,
-            )?;
-        }
+        painter.glyph(index, area.left + 24.0, middle, theme.text)?;
         let x = area.left + 58.0;
         let height = area.bottom - area.top;
         let title = fonts.layout(&utf16(name), &fonts.title, area.right - 110.0 - x, height)?;
         painter.text(&title, x, area.top, theme.text)?;
-        let right = painter.keycap(&fonts, key, area.right - 14.0, middle)?;
+        let right = painter.keycap(&fonts, key, area.right - 16.0, middle)?;
         let _ = painter.keycap(&fonts, modifier, right - 4.0, middle)?;
         Ok(())
     }
@@ -3134,45 +2993,40 @@ impl Ui {
         let theme = painter.theme;
         let top = area.top;
         let middle = top + ROW / 2.0;
-        let icon = rect(area.left + 16.0, middle - ICON / 2.0, ICON, ICON);
-        if key == "glyph:web" || key == "glyph:calc" || key.starts_with("glyph:") {
-            let (glyph, (top_c, bot_c)) = if key == "glyph:calc" {
-                (
-                    CALC_GLYPH,
-                    (color(1.0, 0.62, 0.04, 1.0), color(0.92, 0.42, 0.0, 1.0)),
-                )
-            } else if key == "glyph:web" {
-                (
-                    WEB_GLYPH,
-                    (color(0.08, 0.54, 1.0, 1.0), color(0.0, 0.36, 0.84, 1.0)),
-                )
+        let icon = rect(area.left + 18.0, middle - ICON / 2.0, ICON, ICON);
+        if key == "glyph:web" || key == "glyph:calc" {
+            let fill = if theme.glass {
+                D2D1_COLOR_F {
+                    a: 0.28,
+                    ..theme.accent
+                }
             } else {
-                (
-                    ACTION_GLYPH,
-                    (color(0.72, 0.34, 0.92, 1.0), color(0.50, 0.18, 0.72, 1.0)),
-                )
+                theme.tile
             };
-            if theme.high_contrast {
-                painter.round(icon, ICON * 0.25, theme.tile)?;
-                painter.glyph(
-                    glyph,
-                    (icon.left + icon.right) / 2.0,
-                    (icon.top + icon.bottom) / 2.0,
-                    theme.text,
-                )?;
+            let glyph = if key == "glyph:calc" {
+                CALC_GLYPH
             } else {
-                painter.tile_gradient(icon, ICON * 0.25, top_c, bot_c)?;
-                painter.glyph(
-                    glyph,
-                    (icon.left + icon.right) / 2.0,
-                    (icon.top + icon.bottom) / 2.0,
-                    color(1.0, 1.0, 1.0, 0.98),
-                )?;
-            }
+                WEB_GLYPH
+            };
+            painter.round(icon, ICON * 0.225, fill)?;
+            painter.glyph(
+                glyph,
+                (icon.left + icon.right) / 2.0,
+                (icon.top + icon.bottom) / 2.0,
+                theme.text,
+            )?;
+        } else if key.starts_with("glyph:") {
+            painter.round(icon, ICON * 0.225, theme.tile)?;
+            painter.glyph(
+                ACTION_GLYPH,
+                (icon.left + icon.right) / 2.0,
+                (icon.top + icon.bottom) / 2.0,
+                theme.text,
+            )?;
         } else {
             self.draw_icon(painter, icons, key, icon, &item.name)?;
         }
-        let x = area.left + 64.0;
+        let x = area.left + 68.0;
         let right_pad = match (item.kind == Kind::Web, active) {
             (true, true) => 56.0,
             (true, false) | (false, true) => 36.0,
@@ -3238,7 +3092,7 @@ impl Ui {
             painter.text(&arrow, arrow_x, top, muted)?;
         }
         if active {
-            let _ = painter.keycap(&fonts, "\u{21B5}", area.right - 14.0, middle)?;
+            let _ = painter.keycap(&fonts, "\u{21B5}", area.right - 16.0, middle)?;
         }
         Ok(())
     }
@@ -3270,7 +3124,7 @@ impl Ui {
         let text = strings(self.lang.get());
         let theme = painter.theme;
         let top = self.list_top();
-        painter.clip_aliased(rect(0.0, top, WIDTH, (bottom - FOOTER - top).max(0.0)));
+        painter.clip_aliased(rect(0.0, top, WIDTH, bottom - 1.0 - top));
         let scroll = self.scroll_now.get();
         let edge = scroll > 0.5;
         if edge {
@@ -3374,74 +3228,6 @@ impl Ui {
         painter.unclip();
         Ok(())
     }
-
-    fn draw_footer(&self, painter: &Painter, bottom: f32) -> windows::core::Result<()> {
-        let fonts = self.fonts.borrow();
-        let lang = self.lang.get();
-        let text = strings(lang);
-        let theme = painter.theme;
-        let top = bottom - FOOTER;
-        let cy = top + FOOTER / 2.0;
-        let line_color = if theme.dark {
-            color(1.0, 1.0, 1.0, 0.10)
-        } else {
-            color(0.0, 0.0, 0.0, 0.09)
-        };
-        painter.fill(rect(16.0, top, WIDTH - 32.0, 1.0), line_color)?;
-        let selected = self.selected.get();
-        let slots = self.slots.borrow();
-        let items = self.items.borrow();
-        let active_item = slots.get(selected).and_then(|(slot, _)| match *slot {
-            Slot::Row(index) | Slot::Cell(index) => items.get(index),
-            _ => None,
-        });
-        let left_text = match active_item {
-            Some(item) => {
-                let noun = Category::of(item).noun(lang);
-                if noun.is_empty() {
-                    "Gonavo".to_owned()
-                } else {
-                    noun.to_owned()
-                }
-            }
-            None => format!("Gonavo · {}", self.hotkey.borrow().label),
-        };
-        let left_layout = fonts.layout(&utf16(&left_text), &fonts.footer, 190.0, FOOTER)?;
-        painter.text(&left_layout, 18.0, top, theme.muted)?;
-        let mut right = WIDTH - 16.0;
-        if let Some(item) = active_item {
-            let menu_label =
-                fonts.layout(&utf16(text.footer_menu), &fonts.footer, 100.0, FOOTER)?;
-            let mw = text_width(&menu_label)?;
-            painter.text(&menu_label, right - mw, top, theme.muted)?;
-            right = painter.keycap(&fonts, "F10", right - mw - 5.0, cy)?;
-            right = painter.keycap(&fonts, "Shift", right - 3.0, cy)? - 12.0;
-            if launcher::file_location(item).is_some() {
-                let reveal_label =
-                    fonts.layout(&utf16(text.footer_reveal), &fonts.footer, 100.0, FOOTER)?;
-                let rw = text_width(&reveal_label)?;
-                painter.text(&reveal_label, right - rw, top, theme.muted)?;
-                right = painter.keycap(&fonts, "\u{21B5}", right - rw - 5.0, cy)?;
-                right = painter.keycap(&fonts, "Ctrl", right - 3.0, cy)? - 12.0;
-            }
-            let open_text = if item.kind == Kind::Calc {
-                text.footer_copy
-            } else {
-                text.footer_open
-            };
-            let open_label = fonts.layout(&utf16(open_text), &fonts.footer, 100.0, FOOTER)?;
-            let ow = text_width(&open_label)?;
-            painter.text(&open_label, right - ow, top, theme.muted)?;
-            let _ = painter.keycap(&fonts, "\u{21B5}", right - ow - 5.0, cy)?;
-        } else {
-            let open_label =
-                fonts.layout(&utf16(text.footer_open), &fonts.footer, 100.0, FOOTER)?;
-            let ow = text_width(&open_label)?;
-            painter.text(&open_label, right - ow, top, theme.muted)?;
-            let _ = painter.keycap(&fonts, "\u{21B5}", right - ow - 5.0, cy)?;
-        }
-        Ok(())
-    }
 }
 
 struct Painter<'a> {
@@ -3532,42 +3318,6 @@ impl<'a> Painter<'a> {
             self.context
                 .DrawGeometry(&geometry, self.color(color), 1.6, &style)
         };
-        Ok(())
-    }
-
-    fn glyph_scaled(
-        &self,
-        index: usize,
-        x: f32,
-        y: f32,
-        color: D2D1_COLOR_F,
-        factor: f32,
-    ) -> windows::core::Result<()> {
-        let mut previous = windows_numerics::Matrix3x2::identity();
-        unsafe { self.context.GetTransform(&mut previous) };
-        let scale = windows_numerics::Matrix3x2::translation(-x, -y)
-            * windows_numerics::Matrix3x2::scale(factor, factor)
-            * windows_numerics::Matrix3x2::translation(x, y);
-        unsafe { self.context.SetTransform(&(scale * previous)) };
-        let result = self.glyph(index, x, y, color);
-        unsafe { self.context.SetTransform(&previous) };
-        result
-    }
-
-    fn tile_gradient(
-        &self,
-        area: D2D_RECT_F,
-        radius: f32,
-        top: D2D1_COLOR_F,
-        bottom: D2D1_COLOR_F,
-    ) -> windows::core::Result<()> {
-        let fill = self.gradient(
-            (area.left, area.top),
-            (area.left, area.bottom),
-            &[(0.0, top), (1.0, bottom)],
-        )?;
-        self.round_with(area, radius, &fill);
-        self.outline(area, radius, color(1.0, 1.0, 1.0, 0.24), 0.9);
         Ok(())
     }
 
@@ -3712,101 +3462,6 @@ impl<'a> Painter<'a> {
                 self.path(&at(&[(-4.5, -5.0), (4.5, -5.0)]), false, color)?;
                 self.path(&at(&[(-4.5, 0.5), (4.5, 0.5)]), false, color)?;
                 self.path(&at(&[(-4.5, 5.0), (4.5, 5.0)]), false, color)?;
-            }
-            6 => {
-                let target: &ID2D1RenderTarget = self.context;
-                let brush = self.color(color);
-                let lens = D2D1_ELLIPSE {
-                    point: Vector2 {
-                        X: x - 2.0,
-                        Y: y - 2.0,
-                    },
-                    radiusX: 7.5,
-                    radiusY: 7.5,
-                };
-                unsafe {
-                    target.DrawEllipse(&lens, brush, 2.0, None);
-                    target.DrawLine(
-                        Vector2 {
-                            X: x + 3.5,
-                            Y: y + 3.5,
-                        },
-                        Vector2 {
-                            X: x + 9.5,
-                            Y: y + 9.5,
-                        },
-                        brush,
-                        2.1,
-                        None,
-                    );
-                }
-            }
-            7 => {
-                let target: &ID2D1RenderTarget = self.context;
-                let brush = self.color(color);
-                unsafe {
-                    target.DrawLine(
-                        Vector2 {
-                            X: x - 4.5,
-                            Y: y - 4.5,
-                        },
-                        Vector2 {
-                            X: x + 4.5,
-                            Y: y + 4.5,
-                        },
-                        brush,
-                        1.8,
-                        None,
-                    );
-                    target.DrawLine(
-                        Vector2 {
-                            X: x + 4.5,
-                            Y: y - 4.5,
-                        },
-                        Vector2 {
-                            X: x - 4.5,
-                            Y: y + 4.5,
-                        },
-                        brush,
-                        1.8,
-                        None,
-                    );
-                }
-            }
-            8 => {
-                let target: &ID2D1RenderTarget = self.context;
-                let brush = self.color(color);
-                let inner = D2D1_ELLIPSE {
-                    point: Vector2 { X: x, Y: y },
-                    radiusX: 3.0,
-                    radiusY: 3.0,
-                };
-                let ring = D2D1_ELLIPSE {
-                    point: Vector2 { X: x, Y: y },
-                    radiusX: 6.2,
-                    radiusY: 6.2,
-                };
-                unsafe {
-                    target.DrawEllipse(&inner, brush, 1.5, None);
-                    target.DrawEllipse(&ring, brush, 1.5, None);
-                    for step in 0..8 {
-                        let angle = (step as f32) * std::f32::consts::FRAC_PI_4;
-                        let (sin, cos) = angle.sin_cos();
-                        target.DrawLine(
-                            Vector2 {
-                                X: x + cos * 6.2,
-                                Y: y + sin * 6.2,
-                            },
-                            Vector2 {
-                                X: x + cos * 8.6,
-                                Y: y + sin * 8.6,
-                            },
-                            brush,
-                            1.8,
-                            None,
-                        );
-                    }
-                }
             }
             _ => {
                 self.path(
@@ -4242,15 +3897,6 @@ fn composition(edit: HWND) -> Vec<u16> {
     text
 }
 
-fn mode_tile_colors(index: usize) -> (D2D1_COLOR_F, D2D1_COLOR_F) {
-    match index {
-        0 => (color(0.08, 0.54, 1.0, 1.0), color(0.0, 0.36, 0.84, 1.0)),
-        1 => (color(1.0, 0.62, 0.08, 1.0), color(0.90, 0.44, 0.0, 1.0)),
-        2 => (color(0.74, 0.35, 0.95, 1.0), color(0.52, 0.20, 0.76, 1.0)),
-        _ => (color(0.20, 0.82, 0.42, 1.0), color(0.11, 0.58, 0.28, 1.0)),
-    }
-}
-
 fn color(r: f32, g: f32, b: f32, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { r, g, b, a }
 }
@@ -4332,9 +3978,9 @@ fn theme(style: GlassStyle) -> Theme {
             dark: true,
             liquid: true,
             high_contrast: false,
-            blur: 24.0,
-            vibrance: 2.0,
-            rim_strength: 1.18,
+            blur: 18.0,
+            vibrance: 1.9,
+            rim_strength: 1.15,
             bar_top: color(0.05, 0.06, 0.09, 0.56),
             bar_bottom: color(0.09, 0.10, 0.14, 0.34),
             panel: color(0.06, 0.07, 0.10, 0.30),
@@ -4353,7 +3999,7 @@ fn theme(style: GlassStyle) -> Theme {
             dark: false,
             liquid: false,
             high_contrast: false,
-            blur: 22.0,
+            blur: 18.0,
             vibrance: 1.55,
             rim_strength: 1.0,
             bar_top: color(1.0, 1.0, 1.0, 0.72),

@@ -19,7 +19,7 @@ Gonavo reads the NTFS Master File Table (MFT) and tracks changes live through th
 
 - **Real-time NTFS indexing:** Reads the NTFS MFT directly (including all hard links) and updates incrementally via the USN Journal with millisecond query latency and strict per-user ACL visibility checks.
 - **Smart relevance and fuzzy search:** fzf-style subsequence matching (`vsc` -> Visual Studio Code, `ae` -> Adobe After Effects), accent-insensitive matching, extension filters (`report .pdf`, `.docx`), noise demotion for build/crash/cache directories, and per-query choice learning.
-- **Native frosted-glass UI with 4 styles:** Built directly on Win32, Direct2D, DirectWrite, and Windows.UI.Composition with smooth animations, high-DPI support, and high-contrast fallback. Defaults to Liquid Glass (deep blur, rich vibrance, top glass sheen, cursor-tracking edge highlights) and lets you switch live in Settings to Standard Glass, Light Glass, or Lite (no blur for maximum battery and low-GPU machines).
+- **Native frosted-glass UI with 4 styles:** Built directly on Win32, Direct2D, DirectWrite, and Windows.UI.Composition with smooth animations, high-DPI support, and high-contrast fallback. Defaults to Liquid Glass (deep fast blur, rich vibrance, top glass sheen, specular edge highlights) and lets you switch live in Settings to Standard Glass, Light Glass, or Lite (no blur for maximum battery and low-GPU machines).
 - **Built-in everyday tools:**
   - Offline inline calculator (`12+34`, `200 * 15%`, `sqrt(144)`, `2 ^ 10`) with one-key copy to clipboard.
   - Direct URL (`https://...`, `www....`) and absolute local path (`D:\Projects\...`) opening.

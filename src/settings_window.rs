@@ -28,8 +28,11 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
+};
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -44,12 +47,12 @@ const SIDE_W: f32 = 231.0;
 const SIDE_ROW: f32 = 32.0;
 const SIDE_TOP: f32 = 74.0;
 const TOOL_H: f32 = 52.0;
-const ROW_H: f32 = 37.5;
-const ICON_ROW_H: f32 = 44.0;
-const GROUP_R: f32 = 11.0;
-const CONTENT_TOP: f32 = 64.5;
-const TOGGLE_MS: f32 = 180.0;
-const PAGE_ICONS: [(u16, u32); 3] = [(0xE713, 0x8E8E93), (0xE721, 0x0A84FF), (0xE946, 0x8E8E93)];
+const ROW_H: f32 = 40.0;
+const ICON_ROW_H: f32 = 46.0;
+const GROUP_R: f32 = 12.0;
+const CONTENT_TOP: f32 = 62.0;
+const TOGGLE_MS: f32 = 160.0;
+const PAGE_ICONS: [(u16, u32); 3] = [(0xE713, 0x6366F1), (0xE721, 0x0A84FF), (0xE946, 0x32ADE6)];
 const FAMILIES: [&str; 4] = ["SF Pro Text", "Inter", "Segoe UI Variable Text", "Segoe UI"];
 const ICON_FAMILIES: [&str; 2] = ["Segoe Fluent Icons", "Segoe MDL2 Assets"];
 
@@ -95,11 +98,15 @@ struct Palette {
     text2: D2D1_COLOR_F,
     line: D2D1_COLOR_F,
     group: D2D1_COLOR_F,
+    border: D2D1_COLOR_F,
     divider: D2D1_COLOR_F,
     accent: D2D1_COLOR_F,
+    accent_hover: D2D1_COLOR_F,
     off: D2D1_COLOR_F,
     knob_shadow: D2D1_COLOR_F,
     control: D2D1_COLOR_F,
+    control_hover: D2D1_COLOR_F,
+    hover: D2D1_COLOR_F,
 }
 
 struct Fonts {
@@ -120,6 +127,7 @@ struct Surface {
     target: ID2D1RenderTarget,
     brush: ID2D1SolidColorBrush,
     logo: Option<ID2D1Bitmap>,
+    logo_large: Option<ID2D1Bitmap>,
 }
 
 struct Window {
@@ -135,6 +143,8 @@ struct Window {
     drives: Vec<(char, String)>,
     service: Option<bool>,
     hits: Vec<(Hit, D2D_RECT_F)>,
+    hovered: Option<Hit>,
+    tracking: bool,
     toggles: HashMap<Switch, Instant>,
     update_state: UpdateState,
     update_tx: Sender<UpdateEvent>,
@@ -270,31 +280,39 @@ fn inside(area: &D2D_RECT_F, x: f32, y: f32) -> bool {
 fn palette(dark: bool) -> Palette {
     if dark {
         Palette {
-            side: color(0x2B2928, 1.0),
-            content: color(0x1D1C1D, 1.0),
-            text: white(0.88),
-            text2: white(0.55),
+            side: color(0x232326, 1.0),
+            content: color(0x1B1B1E, 1.0),
+            text: white(0.92),
+            text2: white(0.56),
             line: white(0.08),
-            group: white(0.088),
-            divider: black(0.5),
+            group: color(0x27272B, 1.0),
+            border: white(0.09),
+            divider: black(0.45),
             accent: color(0x0A84FF, 1.0),
-            off: white(0.18),
-            knob_shadow: black(0.16),
-            control: white(0.1),
+            accent_hover: color(0x2997FF, 1.0),
+            off: white(0.20),
+            knob_shadow: black(0.22),
+            control: white(0.11),
+            control_hover: white(0.17),
+            hover: white(0.065),
         }
     } else {
         Palette {
-            side: color(0xECEBEC, 1.0),
-            content: white(1.0),
-            text: black(0.85),
-            text2: black(0.5),
-            line: black(0.08),
-            group: black(0.031),
-            divider: black(0.06),
+            side: color(0xECEEF2, 1.0),
+            content: color(0xF5F6F8, 1.0),
+            text: color(0x141518, 0.92),
+            text2: color(0x3C4048, 0.68),
+            line: black(0.065),
+            group: white(1.0),
+            border: black(0.085),
+            divider: black(0.075),
             accent: color(0x007AFF, 1.0),
-            off: black(0.1),
+            accent_hover: color(0x0066D6, 1.0),
+            off: black(0.14),
             knob_shadow: black(0.16),
-            control: black(0.075),
+            control: black(0.06),
+            control_hover: black(0.11),
+            hover: black(0.045),
         }
     }
 }
@@ -466,6 +484,8 @@ impl Window {
             drives,
             service: crate::service::running(),
             hits: Vec::new(),
+            hovered: None,
+            tracking: false,
             toggles: HashMap::new(),
             update_state,
             update_tx,
@@ -510,7 +530,7 @@ impl Window {
     fn frame(&self) {
         let dark: i32 = self.dark.into();
         let round: u32 = 2;
-        let caption = if self.dark { 0x001D1C1Du32 } else { 0x00FFFFFF };
+        let caption = if self.dark { 0x001E1B1Bu32 } else { 0x00F8F6F5 };
         unsafe {
             DwmSetWindowAttribute(self.hwnd, 20, (&dark as *const i32).cast(), 4);
             DwmSetWindowAttribute(self.hwnd, 33, (&round as *const u32).cast(), 4);
@@ -531,7 +551,7 @@ impl Window {
                             width: client.right as u32,
                             height: client.bottom as u32,
                         },
-                        presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+                        presentOptions: D2D1_PRESENT_OPTIONS_IMMEDIATELY,
                     },
                 )
             }
@@ -540,32 +560,37 @@ impl Window {
             unsafe { hwnd_target.SetDpi(dpi, dpi) };
             let target: ID2D1RenderTarget = windows::core::Interface::cast(&hwnd_target).ok()?;
             let brush = unsafe { target.CreateSolidColorBrush(&white(1.0), None) }.ok()?;
-            let size = (34.0 * dpi / 96.0).round() as u32;
-            let pixels = premultiplied(crate::logo::pixels(size));
-            let logo = unsafe {
-                target.CreateBitmap(
-                    D2D_SIZE_U {
-                        width: size,
-                        height: size,
-                    },
-                    Some(pixels.as_ptr().cast()),
-                    size * 4,
-                    &D2D1_BITMAP_PROPERTIES {
-                        pixelFormat: D2D1_PIXEL_FORMAT {
-                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            let make_logo = |logical: f32| -> Option<ID2D1Bitmap> {
+                let size = (logical * dpi / 96.0).round() as u32;
+                let pixels = premultiplied(crate::logo::pixels(size));
+                unsafe {
+                    target.CreateBitmap(
+                        D2D_SIZE_U {
+                            width: size,
+                            height: size,
                         },
-                        dpiX: dpi,
-                        dpiY: dpi,
-                    },
-                )
-            }
-            .ok();
+                        Some(pixels.as_ptr().cast()),
+                        size * 4,
+                        &D2D1_BITMAP_PROPERTIES {
+                            pixelFormat: D2D1_PIXEL_FORMAT {
+                                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                            },
+                            dpiX: dpi,
+                            dpiY: dpi,
+                        },
+                    )
+                }
+                .ok()
+            };
+            let logo = make_logo(34.0);
+            let logo_large = make_logo(72.0);
             self.surface = Some(Surface {
                 hwnd_target,
                 target,
                 brush,
                 logo,
+                logo_large,
             });
         }
         self.surface.as_ref()
@@ -579,6 +604,7 @@ impl Window {
         let target = surface.target.clone();
         let brush = surface.brush.clone();
         let logo = surface.logo.clone();
+        let logo_large = surface.logo_large.clone();
         let painter = Painter {
             target: &target,
             brush: &brush,
@@ -590,20 +616,27 @@ impl Window {
             target.Clear(Some(&pal.content));
         }
         painter.fill(rect(0.0, 0.0, SIDE_W, HEIGHT), pal.side);
-        painter.fill(rect(SIDE_W - 0.5, 0.0, SIDE_W, HEIGHT), pal.divider);
+        painter.fill(rect(SIDE_W - 1.0, 0.0, SIDE_W, HEIGHT), pal.divider);
         self.sidebar(&painter, &pal, logo.as_ref(), &mut hits);
-        let x0 = SIDE_W + 21.0;
-        let x1 = WIDTH - 20.5;
+        let x0 = SIDE_W + 22.0;
+        let x1 = WIDTH - 22.0;
         painter.text(
             self.page_name(self.page),
             &self.fonts.title,
-            rect(x0, 0.0, x1, TOOL_H),
+            rect(x0, 2.0, x1, TOOL_H),
             pal.text,
         );
         match self.page {
             0 => self.general(&painter, &pal, x0, x1, &mut hits),
             1 => self.search(&painter, &pal, x0, x1, &mut hits),
-            _ => self.about(&painter, &pal, logo.as_ref(), x0, x1, &mut hits),
+            _ => self.about(
+                &painter,
+                &pal,
+                logo_large.as_ref().or(logo.as_ref()),
+                x0,
+                x1,
+                &mut hits,
+            ),
         }
         let result = unsafe { target.EndDraw(None, None) };
         if result.is_err() {
@@ -650,6 +683,8 @@ impl Window {
             let selected = index == self.page;
             if selected {
                 painter.round(area, 8.0, pal.accent);
+            } else if self.hovered == Some(Hit::Page(index)) {
+                painter.round(area, 8.0, pal.hover);
             }
             let tile_top = y + (SIDE_ROW - 20.0) / 2.0;
             painter.tile(rect(14.0, tile_top, 34.0, tile_top + 20.0), *glyph, *tint);
@@ -660,7 +695,7 @@ impl Window {
                 if selected { white(1.0) } else { pal.text },
             );
             hits.push((Hit::Page(index), area));
-            y += SIDE_ROW;
+            y += SIDE_ROW + 2.0;
         }
     }
 
@@ -674,11 +709,13 @@ impl Window {
         heights: &[f32],
     ) -> f32 {
         let total: f32 = heights.iter().sum();
-        painter.round(rect(x0, y, x1, y + total), GROUP_R, pal.group);
+        let card = rect(x0, y, x1, y + total);
+        painter.round(card, GROUP_R, pal.group);
+        painter.outline(card, GROUP_R, pal.border, 1.0);
         let mut line = y;
         for height in &heights[..heights.len().saturating_sub(1)] {
             line += height;
-            painter.fill(rect(x0 + 10.0, line - 0.5, x1 - 10.0, line + 0.5), pal.line);
+            painter.fill(rect(x0 + 12.0, line - 0.5, x1 - 12.0, line + 0.5), pal.line);
         }
         y + total
     }
@@ -731,7 +768,7 @@ impl Window {
             rect(x0 + 10.0, row.top, x1 - 160.0, row.bottom),
             pal.text,
         );
-        let area = self.popup(painter, pal, row, &self.settings.hotkey);
+        let area = self.popup(painter, pal, row, &self.settings.hotkey, Hit::Hotkey);
         hits.push((Hit::Hotkey, area));
         y += ROW_H;
         let row = rect(x0, y, x1, y + ROW_H);
@@ -742,7 +779,7 @@ impl Window {
             pal.text,
         );
         let lang_label = self.settings.language.menu_label(lang);
-        let area = self.popup(painter, pal, row, &lang_label);
+        let area = self.popup(painter, pal, row, &lang_label, Hit::Language);
         hits.push((Hit::Language, area));
         y += ROW_H;
         let row = rect(x0, y, x1, y + ROW_H);
@@ -753,7 +790,7 @@ impl Window {
             pal.text,
         );
         let style_label = self.settings.glass_style.label(lang);
-        let area = self.popup(painter, pal, row, style_label);
+        let area = self.popup(painter, pal, row, style_label, Hit::Appearance);
         hits.push((Hit::Appearance, area));
         y += ROW_H;
         let row = rect(x0, y, x1, y + ROW_H);
@@ -877,20 +914,24 @@ impl Window {
         painter.text(
             text.search_service_status,
             &self.fonts.body,
-            rect(x0 + 10.0, y, x1 - 160.0, bottom),
+            rect(x0 + 12.0, y, x1 - 170.0, bottom),
             pal.text,
         );
         let width = self.fonts.width(status, &self.fonts.value);
+        let pill_h = 22.0;
+        let pill_y = (y + bottom - pill_h) / 2.0;
+        let pill_right = x1 - 12.0;
+        let pill_left = pill_right - width - 26.0;
+        painter.round(
+            rect(pill_left, pill_y, pill_right, pill_y + pill_h),
+            pill_h / 2.0,
+            color(dot, if self.dark { 0.18 } else { 0.13 }),
+        );
+        painter.circle(pill_left + 11.0, (y + bottom) / 2.0, 3.8, color(dot, 1.0));
         painter.text(
             status,
             &self.fonts.value,
-            rect(x1 - 200.0, y, x1 - 12.0, bottom),
-            pal.text2,
-        );
-        painter.circle(
-            x1 - 12.0 - width - 10.0,
-            (y + bottom) / 2.0,
-            4.0,
+            rect(pill_left + 18.0, y, pill_right - 10.0, bottom),
             color(dot, 1.0),
         );
         if !note.is_empty() {
@@ -925,20 +966,24 @@ impl Window {
             rect(x0, top + 80.0, x1, top + 110.0),
             pal.text,
         );
-        painter.text(
-            &format!("{} {}", text.version_prefix, env!("CARGO_PKG_VERSION")),
-            &self.fonts.centered,
-            rect(x0, top + 110.0, x1, top + 130.0),
-            pal.text2,
+        let version = format!("{} {}", text.version_prefix, env!("CARGO_PKG_VERSION"));
+        let vw = self.fonts.width(&version, &self.fonts.centered) + 20.0;
+        let vpill = rect(
+            middle - vw / 2.0,
+            top + 111.0,
+            middle + vw / 2.0,
+            top + 131.0,
         );
+        painter.round(vpill, 10.0, pal.control);
+        painter.text(&version, &self.fonts.centered, vpill, pal.text2);
         painter.text(
             text.about_desc,
             &self.fonts.centered_small,
-            rect(middle - 180.0, top + 138.0, middle + 180.0, top + 174.0),
+            rect(middle - 180.0, top + 140.0, middle + 180.0, top + 176.0),
             pal.text2,
         );
-        let card_top = top + 186.0;
-        let card_bottom = self.group(painter, pal, x0, x1, card_top, &[52.0, 44.0]);
+        let card_top = top + 188.0;
+        let card_bottom = self.group(painter, pal, x0, x1, card_top, &[54.0, 44.0]);
         let status_text = match &self.update_state {
             UpdateState::Idle => text.update_idle.to_owned(),
             UpdateState::Checking => text.update_checking.to_owned(),
@@ -958,23 +1003,34 @@ impl Window {
         painter.text(
             text.update_section,
             &self.fonts.bold,
-            rect(x0 + 12.0, card_top + 6.0, x1 - 160.0, card_top + 24.0),
+            rect(x0 + 12.0, card_top + 7.0, x1 - 160.0, card_top + 25.0),
             pal.text,
         );
         painter.text(
             &status_text,
             &self.fonts.small,
-            rect(x0 + 12.0, card_top + 26.0, x1 - 155.0, card_top + 50.0),
+            rect(x0 + 12.0, card_top + 27.0, x1 - 155.0, card_top + 51.0),
             pal.text2,
         );
         let btn_w = (self.fonts.width(btn_label, &self.fonts.body) + 26.0).clamp(112.0, 170.0);
         let btn_rect = rect(
             x1 - 12.0 - btn_w,
-            card_top + 12.0,
+            card_top + 13.0,
             x1 - 12.0,
-            card_top + 40.0,
+            card_top + 41.0,
         );
-        let btn_fill = if btn_primary { pal.accent } else { pal.control };
+        let btn_hover = btn_enabled && self.hovered == Some(Hit::UpdateAction);
+        let btn_fill = if btn_primary {
+            if btn_hover {
+                pal.accent_hover
+            } else {
+                pal.accent
+            }
+        } else if btn_hover {
+            pal.control_hover
+        } else {
+            pal.control
+        };
         let btn_fg = if btn_primary {
             white(1.0)
         } else if btn_enabled {
@@ -982,12 +1038,27 @@ impl Window {
         } else {
             pal.text2
         };
-        painter.round(btn_rect, 7.0, btn_fill);
+        painter.round(btn_rect, 8.0, btn_fill);
+        if !btn_primary {
+            painter.outline(btn_rect, 8.0, pal.border, 1.0);
+        }
         painter.text(btn_label, &self.fonts.centered, btn_rect, btn_fg);
         if btn_enabled {
             hits.push((Hit::UpdateAction, btn_rect));
         }
-        let row2 = rect(x0, card_top + 52.0, x1, card_bottom);
+        let row2 = rect(x0, card_top + 54.0, x1, card_bottom);
+        if self.hovered == Some(Hit::OpenReleases) {
+            painter.round(
+                rect(
+                    row2.left + 4.0,
+                    row2.top + 3.0,
+                    row2.right - 4.0,
+                    row2.bottom - 3.0,
+                ),
+                8.0,
+                pal.hover,
+            );
+        }
         painter.text(
             text.update_btn_releases,
             &self.fonts.body,
@@ -998,7 +1069,11 @@ impl Window {
             "\u{2197}",
             &self.fonts.value,
             rect(x1 - 40.0, row2.top, x1 - 12.0, row2.bottom),
-            pal.text2,
+            if self.hovered == Some(Hit::OpenReleases) {
+                pal.accent
+            } else {
+                pal.text2
+            },
         );
         hits.push((Hit::OpenReleases, row2));
     }
@@ -1043,20 +1118,44 @@ impl Window {
         rect(x - 6.0, row.top, row.right, row.bottom)
     }
 
-    fn popup(&self, painter: &Painter, pal: &Palette, row: D2D_RECT_F, value: &str) -> D2D_RECT_F {
+    fn popup(
+        &self,
+        painter: &Painter,
+        pal: &Palette,
+        row: D2D_RECT_F,
+        value: &str,
+        id: Hit,
+    ) -> D2D_RECT_F {
         let middle = (row.top + row.bottom) / 2.0;
-        let cx = row.right - 13.5 - 9.75;
-        painter.circle(cx, middle, 9.75, pal.control);
-        painter.chevrons(cx, middle, pal.text);
         let width = self.fonts.width(value, &self.fonts.value);
-        let right = cx - 9.75 - 13.0 + 2.0;
+        let pill_right = row.right - 10.0;
+        let pill_left = pill_right - width - 38.0;
+        let pill = rect(pill_left, middle - 13.0, pill_right, middle + 13.0);
+        let hovered = self.hovered == Some(id);
+        if hovered {
+            painter.round(pill, 7.0, pal.hover);
+            painter.outline(pill, 7.0, pal.border, 1.0);
+        }
+        let cx = pill_right - 13.0;
+        painter.circle(
+            cx,
+            middle,
+            9.5,
+            if hovered {
+                pal.control_hover
+            } else {
+                pal.control
+            },
+        );
+        painter.chevrons(cx, middle, pal.text);
+        let text_right = cx - 15.0;
         painter.text(
             value,
             &self.fonts.value,
-            rect(right - width - 4.0, row.top, right, row.bottom),
+            rect(pill_left + 8.0, row.top, text_right, row.bottom),
             pal.text,
         );
-        rect(right - width - 10.0, row.top, row.right - 8.0, row.bottom)
+        pill
     }
 
     fn hit(&self, x: i32, y: i32) -> Option<Hit> {
@@ -1155,6 +1254,22 @@ impl Painter<'_> {
                     radiusY: radius,
                 },
                 self.brush,
+            )
+        };
+    }
+
+    fn outline(&self, area: D2D_RECT_F, radius: f32, color: D2D1_COLOR_F, width: f32) {
+        self.set(color);
+        unsafe {
+            self.target.DrawRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: area,
+                    radiusX: radius,
+                    radiusY: radius,
+                },
+                self.brush,
+                width,
+                None,
             )
         };
     }
@@ -1629,6 +1744,46 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
         UPDATE_DONE => {
             with(|window| window.receive_updates());
             0
+        }
+        WM_MOUSEMOVE => {
+            let x = (l & 0xffff) as i16 as i32;
+            let y = ((l >> 16) & 0xffff) as i16 as i32;
+            with(|window| {
+                if !window.tracking {
+                    let mut track = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    unsafe { TrackMouseEvent(&mut track) };
+                    window.tracking = true;
+                }
+                let next = window.hit(x, y);
+                if next != window.hovered {
+                    window.hovered = next;
+                    window.invalidate();
+                }
+            });
+            0
+        }
+        WM_MOUSELEAVE => {
+            with(|window| {
+                window.tracking = false;
+                if window.hovered.take().is_some() {
+                    window.invalidate();
+                }
+            });
+            0
+        }
+        WM_SETCURSOR => {
+            if (l & 0xffff) as u32 == HTCLIENT {
+                let interactive = with(|window| window.hovered.is_some()).unwrap_or(false);
+                let cursor = if interactive { IDC_HAND } else { IDC_ARROW };
+                unsafe { SetCursor(LoadCursorW(null_mut(), cursor)) };
+                return 1;
+            }
+            unsafe { DefWindowProcW(hwnd, message, w, l) }
         }
         WM_LBUTTONUP => {
             let x = (l & 0xffff) as i16 as i32;
