@@ -405,3 +405,66 @@ fn bench_fuzz_10k_adversarial_and_50_churn_cycles() {
     );
     assert!(fuzz_ms < 2_000, "10k fuzz exceeded 2000ms: {fuzz_ms}ms");
 }
+
+#[repr(C)]
+#[derive(Default)]
+struct ProcessMemoryCountersEx {
+    cb: u32,
+    page_fault_count: u32,
+    peak_working_set_size: usize,
+    working_set_size: usize,
+    quota_peak_paged_pool_usage: usize,
+    quota_paged_pool_usage: usize,
+    quota_peak_non_paged_pool_usage: usize,
+    quota_non_paged_pool_usage: usize,
+    pagefile_usage: usize,
+    peak_pagefile_usage: usize,
+    private_usage: usize,
+}
+
+unsafe extern "system" {
+    fn GetCurrentProcess() -> *mut std::ffi::c_void;
+    fn K32GetProcessMemoryInfo(
+        process: *mut std::ffi::c_void,
+        counters: *mut ProcessMemoryCountersEx,
+        cb: u32,
+    ) -> i32;
+}
+
+fn current_mem_mb() -> (f64, f64) {
+    let mut info = ProcessMemoryCountersEx {
+        cb: std::mem::size_of::<ProcessMemoryCountersEx>() as u32,
+        ..Default::default()
+    };
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut info, info.cb) };
+    assert!(ok != 0);
+    (
+        info.working_set_size as f64 / (1024.0 * 1024.0),
+        info.private_usage as f64 / (1024.0 * 1024.0),
+    )
+}
+
+#[test]
+#[ignore]
+fn bench_memory_footprint_by_scale() {
+    let (base_ws, base_priv) = current_mem_mb();
+    for &count in &[100_000u64, 300_000, 600_000, 1_000_000] {
+        let start = Instant::now();
+        let mut catalog = build_synthetic_catalog(count);
+        let index = catalog.search_index();
+        let ms = start.elapsed().as_millis();
+        let (ws, priv_mb) = current_mem_mb();
+        let hit = index.ranked_ids(&catalog, "bao cao .pdf", 10);
+        assert!(!hit.is_empty());
+        eprintln!(
+            "[MEM SCALE {:>7} items] build={}ms delta_ws={:.1}MB delta_private={:.1}MB (~{:.0} bytes/item)",
+            count,
+            ms,
+            (ws - base_ws).max(0.0),
+            (priv_mb - base_priv).max(0.0),
+            ((priv_mb - base_priv).max(0.0) * 1024.0 * 1024.0) / count as f64
+        );
+        drop(index);
+        drop(catalog);
+    }
+}
