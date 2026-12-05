@@ -98,6 +98,12 @@ static SETTINGS_AT_START: AtomicBool = AtomicBool::new(false);
 const MENU_OPEN: usize = 1;
 const MENU_SETTINGS: usize = 2;
 const MENU_EXIT: usize = 3;
+const ITEM_OPEN: usize = 10;
+const ITEM_REVEAL: usize = 11;
+const ITEM_COPY_PATH: usize = 12;
+const ITEM_ADMIN: usize = 13;
+const ITEM_PIN_QUICK_ACCESS: usize = 14;
+const ITEM_PROPERTIES: usize = 15;
 const CLASS: &str = "GonavoLauncherWindow";
 const UNAVAILABLE: &str = "Dịch vụ Gonavo chưa chạy nên chưa tìm được tệp. Mở Cài đặt từ biểu tượng Gonavo ở khay hệ thống để xem cách bật.";
 const USE_HOST_BACKDROP: u32 = 17;
@@ -396,6 +402,7 @@ struct Ui {
     web_suggestions: RefCell<Vec<String>>,
     web_cache: RefCell<HashMap<String, Vec<String>>>,
     unavailable: Cell<bool>,
+    menu_open: Cell<bool>,
     trace: RefCell<Option<File>>,
 }
 
@@ -524,6 +531,7 @@ fn run_window(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
         web_suggestions: RefCell::new(Vec::new()),
         web_cache: RefCell::new(HashMap::new()),
         unavailable: Cell::new(false),
+        menu_open: Cell::new(false),
         trace: RefCell::new(trace),
     });
     let class = wide(CLASS);
@@ -727,12 +735,17 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
             }
         }
         WM_ACTIVATE => {
-            if w & 0xffff == WA_INACTIVE as usize && ui.trace.borrow().is_none() {
+            if w & 0xffff == WA_INACTIVE as usize
+                && !ui.menu_open.get()
+                && ui.trace.borrow().is_none()
+            {
                 ui.hide();
             }
         }
         WM_MOUSEMOVE => ui.hover(point(l)),
         WM_LBUTTONDOWN => ui.click(point(l)),
+        WM_RBUTTONDOWN => ui.right_press(point(l)),
+        WM_RBUTTONUP => ui.right_click(point(l)),
         WM_MOUSEWHEEL => ui.wheel((w >> 16) as u16 as i16),
         WM_HOTKEY if w == ID_HOTKEY as usize => {
             if matches!(ui.presence.get(), Presence::Open | Presence::Opening(_)) {
@@ -2098,9 +2111,25 @@ impl Ui {
         }
         let control = unsafe { GetKeyState(VK_CONTROL as i32) } < 0
             && unsafe { GetKeyState(VK_MENU as i32) } >= 0;
+        let shift = unsafe { GetKeyState(VK_SHIFT as i32) } < 0;
         match key {
             VK_BACK if control && !composing(self.edit.get()) => self.delete_word(),
             0x31..=0x34 if control => self.set_mode((key - 0x31) as usize),
+            0x43 if control && shift => {
+                if self.highlight_visible() {
+                    self.copy_path(self.selected.get());
+                }
+            }
+            VK_APPS => {
+                if self.highlight_visible() {
+                    self.item_menu(self.selected.get(), None);
+                }
+            }
+            VK_F10 if shift => {
+                if self.highlight_visible() {
+                    self.item_menu(self.selected.get(), None);
+                }
+            }
             VK_DOWN => self.vertical(true),
             VK_UP => self.vertical(false),
             VK_LEFT | VK_RIGHT if self.in_grid() && self.items_query.borrow().is_empty() => {
@@ -2108,7 +2137,9 @@ impl Ui {
             }
             VK_RETURN => {
                 if self.highlight_visible() {
-                    if control {
+                    if control && shift {
+                        self.run_as_admin(self.selected.get());
+                    } else if control {
                         self.reveal_in_explorer(self.selected.get());
                     } else {
                         self.open(self.selected.get());
@@ -2183,6 +2214,186 @@ impl Ui {
         };
         if reveal_target(self.hwnd.get(), &path) {
             self.hide();
+        }
+    }
+
+    fn copy_path(&self, index: usize) {
+        if self.searching.get() {
+            return;
+        }
+        let Some(item) = self.item_at(index) else {
+            return;
+        };
+        let text = match item.kind {
+            Kind::Calc | Kind::Web => Some(item.target.to_string_lossy().into_owned()),
+            _ => launcher::file_location(&item).map(|path| path.to_string_lossy().into_owned()),
+        };
+        if let Some(text) = text
+            && copy_to_clipboard(self.hwnd.get(), &text)
+        {
+            self.hide();
+        }
+    }
+
+    fn run_as_admin(&self, index: usize) {
+        if self.searching.get() {
+            return;
+        }
+        let Some(item) = self.item_at(index) else {
+            return;
+        };
+        let Some(path) = launcher::file_location(&item) else {
+            return;
+        };
+        if can_run_as_admin(&item, Some(&path)) && shell_verb(&path, "runas", false) {
+            self.hide();
+        }
+    }
+
+    fn pin_to_quick_access(&self, index: usize) {
+        if self.searching.get() {
+            return;
+        }
+        let Some(item) = self.item_at(index) else {
+            return;
+        };
+        let Some(path) = launcher::file_location(&item) else {
+            return;
+        };
+        if path.is_dir() && shell_verb(&path, "pintohome", true) {
+            self.hide();
+        }
+    }
+
+    fn open_properties(&self, index: usize) {
+        if self.searching.get() {
+            return;
+        }
+        let Some(item) = self.item_at(index) else {
+            return;
+        };
+        let Some(path) = launcher::file_location(&item) else {
+            return;
+        };
+        if shell_verb(&path, "properties", true) {
+            self.hide();
+        }
+    }
+
+    fn right_press(&self, position: (i32, i32)) {
+        if let Some(index) = self.row_at(position)
+            && self.item_at(index).is_some()
+        {
+            self.pointing.set(true);
+            self.select(index);
+            self.render();
+        }
+    }
+
+    fn right_click(&self, position: (i32, i32)) {
+        let Some(index) = self.row_at(position) else {
+            return;
+        };
+        if self.item_at(index).is_none() {
+            return;
+        }
+        self.pointing.set(true);
+        self.select(index);
+        let mut cursor = POINT::default();
+        unsafe { GetCursorPos(&mut cursor) };
+        self.item_menu(index, Some((cursor.x, cursor.y)));
+    }
+
+    fn menu_anchor(&self, index: usize) -> (i32, i32) {
+        let mut anchor = POINT {
+            x: self.px(WIDTH / 2.0),
+            y: self.px(self.list_top() + ROW),
+        };
+        if let Some((_, area)) = self.slot(index) {
+            anchor.x = self.px((area.left + 120.0).min(area.right - 20.0));
+            anchor.y = self.px(self.list_top() + area.bottom - self.scroll_now.get() - 8.0);
+        }
+        unsafe { ClientToScreen(self.hwnd.get(), &mut anchor) };
+        (anchor.x, anchor.y)
+    }
+
+    fn item_menu(&self, index: usize, at: Option<(i32, i32)>) {
+        if self.searching.get() {
+            return;
+        }
+        let Some(item) = self.item_at(index) else {
+            return;
+        };
+        let hwnd = self.hwnd.get();
+        let menu = unsafe { CreatePopupMenu() };
+        if menu.is_null() {
+            return;
+        }
+        let location = launcher::file_location(&item);
+        let open_label = match item.kind {
+            Kind::Calc => wide("Sao chép kết quả\tEnter"),
+            Kind::Web => wide("Mở trong trình duyệt\tEnter"),
+            _ => wide("Mở\tEnter"),
+        };
+        let reveal_label = wide("Mở vị trí tệp\tCtrl+Enter");
+        let copy_label = if item.kind == Kind::Web {
+            wide("Sao chép địa chỉ web\tCtrl+Shift+C")
+        } else {
+            wide("Sao chép đường dẫn\tCtrl+Shift+C")
+        };
+        let admin_label = wide("Chạy bằng quyền quản trị\tCtrl+Shift+Enter");
+        let pin_label = wide("Ghim vào Truy cập nhanh");
+        let props_label = wide("Thuộc tính");
+        let (x, y) = at.unwrap_or_else(|| self.menu_anchor(index));
+        self.menu_open.set(true);
+        let chosen = unsafe {
+            AppendMenuW(menu, MF_STRING, ITEM_OPEN, open_label.as_ptr());
+            SetMenuDefaultItem(menu, ITEM_OPEN as u32, 0);
+            if location.is_some() {
+                AppendMenuW(menu, MF_STRING, ITEM_REVEAL, reveal_label.as_ptr());
+            }
+            if location.is_some() || item.kind == Kind::Web {
+                AppendMenuW(menu, MF_STRING, ITEM_COPY_PATH, copy_label.as_ptr());
+            }
+            if can_run_as_admin(&item, location.as_deref()) {
+                AppendMenuW(menu, MF_STRING, ITEM_ADMIN, admin_label.as_ptr());
+            }
+            if location.as_deref().is_some_and(|path| path.is_dir()) {
+                AppendMenuW(menu, MF_STRING, ITEM_PIN_QUICK_ACCESS, pin_label.as_ptr());
+            }
+            if location.is_some() {
+                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+                AppendMenuW(menu, MF_STRING, ITEM_PROPERTIES, props_label.as_ptr());
+            }
+            SetForegroundWindow(hwnd);
+            let chosen = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                x,
+                y,
+                0,
+                hwnd,
+                null(),
+            );
+            PostMessageW(hwnd, WM_NULL, 0, 0);
+            DestroyMenu(menu);
+            chosen as usize
+        };
+        self.menu_open.set(false);
+        match chosen {
+            ITEM_OPEN => self.open(index),
+            ITEM_REVEAL => self.reveal_in_explorer(index),
+            ITEM_COPY_PATH => self.copy_path(index),
+            ITEM_ADMIN => self.run_as_admin(index),
+            ITEM_PIN_QUICK_ACCESS => self.pin_to_quick_access(index),
+            ITEM_PROPERTIES => self.open_properties(index),
+            _ => {
+                if unsafe { GetForegroundWindow() } != hwnd && self.trace.borrow().is_none() {
+                    self.hide();
+                } else {
+                    unsafe { SetFocus(self.edit.get()) };
+                }
+            }
         }
     }
 
@@ -3595,6 +3806,47 @@ fn copy_to_clipboard(hwnd: HWND, text: &str) -> bool {
     }
 }
 
+fn can_run_as_admin(item: &Candidate, location: Option<&Path>) -> bool {
+    let Some(path) = location else {
+        return false;
+    };
+    if !path.is_file() {
+        return false;
+    }
+    if item.kind == Kind::Application {
+        return true;
+    }
+    item.kind == Kind::File
+        && path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "exe" | "bat" | "cmd" | "msi" | "msc" | "com"
+                )
+            })
+}
+
+fn shell_verb(path: &Path, verb: &str, invoke_id_list: bool) -> bool {
+    let verb = wide(verb);
+    let target: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: if invoke_id_list {
+            SEE_MASK_INVOKEIDLIST
+        } else {
+            0
+        },
+        hwnd: null_mut(),
+        lpVerb: verb.as_ptr(),
+        lpFile: target.as_ptr(),
+        nShow: SW_SHOWNORMAL,
+        ..Default::default()
+    };
+    (unsafe { ShellExecuteExW(&mut info) }) != 0
+}
+
 fn reveal_target(hwnd: HWND, target: &Path) -> bool {
     let raw: Vec<u16> = target.as_os_str().encode_wide().chain([0]).collect();
     if raw.len() <= 1 {
@@ -3761,5 +4013,30 @@ mod tests {
         assert!(super::direct_path_candidate(&format!("\"{raw}\"")).is_some());
         assert!(super::direct_path_candidate("relative\\path").is_none());
         assert!(super::direct_path_candidate(r"Z:\definitely_missing_gonavo_path").is_none());
+    }
+
+    #[test]
+    fn allows_admin_elevation_only_for_executable_files_and_desktop_apps() {
+        let exe = std::env::current_exe().unwrap();
+        let dir = std::env::temp_dir();
+        let file_exe = crate::launcher::Candidate {
+            name: "tool.exe".to_owned(),
+            detail: String::new(),
+            kind: crate::launcher::Kind::File,
+            target: exe.clone().into_os_string(),
+            shell_item: None,
+            keywords: "",
+        };
+        let folder = crate::launcher::Candidate {
+            name: "temp".to_owned(),
+            detail: String::new(),
+            kind: crate::launcher::Kind::Directory,
+            target: dir.clone().into_os_string(),
+            shell_item: None,
+            keywords: "",
+        };
+        assert!(super::can_run_as_admin(&file_exe, Some(&exe)));
+        assert!(!super::can_run_as_admin(&folder, Some(&dir)));
+        assert!(!super::can_run_as_admin(&file_exe, None));
     }
 }
