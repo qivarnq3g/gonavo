@@ -1611,47 +1611,41 @@ fn open_url(url: &str) {
 }
 
 fn choose_appearance(hwnd: HWND) {
-    let Some((anchor, current, active, scale)) = with(|window| {
+    let Some((anchor, current, active, scale, dark)) = with(|window| {
         (
             window.popup_anchor(Hit::Appearance),
             window.settings.glass_style,
             window.lang(),
             unsafe { GetDpiForWindow(window.hwnd) } as f32 / 96.0,
+            window.dark,
         )
     }) else {
         return;
     };
     let Some(anchor) = anchor else { return };
-    let menu = unsafe { CreatePopupMenu() };
-    if menu.is_null() {
-        return;
-    }
-    for (index, option) in ALL_GLASS_STYLES.iter().enumerate() {
-        let flags = if *option == current {
-            MF_CHECKED
-        } else {
-            MF_UNCHECKED
-        };
-        let label = option.label(active);
-        unsafe { AppendMenuW(menu, MF_STRING | flags, index + 1, wide(label).as_ptr()) };
-    }
+    let entries: Vec<crate::menu::Entry> = ALL_GLASS_STYLES
+        .iter()
+        .enumerate()
+        .map(|(index, option)| {
+            crate::menu::Entry::checked_item(index + 1, option.label(active), *option == current)
+        })
+        .collect();
     let mut point = POINT {
         x: (anchor.right * scale) as i32,
         y: (anchor.bottom * scale) as i32,
     };
     unsafe { ClientToScreen(hwnd, &mut point) };
-    let chosen = unsafe {
-        TrackPopupMenuEx(
-            menu,
-            TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_TOPALIGN | TPM_NONOTIFY,
-            point.x,
-            point.y,
-            hwnd,
-            null(),
-        )
-    };
-    unsafe { DestroyMenu(menu) };
-    let Some(&picked) = (chosen as usize)
+    let chosen = crate::menu::show(
+        hwnd,
+        entries,
+        crate::menu::Options {
+            x: point.x,
+            y: point.y + 4,
+            right_align: true,
+            dark: Some(dark),
+        },
+    );
+    let Some(&picked) = chosen
         .checked_sub(1)
         .and_then(|index| ALL_GLASS_STYLES.get(index))
     else {
@@ -1673,47 +1667,42 @@ fn choose_appearance(hwnd: HWND) {
 }
 
 fn choose_language(hwnd: HWND) {
-    let Some((anchor, current, active, scale)) = with(|window| {
+    let Some((anchor, current, active, scale, dark)) = with(|window| {
         (
             window.popup_anchor(Hit::Language),
             window.settings.language,
             window.lang(),
             unsafe { GetDpiForWindow(window.hwnd) } as f32 / 96.0,
+            window.dark,
         )
     }) else {
         return;
     };
     let Some(anchor) = anchor else { return };
-    let menu = unsafe { CreatePopupMenu() };
-    if menu.is_null() {
-        return;
-    }
-    for (index, option) in ALL_SETTINGS.iter().enumerate() {
-        let flags = if *option == current {
-            MF_CHECKED
-        } else {
-            MF_UNCHECKED
-        };
-        let label = option.menu_label(active);
-        unsafe { AppendMenuW(menu, MF_STRING | flags, index + 1, wide(&label).as_ptr()) };
-    }
+    let entries: Vec<crate::menu::Entry> = ALL_SETTINGS
+        .iter()
+        .enumerate()
+        .map(|(index, option)| {
+            let label = option.menu_label(active);
+            crate::menu::Entry::checked_item(index + 1, &label, *option == current)
+        })
+        .collect();
     let mut point = POINT {
         x: (anchor.right * scale) as i32,
         y: (anchor.bottom * scale) as i32,
     };
     unsafe { ClientToScreen(hwnd, &mut point) };
-    let chosen = unsafe {
-        TrackPopupMenuEx(
-            menu,
-            TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_TOPALIGN | TPM_NONOTIFY,
-            point.x,
-            point.y,
-            hwnd,
-            null(),
-        )
-    };
-    unsafe { DestroyMenu(menu) };
-    let Some(&picked) = (chosen as usize)
+    let chosen = crate::menu::show(
+        hwnd,
+        entries,
+        crate::menu::Options {
+            x: point.x,
+            y: point.y + 4,
+            right_align: true,
+            dark: Some(dark),
+        },
+    );
+    let Some(&picked) = chosen
         .checked_sub(1)
         .and_then(|index| ALL_SETTINGS.get(index))
     else {
@@ -1736,52 +1725,42 @@ fn choose_language(hwnd: HWND) {
 }
 
 fn choose_hotkey(hwnd: HWND) {
-    let Some((anchor, current, scale)) = with(|window| {
+    let Some((anchor, current, scale, dark)) = with(|window| {
         (
             window.popup_anchor(Hit::Hotkey),
             window.settings.hotkey.clone(),
             unsafe { GetDpiForWindow(window.hwnd) } as f32 / 96.0,
+            window.dark,
         )
     }) else {
         return;
     };
     let Some(anchor) = anchor else { return };
-    let menu = unsafe { CreatePopupMenu() };
-    if menu.is_null() {
-        return;
-    }
     let mut options: Vec<String> = HOTKEYS.iter().map(|label| label.to_string()).collect();
     if !options.contains(&current) {
         options.push(current.clone());
     }
-    for (index, label) in options.iter().enumerate() {
-        let flags = if *label == current {
-            MF_CHECKED
-        } else {
-            MF_UNCHECKED
-        };
-        unsafe { AppendMenuW(menu, MF_STRING | flags, index + 1, wide(label).as_ptr()) };
-    }
+    let entries: Vec<crate::menu::Entry> = options
+        .iter()
+        .enumerate()
+        .map(|(index, label)| crate::menu::Entry::checked_item(index + 1, label, *label == current))
+        .collect();
     let mut point = POINT {
         x: (anchor.right * scale) as i32,
         y: (anchor.bottom * scale) as i32,
     };
     unsafe { ClientToScreen(hwnd, &mut point) };
-    let chosen = unsafe {
-        TrackPopupMenuEx(
-            menu,
-            TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_TOPALIGN | TPM_NONOTIFY,
-            point.x,
-            point.y,
-            hwnd,
-            null(),
-        )
-    };
-    unsafe { DestroyMenu(menu) };
-    let Some(label) = (chosen as usize)
-        .checked_sub(1)
-        .and_then(|index| options.get(index))
-    else {
+    let chosen = crate::menu::show(
+        hwnd,
+        entries,
+        crate::menu::Options {
+            x: point.x,
+            y: point.y + 4,
+            right_align: true,
+            dark: Some(dark),
+        },
+    );
+    let Some(label) = chosen.checked_sub(1).and_then(|index| options.get(index)) else {
         return;
     };
     if *label == current || crate::launcher::Hotkey::parse(label).is_none() {

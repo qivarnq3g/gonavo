@@ -5,7 +5,7 @@ use windows::Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat};
 use windows::Graphics::Effects::{
     IGraphicsEffect, IGraphicsEffect_Impl, IGraphicsEffectSource, IGraphicsEffectSource_Impl,
 };
-use windows::System::DispatcherQueueController;
+use windows::System::{DispatcherQueue, DispatcherQueueController};
 use windows::UI::Color;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
@@ -66,7 +66,7 @@ struct Layer {
 }
 
 pub struct Scene {
-    _queue: DispatcherQueueController,
+    _queue: Option<DispatcherQueueController>,
     compositor: Compositor,
     _target: DesktopWindowTarget,
     graphics: CompositionGraphicsDevice,
@@ -81,13 +81,17 @@ pub struct Scene {
 
 impl Scene {
     pub fn new(hwnd: HWND, width: i32, height: i32, layers: usize) -> Result<Self> {
-        let queue = unsafe {
-            CreateDispatcherQueueController(DispatcherQueueOptions {
-                dwSize: size_of::<DispatcherQueueOptions>() as u32,
-                threadType: DQTYPE_THREAD_CURRENT,
-                apartmentType: DQTAT_COM_STA,
-            })
-        }?;
+        let queue = if DispatcherQueue::GetForCurrentThread().is_ok() {
+            None
+        } else {
+            Some(unsafe {
+                CreateDispatcherQueueController(DispatcherQueueOptions {
+                    dwSize: size_of::<DispatcherQueueOptions>() as u32,
+                    threadType: DQTYPE_THREAD_CURRENT,
+                    apartmentType: DQTAT_COM_STA,
+                })
+            }?)
+        };
         let compositor = Compositor::new()?;
         let target = unsafe {
             compositor

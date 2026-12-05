@@ -1258,48 +1258,34 @@ impl Ui {
 
     fn tray_menu(&self) {
         let hwnd = self.hwnd.get();
-        let menu = unsafe { CreatePopupMenu() };
-        if menu.is_null() {
-            return;
-        }
         let lang = self.lang.get();
         let text = strings(lang);
-        let open = wide(&format!(
-            "{}\t{}",
-            text.tray_open,
-            self.hotkey.borrow().label
-        ));
-        let settings = wide(text.tray_settings);
-        let exit = wide(text.tray_exit);
         let update_release = self.available_update.borrow().clone();
-        let update_label = update_release
-            .as_ref()
-            .map(|release| wide(&format_tray_update(lang, &release.version)));
+        let mut entries = vec![crate::menu::Entry::item(
+            MENU_OPEN,
+            &format!("{}\t{}", text.tray_open, self.hotkey.borrow().label),
+        )];
+        if let Some(release) = &update_release {
+            entries.push(crate::menu::Entry::item(
+                MENU_UPDATE,
+                &format_tray_update(lang, &release.version),
+            ));
+        }
+        entries.push(crate::menu::Entry::item(MENU_SETTINGS, text.tray_settings));
+        entries.push(crate::menu::Entry::separator());
+        entries.push(crate::menu::Entry::item(MENU_EXIT, text.tray_exit));
         let mut cursor = POINT::default();
-        let chosen = unsafe {
-            AppendMenuW(menu, MF_STRING, MENU_OPEN, open.as_ptr());
-            if let Some(label) = &update_label {
-                AppendMenuW(menu, MF_STRING, MENU_UPDATE, label.as_ptr());
-            }
-            AppendMenuW(menu, MF_STRING, MENU_SETTINGS, settings.as_ptr());
-            AppendMenuW(menu, MF_SEPARATOR, 0, null());
-            AppendMenuW(menu, MF_STRING, MENU_EXIT, exit.as_ptr());
-            SetMenuDefaultItem(menu, MENU_OPEN as u32, 0);
-            GetCursorPos(&mut cursor);
-            SetForegroundWindow(hwnd);
-            let chosen = TrackPopupMenu(
-                menu,
-                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-                cursor.x,
-                cursor.y,
-                0,
-                hwnd,
-                null(),
-            );
-            PostMessageW(hwnd, WM_NULL, 0, 0);
-            DestroyMenu(menu);
-            chosen as usize
-        };
+        unsafe { GetCursorPos(&mut cursor) };
+        let chosen = crate::menu::show(
+            hwnd,
+            entries,
+            crate::menu::Options {
+                x: cursor.x,
+                y: cursor.y,
+                right_align: false,
+                dark: None,
+            },
+        );
         match chosen {
             MENU_OPEN => self.show(true),
             MENU_UPDATE => settings_window::open_updates(hwnd, update_release),
@@ -2526,61 +2512,53 @@ impl Ui {
             return;
         };
         let hwnd = self.hwnd.get();
-        let menu = unsafe { CreatePopupMenu() };
-        if menu.is_null() {
-            return;
-        }
         let location = launcher::file_location(&item);
         let text = strings(self.lang.get());
         let open_label = match item.kind {
-            Kind::Calc => wide(text.menu_copy_result),
-            Kind::Web => wide(text.menu_open_browser),
-            _ => wide(text.menu_open),
+            Kind::Calc => text.menu_copy_result,
+            Kind::Web => text.menu_open_browser,
+            _ => text.menu_open,
         };
-        let reveal_label = wide(text.menu_reveal);
         let copy_label = if item.kind == Kind::Web {
-            wide(text.menu_copy_url)
+            text.menu_copy_url
         } else {
-            wide(text.menu_copy_path)
+            text.menu_copy_path
         };
-        let admin_label = wide(text.menu_run_admin);
-        let pin_label = wide(text.menu_pin_quick);
-        let props_label = wide(text.menu_properties);
+        let mut entries = vec![crate::menu::Entry::item(ITEM_OPEN, open_label)];
+        if location.is_some() {
+            entries.push(crate::menu::Entry::item(ITEM_REVEAL, text.menu_reveal));
+        }
+        if location.is_some() || item.kind == Kind::Web {
+            entries.push(crate::menu::Entry::item(ITEM_COPY_PATH, copy_label));
+        }
+        if can_run_as_admin(&item, location.as_deref()) {
+            entries.push(crate::menu::Entry::item(ITEM_ADMIN, text.menu_run_admin));
+        }
+        if location.as_deref().is_some_and(|path| path.is_dir()) {
+            entries.push(crate::menu::Entry::item(
+                ITEM_PIN_QUICK_ACCESS,
+                text.menu_pin_quick,
+            ));
+        }
+        if location.is_some() {
+            entries.push(crate::menu::Entry::separator());
+            entries.push(crate::menu::Entry::item(
+                ITEM_PROPERTIES,
+                text.menu_properties,
+            ));
+        }
         let (x, y) = at.unwrap_or_else(|| self.menu_anchor(index));
         self.menu_open.set(true);
-        let chosen = unsafe {
-            AppendMenuW(menu, MF_STRING, ITEM_OPEN, open_label.as_ptr());
-            SetMenuDefaultItem(menu, ITEM_OPEN as u32, 0);
-            if location.is_some() {
-                AppendMenuW(menu, MF_STRING, ITEM_REVEAL, reveal_label.as_ptr());
-            }
-            if location.is_some() || item.kind == Kind::Web {
-                AppendMenuW(menu, MF_STRING, ITEM_COPY_PATH, copy_label.as_ptr());
-            }
-            if can_run_as_admin(&item, location.as_deref()) {
-                AppendMenuW(menu, MF_STRING, ITEM_ADMIN, admin_label.as_ptr());
-            }
-            if location.as_deref().is_some_and(|path| path.is_dir()) {
-                AppendMenuW(menu, MF_STRING, ITEM_PIN_QUICK_ACCESS, pin_label.as_ptr());
-            }
-            if location.is_some() {
-                AppendMenuW(menu, MF_SEPARATOR, 0, null());
-                AppendMenuW(menu, MF_STRING, ITEM_PROPERTIES, props_label.as_ptr());
-            }
-            SetForegroundWindow(hwnd);
-            let chosen = TrackPopupMenu(
-                menu,
-                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+        let chosen = crate::menu::show(
+            hwnd,
+            entries,
+            crate::menu::Options {
                 x,
                 y,
-                0,
-                hwnd,
-                null(),
-            );
-            PostMessageW(hwnd, WM_NULL, 0, 0);
-            DestroyMenu(menu);
-            chosen as usize
-        };
+                right_align: false,
+                dark: None,
+            },
+        );
         self.menu_open.set(false);
         match chosen {
             ITEM_OPEN => self.open(index),

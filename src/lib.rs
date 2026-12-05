@@ -10,6 +10,7 @@ pub mod icons;
 pub mod launcher;
 pub mod launcher_window;
 pub mod logo;
+pub mod menu;
 pub mod ntfs;
 pub mod pipe;
 pub mod service;
