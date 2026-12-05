@@ -118,14 +118,40 @@ pub fn serve(log: bool) -> io::Result<()> {
                     visible_response(
                         &mut root,
                         catalog,
-                        index,
+                        &index.ranked_ids(catalog, query, RESULT_LIMIT * 6),
                         &format!("{}\\", drive.name()),
-                        query,
                         deadline,
                         trace.is_some(),
                         &mut access_time,
                         &mut response,
                     );
+                }
+            }
+            if response.is_empty() && Instant::now() < deadline {
+                for drive in drives.iter() {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    let Some((catalog, index)) = drive.state.as_ref() else {
+                        continue;
+                    };
+                    let slots = index.fuzzy_ids(catalog, query, RESULT_LIMIT * 4);
+                    if slots.is_empty() {
+                        continue;
+                    }
+                    let _identity = endpoint.impersonate(pipe)?;
+                    if let Ok(mut root) = Root::open(&drive.volume.key) {
+                        visible_response(
+                            &mut root,
+                            catalog,
+                            &slots,
+                            &format!("{}\\", drive.name()),
+                            deadline,
+                            trace.is_some(),
+                            &mut access_time,
+                            &mut response,
+                        );
+                    }
                 }
             }
             let searched = start.elapsed();
@@ -185,16 +211,15 @@ fn build(volume: &Volume) -> io::Result<(Catalog, SearchIndex)> {
 fn visible_response(
     root: &mut Root,
     catalog: &Catalog,
-    index: &SearchIndex,
+    slots: &[crate::catalog::Slot],
     prefix: &str,
-    query: &str,
     deadline: Instant,
     measure_access: bool,
     access_time: &mut Duration,
     response: &mut Vec<u8>,
 ) {
     let mut returned = 0;
-    for slot in index.ranked_ids(catalog, query, RESULT_LIMIT * 6) {
+    for &slot in slots {
         if Instant::now() >= deadline {
             break;
         }
@@ -226,42 +251,6 @@ fn visible_response(
         returned += 1;
         if returned == RESULT_LIMIT {
             break;
-        }
-    }
-    if returned == 0 && Instant::now() < deadline {
-        for slot in index.fuzzy_ids(catalog, query, RESULT_LIMIT * 4) {
-            if Instant::now() >= deadline {
-                break;
-            }
-            let Some(components) = catalog.path_components(slot) else {
-                continue;
-            };
-            let start = measure_access.then(Instant::now);
-            let visible = root.visible(&components);
-            if let Some(start) = start {
-                *access_time += start.elapsed();
-            }
-            if !visible {
-                continue;
-            }
-            let mut path: Vec<u16> = prefix.encode_utf16().collect();
-            for (position, component) in components.iter().enumerate() {
-                if position > 0 {
-                    path.push(u16::from(b'\\'));
-                }
-                path.extend_from_slice(&component.name);
-            }
-            if response.len() + 4 + path.len() * 2 > RESPONSE_LIMIT {
-                break;
-            }
-            response.extend_from_slice(&(path.len() as u32).to_le_bytes());
-            for unit in path {
-                response.extend_from_slice(&unit.to_le_bytes());
-            }
-            returned += 1;
-            if returned == RESULT_LIMIT {
-                break;
-            }
         }
     }
 }

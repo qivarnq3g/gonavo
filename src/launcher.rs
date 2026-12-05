@@ -331,6 +331,20 @@ fn word_starts_with(folded: &str, needle: &str) -> bool {
     false
 }
 
+fn compact_alnum(folded: &str) -> String {
+    folded.chars().filter(|ch| ch.is_alphanumeric()).collect()
+}
+
+fn action_keyword_exact_or_prefix(keywords: &str, needle: &str) -> bool {
+    if keywords.is_empty() || needle.len() < 2 {
+        return false;
+    }
+    let folded = fold(keywords);
+    folded
+        .split_whitespace()
+        .any(|word| word == needle || (needle.len() >= 3 && word.starts_with(needle)))
+}
+
 pub fn ranked<'a>(query: &str, items: impl IntoIterator<Item = &'a Candidate>) -> Vec<Candidate> {
     ranked_with(query, items, &Learned::default(), &Usage::default())
 }
@@ -351,8 +365,9 @@ pub fn ranked_with<'a>(
         .filter(|word| !word.is_empty())
         .map(str::as_bytes)
         .collect();
-    let allow_fuzzy = tokens.iter().map(|token| token.len()).sum::<usize>() >= 2;
     let is_single_word = !normalized.is_empty() && !normalized.contains(char::is_whitespace);
+    let allow_fuzzy = is_single_word && tokens.len() == 1 && tokens[0].len() >= 2;
+    let normalized_alnum = compact_alnum(&normalized);
     let mut matches: Vec<_> = items
         .into_iter()
         .filter_map(|item| {
@@ -384,11 +399,20 @@ pub fn ranked_with<'a>(
                 (1u8, 0i32)
             } else if name == normalized {
                 (0, 0)
+            } else if item.kind == Kind::Action
+                && !normalized_alnum.is_empty()
+                && compact_alnum(&name) == normalized_alnum
+            {
+                (0, 0)
             } else if item.kind == Kind::File && name_stem(&name) == normalized {
                 (0, 0)
             } else if !app_initials.is_empty() && app_initials == normalized {
                 (1, 0)
             } else if name.starts_with(&normalized) {
+                (1, 0)
+            } else if item.kind == Kind::Action
+                && action_keyword_exact_or_prefix(item.keywords, &normalized)
+            {
                 (1, 0)
             } else if !app_initials.is_empty() && app_initials.starts_with(&normalized) {
                 (2, 0)
@@ -485,13 +509,26 @@ pub fn ranked_with<'a>(
     let has_clean = matches
         .iter()
         .any(|(learned_tier, _, _, noise, _, _, _, _, _, _, _)| *learned_tier < 2 || *noise < 2);
+    let strong_non_fuzzy = matches
+        .iter()
+        .filter(|(learned_tier, _, _, noise, quality, _, _, _, _, _, _)| {
+            *learned_tier < 2 || (*noise < 2 && *quality <= 4)
+        })
+        .count();
+    let drop_weak_fuzzy = strong_non_fuzzy >= 2;
     let mut seen = HashSet::new();
     let mut name_counts: std::collections::HashMap<(Kind, String), usize> =
         std::collections::HashMap::new();
     matches
         .into_iter()
-        .filter(|(learned_tier, _, _, noise, _, _, _, _, _, _, _)| {
-            !has_clean || *learned_tier < 2 || *noise < 2
+        .filter(|(learned_tier, _, _, noise, quality, _, _, _, _, _, _)| {
+            if has_clean && *learned_tier == 2 && *noise >= 2 {
+                return false;
+            }
+            if drop_weak_fuzzy && *learned_tier == 2 && *quality >= 6 {
+                return false;
+            }
+            true
         })
         .filter_map(|(_, _, _, _, _, _, _, _, _, folded_name, item)| {
             if !seen.insert(&item.target) {
@@ -640,5 +677,28 @@ mod tests {
         let explicit = ranked("appcrash", [&crash, &exe]);
         assert_eq!(explicit.len(), 1);
         assert_eq!(explicit[0].target, crash.target);
+    }
+
+    #[test]
+    fn prioritizes_hyphenated_actions_and_suppresses_weak_fuzzy_noise() {
+        let wifi = Candidate {
+            name: "Wi-Fi".to_owned(),
+            detail: "Hành động".to_owned(),
+            kind: Kind::Action,
+            target: OsString::from("action:wifi"),
+            shell_item: None,
+            keywords: "wifi mang internet wireless",
+        };
+        let wifi_svg = item("wifi.svg", Kind::File, r"D:\Assets\wifi.svg");
+        let firewall = item("System Firewall Control", Kind::Application, "fw-app");
+        let results = ranked("wifi", [&wifi_svg, &firewall, &wifi]);
+        assert_eq!(results[0].target, wifi.target);
+        assert!(!results.iter().any(|item| item.target == firewall.target));
+
+        let report_a = item("Báo cáo tuần 1.docx", Kind::File, r"D:\Docs\bc1.docx");
+        let report_b = item("Báo cáo tuần 2.docx", Kind::File, r"D:\Docs\bc2.docx");
+        let unrelated_app = item("Browser Studio Alpha", Kind::Application, "bsa-app");
+        let multi = ranked("bao cao", [&unrelated_app, &report_a, &report_b]);
+        assert!(!multi.iter().any(|item| item.target == unrelated_app.target));
     }
 }

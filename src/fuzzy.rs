@@ -58,6 +58,10 @@ pub fn score(needle: &[u8], hay: &[u8]) -> Option<i32> {
     } else {
         score_greedy(needle, hay)
     };
+    let min_raw = (needle.len() as i32) * 14;
+    if needle.len() >= 3 && raw < min_raw {
+        return None;
+    }
     Some(raw - (hay.len() as i32) / 4)
 }
 

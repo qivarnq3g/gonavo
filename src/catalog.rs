@@ -1044,15 +1044,36 @@ impl SearchIndex {
             }
         };
 
-        let mut scan = Scan {
-            index: self,
-            finder,
-            position: 0,
-            row: 0,
-        };
-        for (name_bytes, slot) in &mut scan {
-            if !catalog.is_dirty(slot as usize) {
-                consider(name_bytes, slot);
+        if pattern.len() == 1 && parsed.extensions.is_empty() {
+            let lead = pattern.as_bytes()[0];
+            let start_row = self.first_row_ge(lead);
+            for row in start_row..self.ends.len() {
+                let start = if row == 0 {
+                    0
+                } else {
+                    self.ends[row - 1] as usize + 1
+                };
+                let end = self.ends[row] as usize;
+                let name_bytes = &self.names[start..end];
+                if name_bytes.first().copied() != Some(lead) {
+                    break;
+                }
+                let slot = self.slots[row];
+                if !catalog.is_dirty(slot as usize) {
+                    consider(name_bytes, slot);
+                }
+            }
+        } else {
+            let mut scan = Scan {
+                index: self,
+                finder,
+                position: 0,
+                row: 0,
+            };
+            for (name_bytes, slot) in &mut scan {
+                if !catalog.is_dirty(slot as usize) {
+                    consider(name_bytes, slot);
+                }
             }
         }
         let delta_finder = Finder::new(pattern.as_bytes());
@@ -1080,6 +1101,27 @@ impl SearchIndex {
             .collect()
     }
 
+    fn first_row_ge(&self, lead: u8) -> usize {
+        let mut lo = 0usize;
+        let mut hi = self.ends.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let start = if mid == 0 {
+                0
+            } else {
+                self.ends[mid - 1] as usize + 1
+            };
+            let end = self.ends[mid] as usize;
+            let first = self.names[start..end].first().copied().unwrap_or(0);
+            if first < lead {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
     pub fn fuzzy_ids(&self, catalog: &Catalog, query: &str, limit: usize) -> Vec<Slot> {
         let query = Query::parse(query);
         let tokens: Vec<&[u8]> = query
@@ -1088,10 +1130,7 @@ impl SearchIndex {
             .filter(|token| !token.is_empty())
             .map(str::as_bytes)
             .collect();
-        if tokens.is_empty()
-            || limit == 0
-            || tokens.iter().map(|token| token.len()).sum::<usize>() < 2
-        {
+        if tokens.len() != 1 || limit == 0 || tokens[0].len() < 2 {
             return Vec::new();
         }
         let first = tokens[0][0];
@@ -1556,5 +1595,21 @@ mod tests {
             .filter_map(|slot| catalog.path("D:\\", slot))
             .collect();
         assert_eq!(top[0], PathBuf::from(r"D:\release\my-tool.exe"));
+    }
+
+    #[test]
+    fn single_char_ranked_ids_uses_prefix_and_multiword_skips_fuzzy() {
+        let mut catalog = Catalog::new(1, 0);
+        catalog.insert(record(20, 5, false, "alpha.txt", 0));
+        catalog.insert(record(21, 5, false, "beta.txt", 0));
+        catalog.insert(record(22, 5, false, "catalog.txt", 0));
+        let index = catalog.search_index();
+        let single: Vec<PathBuf> = index
+            .ranked_ids(&catalog, "a", 5)
+            .into_iter()
+            .filter_map(|slot| catalog.path("D:\\", slot))
+            .collect();
+        assert_eq!(single, [PathBuf::from(r"D:\alpha.txt")]);
+        assert!(index.fuzzy_ids(&catalog, "bao cao", 5).is_empty());
     }
 }
