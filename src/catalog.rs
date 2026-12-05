@@ -1,9 +1,9 @@
 use memchr::memmem::Finder;
-use std::collections::HashMap;
+use std::collections::{BinaryHeap, HashMap};
 use std::ffi::OsString;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::os::windows::ffi::OsStringExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 const MAGIC: &[u8; 8] = b"GONAVO02";
@@ -79,6 +79,144 @@ pub fn fold(text: &str) -> String {
         .flat_map(char::to_lowercase)
         .map(|ch| if ch == 'đ' { 'd' } else { ch })
         .collect()
+}
+
+pub fn name_stem(folded: &str) -> &str {
+    match folded.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && ext.len() <= 10 => stem,
+        _ => folded,
+    }
+}
+
+pub fn has_hash_suffix(folded: &str) -> bool {
+    let stem = name_stem(folded);
+    let Some((_, tail)) = stem.rsplit_once('-') else {
+        return false;
+    };
+    tail.len() >= 12
+        && tail.len() <= 32
+        && tail.bytes().all(|b| b.is_ascii_hexdigit())
+        && tail.bytes().any(|b| b.is_ascii_digit())
+        && tail.bytes().any(|b| matches!(b, b'a'..=b'f'))
+}
+
+pub fn segment_noise(folded: &str) -> u8 {
+    match folded {
+        "winsxs"
+        | "reportarchive"
+        | "reportqueue"
+        | "crashdumps"
+        | "prefetch"
+        | "softwaredistribution"
+        | "servicing"
+        | "catroot"
+        | "catroot2"
+        | "driverstore"
+        | "cryptneturlcache"
+        | "inetcache"
+        | "webcache"
+        | "package cache"
+        | "$recycle.bin"
+        | "system volume information"
+        | "temp"
+        | "tmp"
+        | ".fingerprint"
+        | "incremental"
+        | "windows-resources"
+        | "node_modules"
+        | ".git"
+        | "__pycache__"
+        | ".mypy_cache"
+        | ".pytest_cache"
+        | ".ruff_cache"
+        | ".next"
+        | ".nuxt"
+        | ".cache"
+        | "code cache"
+        | "gpucache"
+        | "dawngpucache"
+        | "dawngraphitecache"
+        | "shadercache"
+        | "obj" => 2,
+        "deps" | "debug" | "build" | "programdata" | "appdata" | "wer" => 1,
+        _ => 0,
+    }
+}
+
+pub fn file_noise(folded: &str) -> u8 {
+    if folded.starts_with("appcrash_")
+        || folded.starts_with("bin-")
+        || folded.starts_with("dep-")
+        || folded.starts_with("test-bin-")
+        || folded.starts_with("test-lib-")
+        || folded.starts_with("invoked-")
+        || has_hash_suffix(folded)
+    {
+        return 2;
+    }
+    if let Some((_, ext)) = folded.rsplit_once('.') {
+        match ext {
+            "dmp" | "tmp" | "rlib" | "rmeta" | "o" | "obj" | "pdb" | "ilk" | "exp" | "lib"
+            | "d" | "rcgu" | "pf" | "etl" | "mui" | "cat" => return 1,
+            _ => {}
+        }
+    }
+    0
+}
+
+pub fn path_noise(path: &Path) -> u8 {
+    let mut level = 0u8;
+    let mut parts = path.components().peekable();
+    while let Some(part) = parts.next() {
+        let Some(text) = part.as_os_str().to_str() else {
+            continue;
+        };
+        let folded = fold(text);
+        if parts.peek().is_none() {
+            level = level.max(file_noise(&folded)).max(segment_noise(&folded));
+        } else {
+            level = level.max(segment_noise(&folded));
+        }
+        if level == 2 {
+            break;
+        }
+    }
+    level
+}
+
+pub fn components_noise(components: &[Component]) -> u8 {
+    let mut level = 0u8;
+    for (index, component) in components.iter().enumerate() {
+        let folded = fold(&String::from_utf16_lossy(&component.name));
+        if index + 1 == components.len() {
+            level = level.max(file_noise(&folded)).max(segment_noise(&folded));
+        } else {
+            level = level.max(segment_noise(&folded));
+        }
+        if level == 2 {
+            break;
+        }
+    }
+    level
+}
+
+fn match_tier(folded: &str, needle: &str, directory: bool) -> u8 {
+    if needle.is_empty() {
+        return if directory { 2 } else { 1 };
+    }
+    if folded == needle {
+        return 0;
+    }
+    if !directory && name_stem(folded) == needle {
+        return 0;
+    }
+    if let Some(rest) = folded.strip_prefix(needle) {
+        if rest.starts_with(['.', ' ', '-', '_']) {
+            return 1;
+        }
+        return 2;
+    }
+    3
 }
 
 #[derive(Debug, PartialEq)]
@@ -252,6 +390,44 @@ impl Catalog {
 
     fn name(&self, entry: &Entry) -> &[u8] {
         &self.names[entry.start as usize..entry.start as usize + usize::from(entry.length)]
+    }
+
+    fn quick_noise(&self, position: usize, folded_leaf: &str) -> u8 {
+        let mut level = file_noise(folded_leaf).max(segment_noise(folded_leaf));
+        if level == 2 {
+            return 2;
+        }
+        let Some(entry) = self.entries.get(position).filter(|entry| entry.id != FREE) else {
+            return level;
+        };
+        let mut parent = entry.parent;
+        let mut buf = [0u8; 32];
+        for _ in 0..16 {
+            if is_root(parent) {
+                break;
+            }
+            let Some(next) = self.position(parent) else {
+                break;
+            };
+            let dir = &self.entries[next];
+            if !dir.directory {
+                break;
+            }
+            let raw = self.name(dir);
+            if raw.len() <= buf.len() && raw.is_ascii() {
+                for (dst, &src) in buf.iter_mut().zip(raw.iter()) {
+                    *dst = src.to_ascii_lowercase();
+                }
+                if let Ok(text) = std::str::from_utf8(&buf[..raw.len()]) {
+                    level = level.max(segment_noise(text));
+                    if level == 2 {
+                        return 2;
+                    }
+                }
+            }
+            parent = dir.parent;
+        }
+        level
     }
 
     fn is_dirty(&self, position: usize) -> bool {
@@ -822,6 +998,86 @@ impl SearchIndex {
         matches
     }
 
+    pub fn ranked_ids(&self, catalog: &Catalog, query: &str, limit: usize) -> Vec<Slot> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let parsed = Query::parse(query);
+        let pattern = parsed.pattern().to_owned();
+        if pattern.as_bytes().contains(&0) {
+            return Vec::new();
+        }
+        let finder = Finder::new(pattern.as_bytes()).into_owned();
+        let needle = parsed.text.as_str();
+        let mut heap: BinaryHeap<(u8, u8, u16, u32)> = BinaryHeap::with_capacity(limit + 1);
+        let mut consider = |name_bytes: &[u8], slot: u32| {
+            if !parsed.accepts(name_bytes) {
+                return;
+            }
+            let Ok(folded) = std::str::from_utf8(name_bytes) else {
+                return;
+            };
+            let entry = &catalog.entries[slot as usize];
+            if entry.id == FREE {
+                return;
+            }
+            let tier = match_tier(folded, needle, entry.directory);
+            let len = name_bytes.len().min(usize::from(u16::MAX)) as u16;
+            if heap.len() == limit
+                && let Some(&(worst_noise, worst_tier, worst_len, _)) = heap.peek()
+                && worst_noise == 0
+                && (tier, len) >= (worst_tier, worst_len)
+            {
+                return;
+            }
+            let noise = catalog.quick_noise(slot as usize, folded);
+            let key = (noise, tier, len, slot);
+            if heap.len() < limit {
+                heap.push(key);
+            } else if let Some(&worst) = heap.peek()
+                && key < worst
+            {
+                heap.pop();
+                heap.push(key);
+            }
+        };
+
+        let mut scan = Scan {
+            index: self,
+            finder,
+            position: 0,
+            row: 0,
+        };
+        for (name_bytes, slot) in &mut scan {
+            if !catalog.is_dirty(slot as usize) {
+                consider(name_bytes, slot);
+            }
+        }
+        let delta_finder = Finder::new(pattern.as_bytes());
+        for &(slot, start, end) in &self.delta {
+            let name_bytes = &self.delta_names[start as usize..end as usize];
+            if delta_finder.find(name_bytes).is_some() {
+                consider(name_bytes, slot);
+            }
+        }
+
+        let mut ranked: Vec<_> = heap.into_vec();
+        ranked.sort_unstable_by(|a, b| {
+            (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)).then_with(|| {
+                let left = &catalog.entries[a.3 as usize];
+                let right = &catalog.entries[b.3 as usize];
+                catalog
+                    .name(left)
+                    .cmp(catalog.name(right))
+                    .then(left.id.cmp(&right.id))
+            })
+        });
+        ranked
+            .into_iter()
+            .map(|(_, _, _, slot)| Slot(slot))
+            .collect()
+    }
+
     pub fn fuzzy_ids(&self, catalog: &Catalog, query: &str, limit: usize) -> Vec<Slot> {
         let query = Query::parse(query);
         let tokens: Vec<&[u8]> = query
@@ -848,9 +1104,12 @@ impl SearchIndex {
             {
                 return;
             }
-            let Some(score) = crate::fuzzy::score_tokens(&tokens, name) else {
+            let Some(raw_score) = crate::fuzzy::score_tokens(&tokens, name) else {
                 return;
             };
+            let noise = std::str::from_utf8(name)
+                .map_or(0, |folded| catalog.quick_noise(slot as usize, folded));
+            let score = raw_score - i32::from(noise) * 45;
             if best.len() < limit {
                 best.push((score, slot));
             } else if let Some((min_index, &(min_score, _))) = best
@@ -1269,5 +1528,31 @@ mod tests {
             .filter_map(|slot| catalog.path("D:\\", slot))
             .collect();
         assert_eq!(filtered, [PathBuf::from(r"D:\my-tool.pdf")]);
+    }
+
+    #[test]
+    fn ranked_ids_puts_clean_stem_match_ahead_of_fingerprint_and_crash_noise() {
+        let mut catalog = Catalog::new(1, 0);
+        catalog.insert(record(20, 5, true, "release", 0));
+        catalog.insert(record(21, 5, true, ".fingerprint", 0));
+        catalog.insert(record(22, 5, true, "ReportArchive", 0));
+        for index in 0..25u64 {
+            catalog.insert(record(
+                30 + index,
+                21,
+                true,
+                &format!("my-tool-350c12714ec5bb{:02x}", index),
+                0,
+            ));
+        }
+        catalog.insert(record(90, 22, true, "AppCrash_my-tool.e_abcd", 0));
+        catalog.insert(record(91, 20, false, "my-tool.exe", 0));
+        let index = catalog.search_index();
+        let top: Vec<PathBuf> = index
+            .ranked_ids(&catalog, "my-tool", 5)
+            .into_iter()
+            .filter_map(|slot| catalog.path("D:\\", slot))
+            .collect();
+        assert_eq!(top[0], PathBuf::from(r"D:\release\my-tool.exe"));
     }
 }

@@ -1,4 +1,4 @@
-use crate::catalog::{Query, fold};
+use crate::catalog::{Query, fold, name_stem, path_noise};
 use crate::fuzzy;
 use crate::usage::Learned;
 use std::collections::HashSet;
@@ -336,9 +336,15 @@ pub fn ranked_with<'a>(
                 return None;
             }
             let boost = learned.boost(query, &item.target);
+            let noise = match item.kind {
+                Kind::Application | Kind::Action | Kind::Web => 0,
+                Kind::File | Kind::Directory => path_noise(Path::new(&item.target)),
+            };
             let (quality, fuzzy_rank) = if normalized.is_empty() {
                 (1u8, 0i32)
             } else if name == normalized {
+                (0, 0)
+            } else if item.kind == Kind::File && name_stem(&name) == normalized {
                 (0, 0)
             } else if name.starts_with(&normalized) {
                 (1, 0)
@@ -379,29 +385,39 @@ pub fn ranked_with<'a>(
             Some((
                 learned_tier,
                 std::cmp::Reverse(boost),
+                noise,
                 quality,
                 fuzzy_rank,
                 item.kind != Kind::Application,
+                name.len(),
                 name,
                 item,
             ))
         })
         .collect();
     matches.sort_by(|a, b| {
-        (&a.0, &a.1, &a.2, &a.3, &a.4, &a.5, &a.6.target).cmp(&(
+        (&a.0, &a.1, &a.2, &a.3, &a.4, &a.5, &a.6, &a.7, &a.8.target).cmp(&(
             &b.0,
             &b.1,
             &b.2,
             &b.3,
             &b.4,
             &b.5,
-            &b.6.target,
+            &b.6,
+            &b.7,
+            &b.8.target,
         ))
     });
+    let has_clean = matches
+        .iter()
+        .any(|(learned_tier, _, noise, _, _, _, _, _, _)| *learned_tier < 2 || *noise < 2);
     let mut seen = HashSet::new();
     matches
         .into_iter()
-        .filter_map(|(_, _, _, _, _, _, item)| seen.insert(&item.target).then_some(item))
+        .filter(|(learned_tier, _, noise, _, _, _, _, _, _)| {
+            !has_clean || *learned_tier < 2 || *noise < 2
+        })
+        .filter_map(|(_, _, _, _, _, _, _, _, item)| seen.insert(&item.target).then_some(item))
         .take(MAX_RESULTS)
         .cloned()
         .collect()
@@ -475,5 +491,31 @@ mod tests {
         learned.add("bc", std::ffi::OsStr::new(r"D:\b.pdf"));
         let boosted = ranked_with("bc", [&report_a, &report_b], &learned);
         assert_eq!(boosted[0].target, OsString::from(r"D:\b.pdf"));
+    }
+
+    #[test]
+    fn suppresses_build_and_crash_noise_when_clean_results_exist() {
+        let exe = item(
+            "my-tool.exe",
+            Kind::File,
+            r"D:\Projects\target\release\my-tool.exe",
+        );
+        let crash = item(
+            "AppCrash_my-tool.e_1234",
+            Kind::Directory,
+            r"C:\ProgramData\Microsoft\Windows\WER\ReportArchive\AppCrash_my-tool.e_1234",
+        );
+        let fp = item(
+            "my-tool-350c12714ec5bbd7",
+            Kind::Directory,
+            r"D:\Projects\target\debug\.fingerprint\my-tool-350c12714ec5bbd7",
+        );
+        let results = ranked("my-tool", [&crash, &fp, &exe]);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].target, exe.target);
+
+        let explicit = ranked("appcrash", [&crash, &exe]);
+        assert_eq!(explicit.len(), 1);
+        assert_eq!(explicit[0].target, crash.target);
     }
 }

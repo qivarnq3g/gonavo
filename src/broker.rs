@@ -194,7 +194,7 @@ fn visible_response(
     response: &mut Vec<u8>,
 ) {
     let mut returned = 0;
-    for slot in index.matching_ids(catalog, query) {
+    for slot in index.ranked_ids(catalog, query, RESULT_LIMIT * 6) {
         if Instant::now() >= deadline {
             break;
         }
