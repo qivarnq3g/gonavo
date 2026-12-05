@@ -319,6 +319,18 @@ fn initials(folded: &str) -> String {
     out
 }
 
+fn word_starts_with(folded: &str, needle: &str) -> bool {
+    let mut prev_alnum = false;
+    for (offset, ch) in folded.char_indices() {
+        let alnum = ch.is_alphanumeric();
+        if alnum && !prev_alnum && folded[offset..].starts_with(needle) {
+            return true;
+        }
+        prev_alnum = alnum;
+    }
+    false
+}
+
 pub fn ranked<'a>(query: &str, items: impl IntoIterator<Item = &'a Candidate>) -> Vec<Candidate> {
     ranked_with(query, items, &Learned::default(), &Usage::default())
 }
@@ -379,6 +391,12 @@ pub fn ranked_with<'a>(
             } else if name.starts_with(&normalized) {
                 (1, 0)
             } else if !app_initials.is_empty() && app_initials.starts_with(&normalized) {
+                (2, 0)
+            } else if matches!(item.kind, Kind::Application | Kind::Action)
+                && word_starts_with(&name, &normalized)
+            {
+                (2, 0)
+            } else if !app_initials.is_empty() && app_initials.contains(&normalized) {
                 (2, 0)
             } else if name.contains(&normalized) {
                 (3, 0)
@@ -584,6 +602,18 @@ mod tests {
         let ce_results = ranked("ce", [&internal_dir, &editor, &suite]);
         assert_eq!(ce_results[0].target, suite.target);
         assert_eq!(ce_results[1].target, editor.target);
+
+        let vendor_app = item("Vendor Motion Studio 2027", Kind::Application, "vms-app");
+        let motion_txt = item("MOTION.txt", Kind::File, r"D:\Docs\MOTION.txt");
+        let ms_dir = item("ms", Kind::Directory, r"D:\Docs\ms");
+        assert_eq!(
+            ranked("motion", [&motion_txt, &vendor_app])[0].target,
+            vendor_app.target
+        );
+        assert_eq!(
+            ranked("ms", [&ms_dir, &vendor_app])[0].target,
+            vendor_app.target
+        );
     }
 
     #[test]
