@@ -6,7 +6,7 @@ fn preserves_version_when_started_without_arguments() {
     assert!(output.status.success());
     assert_eq!(
         String::from_utf8_lossy(&output.stdout).trim(),
-        "Gonavo 0.1.0"
+        concat!("Gonavo ", env!("CARGO_PKG_VERSION"))
     );
 }
 

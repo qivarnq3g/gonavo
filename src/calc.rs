@@ -1,3 +1,4 @@
+use crate::i18n::{Language, strings};
 use crate::launcher::{Candidate, Kind};
 use std::ffi::OsString;
 
@@ -336,11 +337,11 @@ pub fn evaluate(query: &str) -> Option<String> {
     format_number(value)
 }
 
-pub fn candidate(query: &str) -> Option<Candidate> {
+pub fn candidate(query: &str, lang: Language) -> Option<Candidate> {
     let answer = evaluate(query)?;
     Some(Candidate {
         name: format!("= {answer}"),
-        detail: "Máy tính · Nhấn Enter để sao chép".to_owned(),
+        detail: strings(lang).calc_detail.to_owned(),
         kind: Kind::Calc,
         target: OsString::from(answer),
         shell_item: None,

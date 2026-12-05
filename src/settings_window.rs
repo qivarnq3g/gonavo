@@ -1,10 +1,14 @@
 use crate::broker::fixed_drives;
+use crate::i18n::{ALL_SETTINGS, Language, format_drive, format_update_available, strings};
 use crate::pipe::wide;
 use crate::settings::{self, HOTKEYS, Settings};
+use crate::update::{self, CheckOutcome, Release};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
 use std::time::Instant;
 use windows::Win32::Foundation::HWND as WinHwnd;
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -26,14 +30,16 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub const APPLY: u32 = WM_APP + 4;
+const UPDATE_DONE: u32 = WM_APP + 7;
 const CLASS: &str = "GonavoSettingsWindow";
 const STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
 const ANIMATION_TIMER: usize = 1;
 const WIDTH: f32 = 700.0;
-const HEIGHT: f32 = 450.0;
+const HEIGHT: f32 = 470.0;
 const SIDE_W: f32 = 231.0;
 const SIDE_ROW: f32 = 32.0;
 const SIDE_TOP: f32 = 74.0;
@@ -43,11 +49,7 @@ const ICON_ROW_H: f32 = 44.0;
 const GROUP_R: f32 = 11.0;
 const CONTENT_TOP: f32 = 64.5;
 const TOGGLE_MS: f32 = 180.0;
-const PAGES: [(&str, u16, u32); 3] = [
-    ("Chung", 0xE713, 0x8E8E93),
-    ("Tìm kiếm", 0xE721, 0x0A84FF),
-    ("Giới thiệu", 0xE946, 0x8E8E93),
-];
+const PAGE_ICONS: [(u16, u32); 3] = [(0xE713, 0x8E8E93), (0xE721, 0x0A84FF), (0xE946, 0x8E8E93)];
 const FAMILIES: [&str; 4] = ["SF Pro Text", "Inter", "Segoe UI Variable Text", "Segoe UI"];
 const ICON_FAMILIES: [&str; 2] = ["Segoe Fluent Icons", "Segoe MDL2 Assets"];
 
@@ -63,6 +65,25 @@ enum Hit {
     Page(usize),
     Toggle(Switch),
     Hotkey,
+    Language,
+    UpdateAction,
+    OpenReleases,
+}
+
+#[derive(Clone)]
+enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(Release),
+    Downloading(Release),
+    Launched,
+    Failed,
+}
+
+enum UpdateEvent {
+    Checked(Result<CheckOutcome, ()>),
+    Installed(Result<(), ()>),
 }
 
 #[derive(Clone, Copy)]
@@ -114,6 +135,9 @@ struct Window {
     service: Option<bool>,
     hits: Vec<(Hit, D2D_RECT_F)>,
     toggles: HashMap<Switch, Instant>,
+    update_state: UpdateState,
+    update_tx: Sender<UpdateEvent>,
+    update_rx: Receiver<UpdateEvent>,
 }
 
 thread_local! {
@@ -131,16 +155,33 @@ pub fn current() -> HWND {
 }
 
 pub fn open(owner: HWND) {
+    open_page(owner, 0, None);
+}
+
+pub fn open_updates(owner: HWND, release: Option<Release>) {
+    open_page(owner, 2, release);
+}
+
+fn open_page(owner: HWND, page: usize, release: Option<Release>) {
     let existing = current();
     if !existing.is_null() {
+        with(|window| {
+            window.page = page.min(2);
+            if let Some(rel) = release.clone() {
+                window.update_state = UpdateState::Available(rel);
+            }
+            window.invalidate();
+        });
         unsafe {
             ShowWindow(existing, SW_RESTORE);
             SetForegroundWindow(existing);
         }
         return;
     }
-    let Ok(window) = Window::new(owner) else {
-        crate::launcher_window::alert("Không mở được cửa sổ Cài đặt.");
+    let settings = Settings::load();
+    let lang = settings.resolved_language();
+    let Ok(window) = Window::new(owner, page.min(2), settings, release) else {
+        crate::launcher_window::alert(strings(lang).settings_open_error);
         return;
     };
     STATE.with(|state| *state.borrow_mut() = Some(window));
@@ -159,7 +200,7 @@ pub fn open(owner: HWND) {
         CreateWindowExW(
             0,
             class.as_ptr(),
-            wide("Cài đặt Gonavo").as_ptr(),
+            wide(strings(lang).settings_title).as_ptr(),
             STYLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
@@ -274,7 +315,7 @@ fn system_dark() -> bool {
     status == 0 && value == 0
 }
 
-fn drive_label(letter: char) -> String {
+fn drive_volume_name(letter: char) -> String {
     let root = wide(&format!("{letter}:\\"));
     let mut name = [0u16; 128];
     let ok = unsafe {
@@ -289,16 +330,14 @@ fn drive_label(letter: char) -> String {
             0,
         )
     };
+    if ok == 0 {
+        return String::new();
+    }
     let end = name
         .iter()
         .position(|&unit| unit == 0)
         .unwrap_or(name.len());
-    let label = String::from_utf16_lossy(&name[..end]);
-    if ok == 0 || label.trim().is_empty() {
-        format!("Ổ {letter}:")
-    } else {
-        format!("Ổ {letter}: ({label})")
-    }
+    String::from_utf16_lossy(&name[..end])
 }
 
 fn pick(collection: &IDWriteFontCollection, names: &[&str]) -> String {
@@ -316,7 +355,7 @@ fn pick(collection: &IDWriteFontCollection, names: &[&str]) -> String {
 }
 
 impl Fonts {
-    fn new() -> windows::core::Result<Self> {
+    fn new(lang: Language) -> windows::core::Result<Self> {
         let factory: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }?;
         let mut collection: Option<IDWriteFontCollection> = None;
         unsafe { factory.GetSystemFontCollection(&mut collection, false) }?;
@@ -332,6 +371,7 @@ impl Fonts {
         } else {
             DWRITE_FONT_WEIGHT_MEDIUM
         };
+        let locale = wide(lang.locale());
         let make = |family: &str,
                     size: f32,
                     weight: DWRITE_FONT_WEIGHT,
@@ -347,7 +387,7 @@ impl Fonts {
                     DWRITE_FONT_STYLE_NORMAL,
                     DWRITE_FONT_STRETCH_NORMAL,
                     size,
-                    windows::core::w!("vi-VN"),
+                    PCWSTR(locale.as_ptr()),
                 )
             }?;
             unsafe {
@@ -390,32 +430,59 @@ impl Fonts {
 }
 
 impl Window {
-    fn new(owner: HWND) -> windows::core::Result<Self> {
+    fn new(
+        owner: HWND,
+        page: usize,
+        settings: Settings,
+        release: Option<Release>,
+    ) -> windows::core::Result<Self> {
         let factory: ID2D1Factory =
             unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }?;
+        let lang = settings.resolved_language();
         let mask = fixed_drives();
         let drives = (0..26u8)
             .filter(|index| mask & (1 << index) != 0)
             .map(|index| {
                 let letter = (b'A' + index) as char;
-                (letter, drive_label(letter))
+                (letter, drive_volume_name(letter))
             })
             .collect();
+        let (update_tx, update_rx) = mpsc::channel();
+        let update_state = match release {
+            Some(rel) => UpdateState::Available(rel),
+            None => UpdateState::Idle,
+        };
         Ok(Self {
             hwnd: null_mut(),
             owner,
             factory,
-            fonts: Fonts::new()?,
+            fonts: Fonts::new(lang)?,
             surface: None,
             dark: system_dark(),
-            page: 0,
-            settings: Settings::load(),
+            page,
+            settings,
             startup: settings::startup_enabled(),
             drives,
             service: crate::service::running(),
             hits: Vec::new(),
             toggles: HashMap::new(),
+            update_state,
+            update_tx,
+            update_rx,
         })
+    }
+
+    fn lang(&self) -> Language {
+        self.settings.resolved_language()
+    }
+
+    fn page_name(&self, index: usize) -> &'static str {
+        let text = strings(self.lang());
+        match index {
+            0 => text.page_general,
+            1 => text.page_search,
+            _ => text.page_about,
+        }
     }
 
     fn create(&mut self, hwnd: HWND) {
@@ -527,7 +594,7 @@ impl Window {
         let x0 = SIDE_W + 21.0;
         let x1 = WIDTH - 20.5;
         painter.text(
-            PAGES[self.page].0,
+            self.page_name(self.page),
             &self.fonts.title,
             rect(x0, 0.0, x1, TOOL_H),
             pal.text,
@@ -535,7 +602,7 @@ impl Window {
         match self.page {
             0 => self.general(&painter, &pal, x0, x1, &mut hits),
             1 => self.search(&painter, &pal, x0, x1, &mut hits),
-            _ => self.about(&painter, &pal, logo.as_ref(), x0, x1),
+            _ => self.about(&painter, &pal, logo.as_ref(), x0, x1, &mut hits),
         }
         let result = unsafe { target.EndDraw(None, None) };
         if result.is_err() {
@@ -569,14 +636,15 @@ impl Window {
             rect(56.0, top, SIDE_W - 12.0, top + 18.0),
             pal.text,
         );
+        let text = strings(self.lang());
         painter.text(
-            &format!("Phiên bản {}", env!("CARGO_PKG_VERSION")),
+            &format!("{} {}", text.version_prefix, env!("CARGO_PKG_VERSION")),
             &self.fonts.body,
             rect(56.0, top + 17.0, SIDE_W - 12.0, top + 34.0),
             pal.text2,
         );
         let mut y = SIDE_TOP;
-        for (index, (name, glyph, tint)) in PAGES.iter().enumerate() {
+        for (index, (glyph, tint)) in PAGE_ICONS.iter().enumerate() {
             let area = rect(10.0, y, SIDE_W - 10.0, y + SIDE_ROW);
             let selected = index == self.page;
             if selected {
@@ -585,7 +653,7 @@ impl Window {
             let tile_top = y + (SIDE_ROW - 20.0) / 2.0;
             painter.tile(rect(14.0, tile_top, 34.0, tile_top + 20.0), *glyph, *tint);
             painter.text(
-                name,
+                self.page_name(index),
                 &self.fonts.body,
                 rect(42.0, y, SIDE_W - 14.0, y + SIDE_ROW),
                 if selected { white(1.0) } else { pal.text },
@@ -651,11 +719,13 @@ impl Window {
         x1: f32,
         hits: &mut Vec<(Hit, D2D_RECT_F)>,
     ) {
+        let lang = self.lang();
+        let text = strings(lang);
         let mut y = CONTENT_TOP;
-        let bottom = self.group(painter, pal, x0, x1, y, &[ROW_H, ROW_H]);
+        let bottom = self.group(painter, pal, x0, x1, y, &[ROW_H, ROW_H, ROW_H]);
         let row = rect(x0, y, x1, y + ROW_H);
         painter.text(
-            "Phím tắt mở Gonavo",
+            text.general_hotkey,
             &self.fonts.body,
             rect(x0 + 10.0, row.top, x1 - 160.0, row.bottom),
             pal.text,
@@ -665,7 +735,18 @@ impl Window {
         y += ROW_H;
         let row = rect(x0, y, x1, y + ROW_H);
         painter.text(
-            "Mở Gonavo khi đăng nhập Windows",
+            text.general_language,
+            &self.fonts.body,
+            rect(x0 + 10.0, row.top, x1 - 190.0, row.bottom),
+            pal.text,
+        );
+        let lang_label = self.settings.language.menu_label(lang);
+        let area = self.popup(painter, pal, row, &lang_label);
+        hits.push((Hit::Language, area));
+        y += ROW_H;
+        let row = rect(x0, y, x1, y + ROW_H);
+        painter.text(
+            text.general_startup,
             &self.fonts.body,
             rect(x0 + 10.0, row.top, x1 - 60.0, row.bottom),
             pal.text,
@@ -673,9 +754,9 @@ impl Window {
         let area = self.toggle(painter, pal, row, Switch::Startup, self.startup);
         hits.push((Hit::Toggle(Switch::Startup), area));
         painter.text(
-            "Nhấn phím tắt ở bất kỳ đâu để mở ô tìm kiếm. Trong ô tìm, Ctrl+1 đến Ctrl+4 chuyển giữa Ứng dụng, Tệp, Thao tác và Bộ nhớ tạm.",
+            text.general_note,
             &self.fonts.small,
-            rect(x0 + 10.0, bottom + 8.0, x1 - 10.0, bottom + 40.0),
+            rect(x0 + 10.0, bottom + 8.0, x1 - 10.0, bottom + 46.0),
             pal.text2,
         );
     }
@@ -688,11 +769,13 @@ impl Window {
         x1: f32,
         hits: &mut Vec<(Hit, D2D_RECT_F)>,
     ) {
+        let lang = self.lang();
+        let text = strings(lang);
         let mut y = self.heading(
             painter,
             pal,
-            "Ổ đĩa",
-            "Gonavo chỉ tìm tệp trên các ổ được bật.",
+            text.search_drives_title,
+            text.search_drives_note,
             x0,
             x1,
             CONTENT_TOP - 6.0,
@@ -700,7 +783,7 @@ impl Window {
         if self.drives.is_empty() {
             let bottom = self.group(painter, pal, x0, x1, y, &[ROW_H]);
             painter.text(
-                "Không tìm thấy ổ NTFS cố định nào.",
+                text.search_no_drives,
                 &self.fonts.body,
                 rect(x0 + 10.0, y, x1 - 10.0, bottom),
                 pal.text2,
@@ -709,7 +792,7 @@ impl Window {
         } else {
             let heights = vec![ICON_ROW_H; self.drives.len()];
             let bottom = self.group(painter, pal, x0, x1, y, &heights);
-            for (letter, label) in &self.drives {
+            for (letter, volume) in &self.drives {
                 let row = rect(x0, y, x1, y + ICON_ROW_H);
                 let middle = (row.top + row.bottom) / 2.0;
                 painter.tile(
@@ -717,8 +800,9 @@ impl Window {
                     0xEDA2,
                     0x8E8E93,
                 );
+                let label = format_drive(lang, *letter, volume);
                 painter.text(
-                    label,
+                    &label,
                     &self.fonts.body,
                     rect(x0 + 42.0, row.top, x1 - 60.0, row.bottom),
                     pal.text,
@@ -734,8 +818,8 @@ impl Window {
         y = self.heading(
             painter,
             pal,
-            "Tìm kiếm trên web",
-            "Gợi ý cụm từ tìm kiếm từ Google khi gõ trong ô tìm.",
+            text.search_web_title,
+            text.search_web_note,
             x0,
             x1,
             y + 18.0,
@@ -749,7 +833,7 @@ impl Window {
             0x0A84FF,
         );
         painter.text(
-            "Gợi ý tìm kiếm trên web",
+            text.search_web_toggle,
             &self.fonts.body,
             rect(x0 + 42.0, row.top, x1 - 60.0, row.bottom),
             pal.text,
@@ -763,23 +847,23 @@ impl Window {
         );
         hits.push((Hit::Toggle(Switch::WebSuggestions), area));
         y = bottom;
-        y = self.heading(painter, pal, "Dịch vụ lập chỉ mục", "", x0, x1, y + 18.0);
+        y = self.heading(
+            painter,
+            pal,
+            text.search_service_title,
+            "",
+            x0,
+            x1,
+            y + 18.0,
+        );
         let (status, dot, note) = match self.service {
-            Some(true) => ("Đang chạy", 0x34C759, ""),
-            Some(false) => (
-                "Đang dừng",
-                0xFF9500,
-                "Dịch vụ đang dừng nên chưa tìm được tệp. Mở Services và khởi động dịch vụ Gonavo.",
-            ),
-            None => (
-                "Chưa cài",
-                0xFF3B30,
-                "Mở PowerShell bằng quyền quản trị rồi chạy gonavo install để cài dịch vụ lập chỉ mục.",
-            ),
+            Some(true) => (text.service_running, 0x34C759, ""),
+            Some(false) => (text.service_stopped, 0xFF9500, text.service_stopped_note),
+            None => (text.service_missing, 0xFF3B30, text.service_missing_note),
         };
         let bottom = self.group(painter, pal, x0, x1, y, &[ROW_H]);
         painter.text(
-            "Trạng thái",
+            text.search_service_status,
             &self.fonts.body,
             rect(x0 + 10.0, y, x1 - 160.0, bottom),
             pal.text,
@@ -814,30 +898,97 @@ impl Window {
         logo: Option<&ID2D1Bitmap>,
         x0: f32,
         x1: f32,
+        hits: &mut Vec<(Hit, D2D_RECT_F)>,
     ) {
+        let lang = self.lang();
+        let text = strings(lang);
         let middle = (x0 + x1) / 2.0;
-        let top = 92.0;
+        let top = 66.0;
         if let Some(logo) = logo {
-            painter.bitmap(logo, rect(middle - 40.0, top, middle + 40.0, top + 80.0));
+            painter.bitmap(logo, rect(middle - 36.0, top, middle + 36.0, top + 72.0));
         }
         painter.text(
             "Gonavo",
             &self.fonts.hero,
-            rect(x0, top + 92.0, x1, top + 122.0),
+            rect(x0, top + 80.0, x1, top + 110.0),
             pal.text,
         );
         painter.text(
-            &format!("Phiên bản {}", env!("CARGO_PKG_VERSION")),
+            &format!("{} {}", text.version_prefix, env!("CARGO_PKG_VERSION")),
             &self.fonts.centered,
-            rect(x0, top + 122.0, x1, top + 142.0),
+            rect(x0, top + 110.0, x1, top + 130.0),
             pal.text2,
         );
         painter.text(
-            "Tìm ứng dụng, tệp và thao tác hệ thống ngay từ bàn phím. Kết quả hiện ngay khi gõ.",
+            text.about_desc,
             &self.fonts.centered_small,
-            rect(middle - 170.0, top + 160.0, middle + 170.0, top + 200.0),
+            rect(middle - 180.0, top + 138.0, middle + 180.0, top + 174.0),
             pal.text2,
         );
+        let card_top = top + 186.0;
+        let card_bottom = self.group(painter, pal, x0, x1, card_top, &[52.0, 44.0]);
+        let status_text = match &self.update_state {
+            UpdateState::Idle => text.update_idle.to_owned(),
+            UpdateState::Checking => text.update_checking.to_owned(),
+            UpdateState::UpToDate => text.update_uptodate.to_owned(),
+            UpdateState::Available(release) => format_update_available(lang, &release.version),
+            UpdateState::Downloading(_) => text.update_downloading.to_owned(),
+            UpdateState::Launched => text.update_launched.to_owned(),
+            UpdateState::Failed => text.update_failed.to_owned(),
+        };
+        let (btn_label, btn_primary, btn_enabled) = match &self.update_state {
+            UpdateState::Available(_) => (text.update_btn_install, true, true),
+            UpdateState::Checking | UpdateState::Downloading(_) => {
+                (text.update_btn_check, false, false)
+            }
+            _ => (text.update_btn_check, false, true),
+        };
+        painter.text(
+            text.update_section,
+            &self.fonts.bold,
+            rect(x0 + 12.0, card_top + 6.0, x1 - 160.0, card_top + 24.0),
+            pal.text,
+        );
+        painter.text(
+            &status_text,
+            &self.fonts.small,
+            rect(x0 + 12.0, card_top + 26.0, x1 - 155.0, card_top + 50.0),
+            pal.text2,
+        );
+        let btn_w = (self.fonts.width(btn_label, &self.fonts.body) + 26.0).clamp(112.0, 170.0);
+        let btn_rect = rect(
+            x1 - 12.0 - btn_w,
+            card_top + 12.0,
+            x1 - 12.0,
+            card_top + 40.0,
+        );
+        let btn_fill = if btn_primary { pal.accent } else { pal.control };
+        let btn_fg = if btn_primary {
+            white(1.0)
+        } else if btn_enabled {
+            pal.text
+        } else {
+            pal.text2
+        };
+        painter.round(btn_rect, 7.0, btn_fill);
+        painter.text(btn_label, &self.fonts.centered, btn_rect, btn_fg);
+        if btn_enabled {
+            hits.push((Hit::UpdateAction, btn_rect));
+        }
+        let row2 = rect(x0, card_top + 52.0, x1, card_bottom);
+        painter.text(
+            text.update_btn_releases,
+            &self.fonts.body,
+            rect(x0 + 12.0, row2.top, x1 - 60.0, row2.bottom),
+            pal.accent,
+        );
+        painter.text(
+            "\u{2197}",
+            &self.fonts.value,
+            rect(x1 - 40.0, row2.top, x1 - 12.0, row2.bottom),
+            pal.text2,
+        );
+        hits.push((Hit::OpenReleases, row2));
     }
 
     fn toggle(
@@ -905,11 +1056,44 @@ impl Window {
             .map(|(hit, _)| *hit)
     }
 
-    fn popup_anchor(&self) -> Option<D2D_RECT_F> {
+    fn popup_anchor(&self, target: Hit) -> Option<D2D_RECT_F> {
         self.hits
             .iter()
-            .find(|(hit, _)| *hit == Hit::Hotkey)
+            .find(|(hit, _)| *hit == target)
             .map(|(_, area)| *area)
+    }
+
+    fn apply_language(&mut self) {
+        let lang = self.lang();
+        if let Ok(fonts) = Fonts::new(lang) {
+            self.fonts = fonts;
+        }
+        if !self.hwnd.is_null() {
+            unsafe { SetWindowTextW(self.hwnd, wide(strings(lang).settings_title).as_ptr()) };
+        }
+    }
+
+    fn receive_updates(&mut self) {
+        for event in self.update_rx.try_iter() {
+            match event {
+                UpdateEvent::Checked(Ok(CheckOutcome::UpToDate { .. })) => {
+                    self.update_state = UpdateState::UpToDate;
+                }
+                UpdateEvent::Checked(Ok(CheckOutcome::Available(release))) => {
+                    self.update_state = UpdateState::Available(release);
+                }
+                UpdateEvent::Checked(Err(())) => {
+                    self.update_state = UpdateState::Failed;
+                }
+                UpdateEvent::Installed(Ok(())) => {
+                    self.update_state = UpdateState::Launched;
+                }
+                UpdateEvent::Installed(Err(())) => {
+                    self.update_state = UpdateState::Failed;
+                }
+            }
+        }
+        self.invalidate();
     }
 
     fn invalidate(&self) {
@@ -1081,13 +1265,17 @@ impl Painter<'_> {
 }
 
 fn commit(settings: &Settings, owner: HWND) -> bool {
+    let lang = settings.resolved_language();
     match settings.save() {
         Ok(()) => {
             unsafe { PostMessageW(owner, APPLY, 0, 0) };
             true
         }
         Err(error) => {
-            crate::launcher_window::alert(&format!("Không lưu được cài đặt. {error}"));
+            crate::launcher_window::alert(&format!(
+                "{} {error}",
+                strings(lang).settings_save_error
+            ));
             false
         }
     }
@@ -1108,7 +1296,7 @@ fn click(hwnd: HWND, x: i32, y: i32) {
             });
         }
         Hit::Toggle(Switch::Startup) => {
-            let Some(enabled) = with(|window| !window.startup) else {
+            let Some((enabled, lang)) = with(|window| (!window.startup, window.lang())) else {
                 return;
             };
             match settings::set_startup(enabled) {
@@ -1119,7 +1307,8 @@ fn click(hwnd: HWND, x: i32, y: i32) {
                     });
                 }
                 Err(error) => crate::launcher_window::alert(&format!(
-                    "Không đổi được chế độ mở khi đăng nhập. {error}"
+                    "{} {error}",
+                    strings(lang).settings_startup_error
                 )),
             }
         }
@@ -1156,13 +1345,134 @@ fn click(hwnd: HWND, x: i32, y: i32) {
             }
         }
         Hit::Hotkey => choose_hotkey(hwnd),
+        Hit::Language => choose_language(hwnd),
+        Hit::UpdateAction => trigger_update_action(hwnd),
+        Hit::OpenReleases => open_releases_page(),
+    }
+}
+
+fn trigger_update_action(hwnd: HWND) {
+    let Some((state, tx)) = with(|window| (window.update_state.clone(), window.update_tx.clone()))
+    else {
+        return;
+    };
+    let handle = hwnd as usize;
+    match state {
+        UpdateState::Available(release) => {
+            with(|window| {
+                window.update_state = UpdateState::Downloading(release.clone());
+                window.invalidate();
+            });
+            thread::spawn(move || {
+                let result = update::install_release(&release).map_err(|_| ());
+                let _ = tx.send(UpdateEvent::Installed(result));
+                unsafe { PostMessageW(handle as HWND, UPDATE_DONE, 0, 0) };
+            });
+        }
+        UpdateState::Checking | UpdateState::Downloading(_) => {}
+        _ => {
+            with(|window| {
+                window.update_state = UpdateState::Checking;
+                window.invalidate();
+            });
+            thread::spawn(move || {
+                let result = update::check().map_err(|_| ());
+                let _ = tx.send(UpdateEvent::Checked(result));
+                unsafe { PostMessageW(handle as HWND, UPDATE_DONE, 0, 0) };
+            });
+        }
+    }
+}
+
+fn open_releases_page() {
+    let url = with(|window| match &window.update_state {
+        UpdateState::Available(release) | UpdateState::Downloading(release) => {
+            release.html_url.clone()
+        }
+        _ => update::RELEASES_URL.to_owned(),
+    })
+    .unwrap_or_else(|| update::RELEASES_URL.to_owned());
+    let open = wide("open");
+    let target = wide(&url);
+    unsafe {
+        ShellExecuteW(
+            null_mut(),
+            open.as_ptr(),
+            target.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+fn choose_language(hwnd: HWND) {
+    let Some((anchor, current, active, scale)) = with(|window| {
+        (
+            window.popup_anchor(Hit::Language),
+            window.settings.language,
+            window.lang(),
+            unsafe { GetDpiForWindow(window.hwnd) } as f32 / 96.0,
+        )
+    }) else {
+        return;
+    };
+    let Some(anchor) = anchor else { return };
+    let menu = unsafe { CreatePopupMenu() };
+    if menu.is_null() {
+        return;
+    }
+    for (index, option) in ALL_SETTINGS.iter().enumerate() {
+        let flags = if *option == current {
+            MF_CHECKED
+        } else {
+            MF_UNCHECKED
+        };
+        let label = option.menu_label(active);
+        unsafe { AppendMenuW(menu, MF_STRING | flags, index + 1, wide(&label).as_ptr()) };
+    }
+    let mut point = POINT {
+        x: (anchor.right * scale) as i32,
+        y: (anchor.bottom * scale) as i32,
+    };
+    unsafe { ClientToScreen(hwnd, &mut point) };
+    let chosen = unsafe {
+        TrackPopupMenuEx(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_TOPALIGN | TPM_NONOTIFY,
+            point.x,
+            point.y,
+            hwnd,
+            null(),
+        )
+    };
+    unsafe { DestroyMenu(menu) };
+    let Some(&picked) = (chosen as usize)
+        .checked_sub(1)
+        .and_then(|index| ALL_SETTINGS.get(index))
+    else {
+        return;
+    };
+    if picked == current {
+        return;
+    }
+    let Some((mut settings, owner)) = with(|window| (window.settings.clone(), window.owner)) else {
+        return;
+    };
+    settings.language = picked;
+    if commit(&settings, owner) {
+        with(|window| {
+            window.settings = settings;
+            window.apply_language();
+            window.invalidate();
+        });
     }
 }
 
 fn choose_hotkey(hwnd: HWND) {
     let Some((anchor, current, scale)) = with(|window| {
         (
-            window.popup_anchor(),
+            window.popup_anchor(Hit::Hotkey),
             window.settings.hotkey.clone(),
             unsafe { GetDpiForWindow(window.hwnd) } as f32 / 96.0,
         )
@@ -1239,6 +1549,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
         WM_ERASEBKGND => 1,
         WM_TIMER if w == ANIMATION_TIMER => {
             with(|window| window.invalidate());
+            0
+        }
+        UPDATE_DONE => {
+            with(|window| window.receive_updates());
             0
         }
         WM_LBUTTONUP => {

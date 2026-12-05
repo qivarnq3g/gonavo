@@ -1,3 +1,4 @@
+use crate::i18n::{Language, LanguageSetting};
 use std::env;
 use std::fs;
 use std::io;
@@ -25,6 +26,7 @@ pub struct Settings {
     pub hotkey: String,
     pub excluded: String,
     pub web_suggestions: bool,
+    pub language: LanguageSetting,
 }
 
 impl Default for Settings {
@@ -33,6 +35,7 @@ impl Default for Settings {
             hotkey: DEFAULT_HOTKEY.to_owned(),
             excluded: String::new(),
             web_suggestions: true,
+            language: LanguageSetting::Auto,
         }
     }
 }
@@ -66,18 +69,26 @@ impl Settings {
                 "web_suggestions" => {
                     settings.web_suggestions = value != "0" && !value.eq_ignore_ascii_case("false");
                 }
+                "language" => {
+                    settings.language = LanguageSetting::parse(value);
+                }
                 _ => {}
             }
         }
         settings
     }
 
+    pub fn resolved_language(&self) -> Language {
+        self.language.resolve()
+    }
+
     pub fn render(&self) -> String {
         format!(
-            "hotkey={}\nexcluded={}\nweb_suggestions={}\n",
+            "hotkey={}\nexcluded={}\nweb_suggestions={}\nlanguage={}\n",
             self.hotkey,
             self.excluded,
-            if self.web_suggestions { 1 } else { 0 }
+            if self.web_suggestions { 1 } else { 0 },
+            self.language.code()
         )
     }
 
@@ -177,12 +188,14 @@ mod tests {
             hotkey: "Ctrl+Space".to_owned(),
             excluded: "EF".to_owned(),
             web_suggestions: false,
+            language: LanguageSetting::Fixed(Language::Ja),
         };
         assert_eq!(Settings::parse(&settings.render()), settings);
         assert_eq!(Settings::parse("hotkey=Space\n").hotkey, "Alt+Space");
-        let parsed = Settings::parse("excluded=e, f\nweb_suggestions=0\n");
+        let parsed = Settings::parse("excluded=e, f\nweb_suggestions=0\nlanguage=ru\n");
         assert!(!parsed.searches(std::path::Path::new(r"e:\data")));
         assert!(parsed.searches(std::path::Path::new(r"D:\data")));
         assert!(!parsed.web_suggestions);
+        assert_eq!(parsed.language, LanguageSetting::Fixed(Language::Ru));
     }
 }

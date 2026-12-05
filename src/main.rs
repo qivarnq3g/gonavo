@@ -1,6 +1,6 @@
 use gonavo::catalog::Catalog;
 use gonavo::ntfs::Volume;
-use gonavo::{broker, launcher, launcher_window, service};
+use gonavo::{broker, launcher, launcher_window, service, update};
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, Write};
@@ -13,6 +13,7 @@ const HELP: &str = "Gonavo tìm và mở ứng dụng, tệp và thư mục bằ
 
   gonavo install
   gonavo uninstall
+  gonavo update
   gonavo launch [Alt+Space]
   gonavo query <tên>
   gonavo broker
@@ -48,6 +49,25 @@ fn main() -> ExitCode {
     let outcome = match (command, rest.len()) {
         ("install", 0) => service::install(),
         ("uninstall", 0) => service::uninstall(),
+        ("update", 0) => match update::check() {
+            Ok(update::CheckOutcome::UpToDate { latest }) => {
+                println!(
+                    "Gonavo {} is up to date (latest: v{}).",
+                    update::CURRENT_VERSION,
+                    latest
+                );
+                Ok(())
+            }
+            Ok(update::CheckOutcome::Available(release)) => {
+                println!(
+                    "Updating Gonavo {} -> v{}...",
+                    update::CURRENT_VERSION,
+                    release.version
+                );
+                update::install_release(&release)
+            }
+            Err(error) => Err(error),
+        },
         ("service", 0) => service::run(),
         ("broker", 0) => broker::serve(true),
         ("query", 1) => {

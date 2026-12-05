@@ -3,11 +3,15 @@ use crate::calc;
 use crate::catalog::fold;
 use crate::fuzzy;
 use crate::glass::{Scene, Shape};
+use crate::i18n::{
+    Language, format_hotkey_busy_keep, format_hotkey_busy_start, format_tray_update, strings,
+};
 use crate::icons::{self, Image, Request, Source};
 use crate::launcher::{self, Candidate, Hotkey, Kind};
 use crate::pipe::wide;
 use crate::settings::Settings;
 use crate::settings_window;
+use crate::update::{self, CheckOutcome, Release};
 use crate::usage::{self, Learned, Usage};
 use crate::web;
 use std::cell::{Cell, RefCell};
@@ -98,6 +102,7 @@ static SETTINGS_AT_START: AtomicBool = AtomicBool::new(false);
 const MENU_OPEN: usize = 1;
 const MENU_SETTINGS: usize = 2;
 const MENU_EXIT: usize = 3;
+const MENU_UPDATE: usize = 4;
 const ITEM_OPEN: usize = 10;
 const ITEM_REVEAL: usize = 11;
 const ITEM_COPY_PATH: usize = 12;
@@ -105,7 +110,6 @@ const ITEM_ADMIN: usize = 13;
 const ITEM_PIN_QUICK_ACCESS: usize = 14;
 const ITEM_PROPERTIES: usize = 15;
 const CLASS: &str = "GonavoLauncherWindow";
-const UNAVAILABLE: &str = "Dịch vụ Gonavo chưa chạy nên chưa tìm được tệp. Mở Cài đặt từ biểu tượng Gonavo ở khay hệ thống để xem cách bật.";
 const USE_HOST_BACKDROP: u32 = 17;
 const EDIT_OFFSET: i32 = -32_000;
 const WIDTH: f32 = 520.0;
@@ -127,7 +131,6 @@ const CHIP_CENTER: f32 = PANEL_TOP + 33.0;
 const CHIP_HALF: f32 = 13.0;
 const EDGE_FADE: f32 = 26.0;
 const PANEL_FADE: f32 = 0.140;
-const PLACEHOLDER: &str = "Tìm kiếm";
 const MODE_ROW: f32 = 47.0;
 const HEAD: f32 = 28.0;
 const COLUMNS: usize = 4;
@@ -139,12 +142,7 @@ const RULE_GAP: f32 = 15.0;
 const RECENT_LIMIT: usize = 40;
 const RECENT_TTL: Duration = Duration::from_secs(5);
 const APPS_TTL: Duration = Duration::from_secs(60);
-const MODES: [(&str, &str); 4] = [
-    ("Ứng dụng", "Ctrl 1"),
-    ("Tệp", "Ctrl 2"),
-    ("Thao tác", "Ctrl 3"),
-    ("Bộ nhớ tạm", "Ctrl 4"),
-];
+const MODE_SHORTCUTS: [&str; 4] = ["Ctrl 1", "Ctrl 2", "Ctrl 3", "Ctrl 4"];
 const ACTION_GLYPH: usize = 2;
 const WEB_GLYPH: usize = 4;
 const CALC_GLYPH: usize = 5;
@@ -210,26 +208,28 @@ impl Category {
         }
     }
 
-    fn chip(self) -> &'static str {
+    fn chip(self, lang: Language) -> &'static str {
+        let text = strings(lang);
         match self {
-            Self::Application => "Ứng dụng",
-            Self::Action => "Thao tác",
-            Self::Document => "Tài liệu",
-            Self::Folder => "Thư mục",
-            Self::Image => "Hình ảnh",
-            Self::Media => "Nhạc và phim",
-            Self::Other => "Khác",
-            Self::Web => "Web",
-            Self::Calc => "Máy tính",
+            Self::Application => text.chip_app,
+            Self::Action => text.chip_action,
+            Self::Document => text.chip_document,
+            Self::Folder => text.chip_folder,
+            Self::Image => text.chip_image,
+            Self::Media => text.chip_media,
+            Self::Other => text.chip_other,
+            Self::Web => text.chip_web,
+            Self::Calc => text.chip_calc,
         }
     }
 
-    fn noun(self) -> &'static str {
+    fn noun(self, lang: Language) -> &'static str {
+        let text = strings(lang);
         match self {
-            Self::Application => "Ứng dụng",
-            Self::Document => "Tài liệu",
-            Self::Folder => "Thư mục",
-            Self::Image => "Hình ảnh",
+            Self::Application => text.chip_app,
+            Self::Document => text.chip_document,
+            Self::Folder => text.chip_folder,
+            Self::Image => text.chip_image,
             Self::Action | Self::Media | Self::Other | Self::Web | Self::Calc => "",
         }
     }
@@ -291,6 +291,7 @@ enum Update {
     Recent(Vec<Candidate>),
     Results(Work, Duration, io::Result<Vec<Candidate>>),
     Web(u64, String, Vec<String>),
+    AvailableUpdate(Release),
 }
 
 enum Icon {
@@ -350,12 +351,13 @@ struct Ui {
     fixed_hotkey: bool,
     registered: Cell<bool>,
     settings: RefCell<Settings>,
+    lang: Cell<Language>,
     taskbar_created: u32,
     hwnd: Cell<HWND>,
     edit: Cell<HWND>,
     edit_font: Cell<HFONT>,
     scene: RefCell<Option<Scene>>,
-    fonts: Fonts,
+    fonts: RefCell<Fonts>,
     theme: Cell<Theme>,
     tint: Cell<f32>,
     dpi: Cell<u32>,
@@ -387,7 +389,7 @@ struct Ui {
     apps: RefCell<Vec<Candidate>>,
     apps_at: Cell<Option<Instant>>,
     apps_refreshing: Cell<bool>,
-    actions: Vec<Candidate>,
+    actions: RefCell<Vec<Candidate>>,
     found: RefCell<Vec<Candidate>>,
     items: RefCell<Vec<Candidate>>,
     items_query: RefCell<String>,
@@ -396,11 +398,12 @@ struct Ui {
     outgoing: Sender<Work>,
     incoming: Receiver<Update>,
     updates: Sender<Update>,
-    web_outgoing: Sender<(u64, String)>,
-    web_pending: RefCell<Option<(u64, String)>>,
+    web_outgoing: Sender<(u64, String, Language)>,
+    web_pending: RefCell<Option<(u64, String, Language)>>,
     web_query: RefCell<String>,
     web_suggestions: RefCell<Vec<String>>,
     web_cache: RefCell<HashMap<String, Vec<String>>>,
+    available_update: RefCell<Option<Release>>,
     unavailable: Cell<bool>,
     menu_open: Cell<bool>,
     trace: RefCell<Option<File>>,
@@ -463,14 +466,15 @@ pub fn run(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
 fn run_window(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let settings = Settings::load();
+    let lang = settings.resolved_language();
     let fixed_hotkey = hotkey.is_some();
     let hotkey = hotkey
         .or_else(|| Hotkey::parse(&settings.hotkey))
         .or_else(|| Hotkey::parse(crate::settings::DEFAULT_HOTKEY))
-        .ok_or_else(|| io::Error::other("Phím tắt mặc định không hợp lệ"))?;
+        .ok_or_else(|| io::Error::other("Invalid default hotkey"))?;
     let (outgoing, work) = mpsc::channel();
     let (updates, incoming) = mpsc::channel();
-    let (web_outgoing, web_work) = mpsc::channel::<(u64, String)>();
+    let (web_outgoing, web_work) = mpsc::channel::<(u64, String, Language)>();
     let trace = std::env::var_os("GONAVO_UI_TIMING_FILE")
         .map(|path| OpenOptions::new().append(true).create(true).open(path))
         .transpose()?;
@@ -479,12 +483,13 @@ fn run_window(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
         fixed_hotkey,
         registered: Cell::new(false),
         settings: RefCell::new(settings),
+        lang: Cell::new(lang),
         taskbar_created: unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) },
         hwnd: Cell::new(null_mut()),
         edit: Cell::new(null_mut()),
         edit_font: Cell::new(null_mut()),
         scene: RefCell::new(None),
-        fonts: Fonts::new().map_err(io::Error::other)?,
+        fonts: RefCell::new(Fonts::new(lang).map_err(io::Error::other)?),
         theme: Cell::new(theme()),
         tint: Cell::new(0.42),
         dpi: Cell::new(96),
@@ -516,7 +521,7 @@ fn run_window(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
         apps: RefCell::new(Vec::new()),
         apps_at: Cell::new(None),
         apps_refreshing: Cell::new(true),
-        actions: crate::actions::candidates(),
+        actions: RefCell::new(crate::actions::candidates(lang)),
         found: RefCell::new(Vec::new()),
         items: RefCell::new(Vec::new()),
         items_query: RefCell::new(String::new()),
@@ -530,6 +535,7 @@ fn run_window(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
         web_query: RefCell::new(String::new()),
         web_suggestions: RefCell::new(Vec::new()),
         web_cache: RefCell::new(HashMap::new()),
+        available_update: RefCell::new(None),
         unavailable: Cell::new(false),
         menu_open: Cell::new(false),
         trace: RefCell::new(trace),
@@ -586,8 +592,8 @@ fn run_window(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
     let web_updates = updates.clone();
     thread::spawn(move || {
         while let Ok(job) = web_work.recv() {
-            let (generation, query) = web_work.try_iter().last().unwrap_or(job);
-            let suggestions = web::suggest(&query);
+            let (generation, query, lang) = web_work.try_iter().last().unwrap_or(job);
+            let suggestions = web::suggest(&query, lang);
             if web_updates
                 .send(Update::Web(generation, query, suggestions))
                 .is_err()
@@ -597,6 +603,17 @@ fn run_window(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
             unsafe { PostMessageW(handle as HWND, WORK_DONE, 0, 0) };
         }
     });
+    if ui.trace.borrow().is_none() {
+        let update_sender = updates.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_secs(4));
+            if let Ok(CheckOutcome::Available(release)) = update::check()
+                && update_sender.send(Update::AvailableUpdate(release)).is_ok()
+            {
+                unsafe { PostMessageW(handle as HWND, WORK_DONE, 0, 0) };
+            }
+        });
+    }
     thread::spawn(move || {
         if updates
             .send(Update::Apps(launcher::applications()))
@@ -630,9 +647,9 @@ fn run_window(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
         }
     });
     if !registered {
-        alert(&format!(
-            "Phím tắt {} đang được ứng dụng khác dùng. Hãy chọn phím tắt khác trong cửa sổ Cài đặt.",
-            ui.hotkey.borrow().label
+        alert(&format_hotkey_busy_start(
+            ui.lang.get(),
+            &ui.hotkey.borrow().label,
         ));
         settings_window::open(hwnd);
     } else if SETTINGS_AT_START.swap(false, Ordering::Relaxed) {
@@ -769,7 +786,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
             SEARCH_STATUS_TIMER => {
                 unsafe { KillTimer(hwnd, SEARCH_STATUS_TIMER) };
                 if ui.searching.get() && !ui.panel_visible() {
-                    ui.message.replace("Đang tìm…".to_owned());
+                    ui.message
+                        .replace(strings(ui.lang.get()).searching.to_owned());
                     ui.panel_opened();
                     ui.invalidate();
                 }
@@ -827,7 +845,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
 }
 
 impl Fonts {
-    fn new() -> windows::core::Result<Self> {
+    fn new(lang: Language) -> windows::core::Result<Self> {
         let factory: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }?;
         let mut collection: Option<IDWriteFontCollection> = None;
         unsafe { factory.GetSystemFontCollection(&mut collection, false) }?;
@@ -845,6 +863,7 @@ impl Fonts {
                 })
             })
             .map_or_else(|| wide("Segoe UI"), |name| wide(name));
+        let locale = wide(lang.locale());
         let make = |size, trim: bool| -> windows::core::Result<IDWriteTextFormat> {
             let format = unsafe {
                 factory.CreateTextFormat(
@@ -854,7 +873,7 @@ impl Fonts {
                     DWRITE_FONT_STYLE_NORMAL,
                     DWRITE_FONT_STRETCH_NORMAL,
                     size,
-                    windows::core::w!("vi-VN"),
+                    PCWSTR(locale.as_ptr()),
                 )
             }?;
             unsafe {
@@ -1004,7 +1023,7 @@ impl Ui {
                     CLIP_DEFAULT_PRECIS as u32,
                     CLEARTYPE_QUALITY as u32,
                     DEFAULT_PITCH as u32,
-                    self.fonts.family.as_ptr(),
+                    self.fonts.borrow().family.as_ptr(),
                 )
             };
             unsafe { SendMessageW(self.edit.get(), WM_SETFONT, font as WPARAM, 0) };
@@ -1135,18 +1154,41 @@ impl Ui {
         unsafe { Shell_NotifyIconW(NIM_DELETE, &data) };
     }
 
+    fn mode_name(&self, index: usize) -> &'static str {
+        let text = strings(self.lang.get());
+        match index {
+            0 => text.mode_apps,
+            1 => text.mode_files,
+            2 => text.mode_actions,
+            _ => text.mode_clipboard,
+        }
+    }
+
     fn tray_menu(&self) {
         let hwnd = self.hwnd.get();
         let menu = unsafe { CreatePopupMenu() };
         if menu.is_null() {
             return;
         }
-        let open = wide(&format!("Mở Gonavo\t{}", self.hotkey.borrow().label));
-        let settings = wide("Cài đặt…");
-        let exit = wide("Thoát");
+        let lang = self.lang.get();
+        let text = strings(lang);
+        let open = wide(&format!(
+            "{}\t{}",
+            text.tray_open,
+            self.hotkey.borrow().label
+        ));
+        let settings = wide(text.tray_settings);
+        let exit = wide(text.tray_exit);
+        let update_release = self.available_update.borrow().clone();
+        let update_label = update_release
+            .as_ref()
+            .map(|release| wide(&format_tray_update(lang, &release.version)));
         let mut cursor = POINT::default();
         let chosen = unsafe {
             AppendMenuW(menu, MF_STRING, MENU_OPEN, open.as_ptr());
+            if let Some(label) = &update_label {
+                AppendMenuW(menu, MF_STRING, MENU_UPDATE, label.as_ptr());
+            }
             AppendMenuW(menu, MF_STRING, MENU_SETTINGS, settings.as_ptr());
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
             AppendMenuW(menu, MF_STRING, MENU_EXIT, exit.as_ptr());
@@ -1168,6 +1210,7 @@ impl Ui {
         };
         match chosen {
             MENU_OPEN => self.show(true),
+            MENU_UPDATE => settings_window::open_updates(hwnd, update_release),
             MENU_SETTINGS => settings_window::open(hwnd),
             MENU_EXIT => unsafe {
                 DestroyWindow(hwnd);
@@ -1192,12 +1235,22 @@ impl Ui {
 
     fn apply_settings(&self) {
         let settings = Settings::load();
+        let next_lang = settings.resolved_language();
+        let lang_changed = next_lang != self.lang.get();
         let wanted = if self.fixed_hotkey {
             None
         } else {
             Hotkey::parse(&settings.hotkey)
         };
         self.settings.replace(settings);
+        if lang_changed {
+            self.lang.set(next_lang);
+            if let Ok(fonts) = Fonts::new(next_lang) {
+                self.fonts.replace(fonts);
+            }
+            self.actions.replace(crate::actions::candidates(next_lang));
+            self.web_cache.borrow_mut().clear();
+        }
         if let Some(wanted) = wanted
             && (wanted.label != self.hotkey.borrow().label || !self.registered.get())
         {
@@ -1206,10 +1259,10 @@ impl Ui {
             if !self.register_hotkey() {
                 let failed = self.hotkey.replace(previous);
                 self.register_hotkey();
-                alert(&format!(
-                    "Phím tắt {} đang được ứng dụng khác dùng, nên Gonavo vẫn dùng {}.",
-                    failed.label,
-                    self.hotkey.borrow().label
+                alert(&format_hotkey_busy_keep(
+                    self.lang.get(),
+                    &failed.label,
+                    &self.hotkey.borrow().label,
                 ));
             }
             self.add_tray();
@@ -1217,6 +1270,8 @@ impl Ui {
         self.generation.set(self.generation.get() + 1);
         if self.mode.get() == Mode::Search && !self.field.borrow().text.is_empty() {
             self.changed();
+        } else if lang_changed {
+            self.arrange(self.unavailable.get());
         }
     }
 
@@ -1364,7 +1419,7 @@ impl Ui {
         self.web_suggestions.borrow_mut().clear();
         if self.trace.borrow().is_none() {
             self.web_pending
-                .replace(Some((generation, query.to_owned())));
+                .replace(Some((generation, query.to_owned(), self.lang.get())));
             unsafe { SetTimer(self.hwnd.get(), WEB_DEBOUNCE_TIMER, WEB_DEBOUNCE_MS, None) };
         }
     }
@@ -1402,7 +1457,7 @@ impl Ui {
             let found = if self.mode.get() == Mode::Apps {
                 launcher::ranked_with(query, self.apps.borrow().iter(), &learned, &usage)
             } else {
-                launcher::ranked_with(query, self.actions.iter(), &learned, &usage)
+                launcher::ranked_with(query, self.actions.borrow().iter(), &learned, &usage)
             };
             drop(usage);
             drop(learned);
@@ -1530,10 +1585,11 @@ impl Ui {
                         Err(_) => (Vec::new(), true),
                     };
                     let apps = self.apps.borrow();
+                    let actions = self.actions.borrow();
                     let pool: Vec<&Candidate> = if self.mode.get() == Mode::Files {
                         Vec::new()
                     } else {
-                        apps.iter().chain(&self.actions).collect()
+                        apps.iter().chain(actions.iter()).collect()
                     };
                     let settings = self.settings.borrow();
                     let mut files: Vec<Candidate> = files
@@ -1603,12 +1659,17 @@ impl Ui {
                         self.arrange(self.unavailable.get());
                     }
                 }
+                Update::AvailableUpdate(release) => {
+                    self.available_update.replace(Some(release));
+                }
                 _ => {}
             }
         }
     }
 
     fn arrange(&self, unavailable: bool) {
+        let lang = self.lang.get();
+        let text = strings(lang);
         let previous = self.item_at(self.selected.get()).map(|item| item.target);
         let mode = self.mode.get();
         let empty = self.items_query.borrow().is_empty();
@@ -1622,7 +1683,7 @@ impl Ui {
         match (mode, empty) {
             (Mode::Search, true) => {
                 y = 8.0;
-                for index in 0..MODES.len() {
+                for index in 0..MODE_SHORTCUTS.len() {
                     slots.push((Slot::Mode(index), rect(PAD, y, width, MODE_ROW)));
                     y += MODE_ROW;
                 }
@@ -1677,16 +1738,16 @@ impl Ui {
                 }
                 if items.is_empty() {
                     message = if empty {
-                        "Đang tải danh sách ứng dụng…"
+                        text.loading_apps
                     } else {
-                        "Không tìm thấy ứng dụng phù hợp."
+                        text.no_apps
                     }
                     .to_owned();
                 }
             }
             (Mode::Actions, _) => {
                 items = if empty {
-                    self.actions.clone()
+                    self.actions.borrow().clone()
                 } else {
                     self.found.borrow().clone()
                 };
@@ -1699,7 +1760,7 @@ impl Ui {
                     y += ROW;
                 }
                 if items.is_empty() {
-                    message = "Không tìm thấy thao tác phù hợp.".to_owned();
+                    message = text.no_actions.to_owned();
                 }
             }
             (Mode::Files, true) => {
@@ -1711,10 +1772,10 @@ impl Ui {
                             .cloned()
                             .collect();
                         if items.is_empty() {
-                            message = "Chưa có tệp nào mở gần đây.".to_owned();
+                            message = text.no_recent.to_owned();
                         }
                     }
-                    None => message = "Đang tải tệp gần đây…".to_owned(),
+                    None => message = text.loading_recent.to_owned(),
                 }
                 if !items.is_empty() {
                     slots.push((Slot::Head, rect(PAD, y, width, HEAD)));
@@ -1731,7 +1792,7 @@ impl Ui {
                 let mut pinned = Vec::new();
                 if chip.is_none() {
                     if mode == Mode::Search
-                        && let Some(answer) = calc::candidate(&query)
+                        && let Some(answer) = calc::candidate(&query, lang)
                     {
                         pinned.push(answer.target.clone());
                         items.push(answer);
@@ -1740,7 +1801,7 @@ impl Ui {
                         pinned.push(direct.target.clone());
                         items.push(direct);
                     } else if mode == Mode::Search
-                        && let Some(direct) = web::direct_candidate(&query)
+                        && let Some(direct) = web::direct_candidate(&query, lang)
                     {
                         pinned.push(direct.target.clone());
                         items.push(direct);
@@ -1775,7 +1836,7 @@ impl Ui {
                     } else {
                         Vec::new()
                     };
-                    let web_items = web::candidates(&query, &suggestions);
+                    let web_items = web::candidates(&query, &suggestions, lang);
                     if !web_items.is_empty() {
                         slots.push((Slot::Head, rect(PAD, y, width, HEAD)));
                         y += HEAD;
@@ -1789,9 +1850,9 @@ impl Ui {
                 }
                 if items.is_empty() {
                     message = if unavailable && (chip.is_some() || found.is_empty()) {
-                        UNAVAILABLE
+                        text.service_unavailable
                     } else {
-                        "Không tìm thấy kết quả phù hợp."
+                        text.no_results
                     }
                     .to_owned();
                 }
@@ -2181,7 +2242,7 @@ impl Ui {
                     return;
                 };
                 let query = self.items_query.borrow().clone();
-                if open_target(self.hwnd.get(), &item) {
+                if open_target(self.hwnd.get(), &item, self.lang.get()) {
                     if item.kind == Kind::Application {
                         let target = item.target.clone();
                         thread::spawn(move || usage::record(&target));
@@ -2194,7 +2255,7 @@ impl Ui {
                     self.hide();
                 } else {
                     self.message
-                        .replace("Không mở được mục đã chọn.".to_owned());
+                        .replace(strings(self.lang.get()).open_failed.to_owned());
                     self.invalidate();
                 }
             }
@@ -2330,20 +2391,21 @@ impl Ui {
             return;
         }
         let location = launcher::file_location(&item);
+        let text = strings(self.lang.get());
         let open_label = match item.kind {
-            Kind::Calc => wide("Sao chép kết quả\tEnter"),
-            Kind::Web => wide("Mở trong trình duyệt\tEnter"),
-            _ => wide("Mở\tEnter"),
+            Kind::Calc => wide(text.menu_copy_result),
+            Kind::Web => wide(text.menu_open_browser),
+            _ => wide(text.menu_open),
         };
-        let reveal_label = wide("Mở vị trí tệp\tCtrl+Enter");
+        let reveal_label = wide(text.menu_reveal);
         let copy_label = if item.kind == Kind::Web {
-            wide("Sao chép địa chỉ web\tCtrl+Shift+C")
+            wide(text.menu_copy_url)
         } else {
-            wide("Sao chép đường dẫn\tCtrl+Shift+C")
+            wide(text.menu_copy_path)
         };
-        let admin_label = wide("Chạy bằng quyền quản trị\tCtrl+Shift+Enter");
-        let pin_label = wide("Ghim vào Truy cập nhanh");
-        let props_label = wide("Thuộc tính");
+        let admin_label = wide(text.menu_run_admin);
+        let pin_label = wide(text.menu_pin_quick);
+        let props_label = wide(text.menu_properties);
         let (x, y) = at.unwrap_or_else(|| self.menu_anchor(index));
         self.menu_open.set(true);
         let chosen = unsafe {
@@ -2616,6 +2678,7 @@ impl Ui {
     }
 
     fn draw_field(&self, painter: &Painter) -> windows::core::Result<()> {
+        let fonts = self.fonts.borrow();
         let field = self.field.borrow();
         let theme = painter.theme;
         let left = FIELD_X;
@@ -2624,14 +2687,12 @@ impl Ui {
         let caret_top = BAR / 2.0 - CARET_HALF;
         if field.text.is_empty() && field.composition.is_empty() {
             let placeholder = match self.mode.get() {
-                Mode::Search => PLACEHOLDER,
-                Mode::Apps => MODES[0].0,
-                Mode::Files => MODES[1].0,
-                Mode::Actions => MODES[2].0,
+                Mode::Search => strings(self.lang.get()).placeholder,
+                Mode::Apps => self.mode_name(0),
+                Mode::Files => self.mode_name(1),
+                Mode::Actions => self.mode_name(2),
             };
-            let layout = self
-                .fonts
-                .layout(&utf16(placeholder), &self.fonts.field, width, BAR)?;
+            let layout = fonts.layout(&utf16(placeholder), &fonts.field, width, BAR)?;
             painter.text(&layout, left, 0.0, theme.placeholder)?;
             return Ok(());
         }
@@ -2639,9 +2700,7 @@ impl Ui {
         let mut shown = field.text[..caret].to_vec();
         shown.extend_from_slice(&field.composition);
         shown.extend_from_slice(&field.text[caret..]);
-        let layout = self
-            .fonts
-            .layout(&shown, &self.fonts.field, 100_000.0, BAR)?;
+        let layout = fonts.layout(&shown, &fonts.field, 100_000.0, BAR)?;
         let caret_at = caret + field.composition.len();
         let caret_x = position_x(&layout, caret_at)?;
         let text_width = text_width(&layout)?;
@@ -2674,9 +2733,7 @@ impl Ui {
         }
         let completion = self.completion();
         if let Some(rest) = &completion {
-            let rest = self
-                .fonts
-                .layout(&utf16(rest), &self.fonts.field, 100_000.0, BAR)?;
+            let rest = fonts.layout(&utf16(rest), &fonts.field, 100_000.0, BAR)?;
             painter.text(&rest, x + text_width, 0.0, theme.placeholder)?;
         }
         self.place_ime(x + caret_x);
@@ -2719,14 +2776,14 @@ impl Ui {
     }
 
     fn draw_chips(&self, painter: &Painter) -> windows::core::Result<()> {
+        let fonts = self.fonts.borrow();
+        let lang = self.lang.get();
         let theme = painter.theme;
         let mut areas = Vec::with_capacity(CHIPS.len());
         let mut x = 20.0;
         for (index, category) in CHIPS.iter().enumerate() {
-            let label = utf16(category.chip());
-            let measure = self
-                .fonts
-                .layout(&label, &self.fonts.chip, 1000.0, CHIP_HALF * 2.0)?;
+            let label = utf16(category.chip(lang));
+            let measure = fonts.layout(&label, &fonts.chip, 1000.0, CHIP_HALF * 2.0)?;
             let width = text_width(&measure)? + 24.0;
             let area = rect(x, CHIP_CENTER - CHIP_HALF, width, CHIP_HALF * 2.0);
             if area.right > WIDTH - PAD {
@@ -2739,9 +2796,7 @@ impl Ui {
             if !on {
                 painter.rim(area, CHIP_HALF, 0.6)?;
             }
-            let layout = self
-                .fonts
-                .layout(&label, &self.fonts.chip, width, CHIP_HALF * 2.0)?;
+            let layout = fonts.layout(&label, &fonts.chip, width, CHIP_HALF * 2.0)?;
             let color = if on { theme.selected_text } else { theme.text };
             painter.text(&layout, area.left, area.top, color)?;
             areas.push(area);
@@ -2757,6 +2812,7 @@ impl Ui {
         area: D2D_RECT_F,
         name: &str,
     ) -> windows::core::Result<()> {
+        let fonts = self.fonts.borrow();
         let size = area.right - area.left;
         let inner = D2D_RECT_F {
             left: area.left + size * 0.04,
@@ -2784,9 +2840,9 @@ impl Ui {
             .chars()
             .find(|c| c.is_alphanumeric())
             .map_or_else(|| "?".to_owned(), |c| c.to_uppercase().collect());
-        let layout = self.fonts.layout(
+        let layout = fonts.layout(
             &utf16(&initial),
-            &self.fonts.initial,
+            &fonts.initial,
             inner.right - inner.left,
             inner.bottom - inner.top,
         )?;
@@ -2827,22 +2883,17 @@ impl Ui {
         index: usize,
         area: D2D_RECT_F,
     ) -> windows::core::Result<()> {
+        let fonts = self.fonts.borrow();
         let theme = painter.theme;
-        let (name, shortcut) = MODES[index];
+        let name = self.mode_name(index);
+        let shortcut = MODE_SHORTCUTS[index];
         let middle = (area.top + area.bottom) / 2.0;
         painter.glyph(index, area.left + 24.0, middle, theme.text)?;
         let x = area.left + 58.0;
         let height = area.bottom - area.top;
-        let title = self.fonts.layout(
-            &utf16(name),
-            &self.fonts.title,
-            area.right - 90.0 - x,
-            height,
-        )?;
+        let title = fonts.layout(&utf16(name), &fonts.title, area.right - 90.0 - x, height)?;
         painter.text(&title, x, area.top, theme.text)?;
-        let keys = self
-            .fonts
-            .layout(&utf16(shortcut), &self.fonts.title, 112.0, height)?;
+        let keys = fonts.layout(&utf16(shortcut), &fonts.title, 112.0, height)?;
         unsafe { keys.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING) }?;
         painter.text(&keys, area.right - 140.0, area.top, theme.muted)
     }
@@ -2856,6 +2907,8 @@ impl Ui {
         area: D2D_RECT_F,
         selected: bool,
     ) -> windows::core::Result<()> {
+        let fonts = self.fonts.borrow();
+        let lang = self.lang.get();
         let theme = painter.theme;
         let top = area.top;
         let middle = top + ROW / 2.0;
@@ -2895,9 +2948,7 @@ impl Ui {
         let x = area.left + 68.0;
         let arrow_pad = if item.kind == Kind::Web { 28.0 } else { 0.0 };
         let width = area.right - 14.0 - arrow_pad - x;
-        let title = self
-            .fonts
-            .layout(&utf16(&item.name), &self.fonts.title, width, 22.0)?;
+        let title = fonts.layout(&utf16(&item.name), &fonts.title, width, 22.0)?;
         if item.kind != Kind::Calc {
             for range in matched_ranges(&item.name, &self.items_query.borrow()) {
                 unsafe { title.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, range) }?;
@@ -2925,7 +2976,7 @@ impl Ui {
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_else(|| item.detail.clone())
         };
-        let subtitle = match (category.noun(), place.is_empty()) {
+        let subtitle = match (category.noun(lang), place.is_empty()) {
             ("", _) => place,
             (noun, true) => noun.to_owned(),
             (noun, false) => format!("{noun} · {place}"),
@@ -2942,15 +2993,11 @@ impl Ui {
             theme.muted
         };
         if !subtitle.is_empty() {
-            let layout = self
-                .fonts
-                .layout(&utf16(&subtitle), &self.fonts.subtitle, width, 20.0)?;
+            let layout = fonts.layout(&utf16(&subtitle), &fonts.subtitle, width, 20.0)?;
             painter.text(&layout, x, top + 33.0, muted)?;
         }
         if item.kind == Kind::Web {
-            let arrow = self
-                .fonts
-                .layout(&utf16("\u{2197}"), &self.fonts.title, 24.0, ROW)?;
+            let arrow = fonts.layout(&utf16("\u{2197}"), &fonts.title, 24.0, ROW)?;
             unsafe { arrow.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING) }?;
             painter.text(&arrow, area.right - 38.0, top, muted)?;
         }
@@ -2965,13 +3012,12 @@ impl Ui {
         item: &Candidate,
         area: D2D_RECT_F,
     ) -> windows::core::Result<()> {
+        let fonts = self.fonts.borrow();
         let middle = (area.left + area.right) / 2.0;
         let icon = rect(middle - APP_ICON / 2.0, area.top + 10.0, APP_ICON, APP_ICON);
         self.draw_icon(painter, icons, key, icon, &item.name)?;
         let width = area.right - area.left - 8.0;
-        let name = self
-            .fonts
-            .layout(&utf16(&item.name), &self.fonts.cell, width, 18.0)?;
+        let name = fonts.layout(&utf16(&item.name), &fonts.cell, width, 18.0)?;
         painter.text(&name, area.left + 4.0, area.top + 78.0, painter.theme.text)
     }
 
@@ -2981,6 +3027,8 @@ impl Ui {
         keys: &[(usize, String)],
         bottom: f32,
     ) -> windows::core::Result<()> {
+        let fonts = self.fonts.borrow();
+        let text = strings(self.lang.get());
         let theme = painter.theme;
         let top = self.list_top();
         painter.clip_aliased(rect(0.0, top, WIDTH, bottom - 1.0 - top));
@@ -3025,13 +3073,13 @@ impl Ui {
                         Some((Slot::Row(next), _))
                             if items.get(*next).is_some_and(|item| item.kind == Kind::Web) =>
                         {
-                            "Gợi ý trên web"
+                            text.head_web
                         }
-                        _ => "Gần đây",
+                        _ => text.head_recent,
                     };
-                    let layout = self.fonts.layout(
+                    let layout = fonts.layout(
                         &utf16(heading),
-                        &self.fonts.head,
+                        &fonts.head,
                         area.right - area.left - 20.0,
                         area.bottom - area.top - 8.0,
                     )?;
@@ -3046,9 +3094,9 @@ impl Ui {
                 )?,
                 Slot::Note => {
                     let message = self.message.borrow();
-                    let layout = self.fonts.layout(
+                    let layout = fonts.layout(
                         &utf16(&message),
-                        &self.fonts.title,
+                        &fonts.title,
                         area.right - area.left - 36.0,
                         ROW,
                     )?;
@@ -3877,12 +3925,12 @@ fn reveal_target(hwnd: HWND, target: &Path) -> bool {
     }
 }
 
-fn open_target(hwnd: HWND, item: &Candidate) -> bool {
+fn open_target(hwnd: HWND, item: &Candidate, lang: Language) -> bool {
     if item.kind == Kind::Calc {
         return copy_to_clipboard(hwnd, &item.target.to_string_lossy());
     }
     if item.kind == Kind::Action {
-        return crate::actions::run(hwnd, &item.target.to_string_lossy());
+        return crate::actions::run(hwnd, &item.target.to_string_lossy(), lang);
     }
     if item.kind == Kind::Directory {
         let shell: windows::core::Result<IShellDispatch> =

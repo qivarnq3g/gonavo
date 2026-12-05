@@ -19,11 +19,13 @@ Gonavo reads the NTFS Master File Table (MFT) and tracks changes live through th
   - Direct URL (`https://...`, `www....`) and absolute local path (`D:\Projects\...`) opening.
   - Windows Actions mode (power/session controls, Settings pages, system tools) and optional Google web search suggestions.
   - Right-click context menu (and `Shift+F10`) with shortcut hints, Open file location, Copy path, Run as administrator, Pin to Quick Access, and Properties.
+- **Built-in GitHub updater:** Checks GitHub Releases directly from Settings (About -> Updates) or `gonavo update`, downloads the verified release archive, and runs the installer with UAC.
+- **Multi-language interface (9 languages + Auto):** Automatically follows Windows UI language or lets you switch live in Settings between English, Vietnamese (Tiếng Việt), Simplified Chinese (简体中文), Japanese (日本語), Russian (Русский), Korean (한국어), Spanish (Español), French (Français), and German (Deutsch).
 
 ## Installation
 
 1. Download the latest `gonavo-v*-x86_64-pc-windows-msvc.zip` from [GitHub Releases](https://github.com/qivarnq3g/gonavo/releases/latest) and extract it.
-2. Open **PowerShell as Administrator** in the extracted folder and run:
+2. Open PowerShell as Administrator in the extracted folder and run:
 
 ```powershell
 .\gonavo.exe install
@@ -62,6 +64,7 @@ gonavo query "report .pdf"   # Query the running Gonavo service as a standard us
 gonavo launch [Ctrl+Shift+J] # Run the launcher directly with a custom hotkey
 gonavo install               # Install service and launcher (Administrator)
 gonavo uninstall             # Remove service, files and autostart (Administrator)
+gonavo update                # Check GitHub Releases and install the latest version
 gonavo index D:              # Build or refresh an index cache (Administrator)
 gonavo search D: "report"    # Diagnostic direct NTFS search (Administrator)
 ```
@@ -84,7 +87,7 @@ Built binaries are written to `target\release\gonavo.exe` and `target\release\go
 - `src/ntfs.rs` & `src/catalog.rs` - Direct NTFS MFT scanner, USN Journal incremental updater, and compact in-memory search index.
 - `src/service.rs`, `src/broker.rs`, `src/pipe.rs`, `src/visibility.rs` - Windows service serving queries over a named pipe while impersonating the caller to enforce NTFS permissions.
 - `src/fuzzy.rs`, `src/usage.rs`, `src/launcher.rs` - fzf-style scoring, usage/learned ranking, Start Menu / AppsFolder discovery, and file location resolution.
-- `src/calc.rs`, `src/actions.rs`, `src/web.rs` - Offline math evaluator, Windows system actions, direct URL handling, and Google Suggest WinHTTP client.
+- `src/calc.rs`, `src/actions.rs`, `src/web.rs`, `src/update.rs`, `src/i18n.rs` - Offline math evaluator, localized Windows system actions, direct URL handling, Google Suggest WinHTTP client, GitHub Releases updater, and 9-language localization.
 - `src/launcher_window.rs`, `src/glass.rs`, `src/icons.rs`, `src/settings_window.rs` - Native Win32 + Direct2D + Windows.UI.Composition UI and Settings app.
 
 ## License

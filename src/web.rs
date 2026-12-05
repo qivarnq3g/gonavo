@@ -1,4 +1,5 @@
 use crate::catalog::fold;
+use crate::i18n::{Language, format_web_search, strings};
 use crate::launcher::{Candidate, Kind};
 use crate::pipe::wide;
 use std::collections::HashSet;
@@ -85,11 +86,11 @@ pub fn direct_url(query: &str) -> Option<String> {
     None
 }
 
-pub fn direct_candidate(query: &str) -> Option<Candidate> {
+pub fn direct_candidate(query: &str, lang: Language) -> Option<Candidate> {
     let url = direct_url(query)?;
     Some(Candidate {
         name: url.clone(),
-        detail: "Mở địa chỉ web".to_owned(),
+        detail: strings(lang).web_direct_detail.to_owned(),
         kind: Kind::Web,
         target: OsString::from(url),
         shell_item: None,
@@ -97,18 +98,18 @@ pub fn direct_candidate(query: &str) -> Option<Candidate> {
     })
 }
 
-pub fn suggest(query: &str) -> Vec<String> {
+pub fn suggest(query: &str, lang: Language) -> Vec<String> {
     let query = query.trim();
     if query.is_empty() {
         return Vec::new();
     }
-    let Some(body) = fetch(query) else {
+    let Some(body) = fetch(query, lang.google_hl()) else {
         return Vec::new();
     };
     parse_suggestions(&body)
 }
 
-fn fetch(query: &str) -> Option<String> {
+fn fetch(query: &str, hl: &str) -> Option<String> {
     let agent = wide("Gonavo/0.1");
     let session = Handle::new(unsafe {
         WinHttpOpen(
@@ -128,7 +129,8 @@ fn fetch(query: &str) -> Option<String> {
 
     let verb = wide("GET");
     let path = wide(&format!(
-        "/complete/search?client=firefox&hl=vi&ie=utf-8&oe=utf-8&q={}",
+        "/complete/search?client=firefox&hl={}&ie=utf-8&oe=utf-8&q={}",
+        hl,
         encode_query(query)
     ));
     let request = Handle::new(unsafe {
@@ -200,17 +202,18 @@ fn fetch(query: &str) -> Option<String> {
     Some(String::from_utf8_lossy(&body).into_owned())
 }
 
-pub fn candidates(query: &str, suggestions: &[String]) -> Vec<Candidate> {
+pub fn candidates(query: &str, suggestions: &[String], lang: Language) -> Vec<Candidate> {
     let query = query.trim();
     if query.is_empty() {
         return Vec::new();
     }
+    let text = strings(lang);
     let mut items = Vec::with_capacity(MAX_ITEMS);
     let mut seen = HashSet::new();
     seen.insert(fold(query));
     items.push(Candidate {
-        name: format!("Tìm trên Google “{query}”"),
-        detail: "Tìm kiếm trên web".to_owned(),
+        name: format_web_search(lang, query),
+        detail: text.web_search_detail.to_owned(),
         kind: Kind::Web,
         target: OsString::from(search_url(query)),
         shell_item: None,
@@ -220,15 +223,15 @@ pub fn candidates(query: &str, suggestions: &[String]) -> Vec<Candidate> {
         if items.len() >= MAX_ITEMS {
             break;
         }
-        let text = suggestion.trim();
-        if text.is_empty() || !seen.insert(fold(text)) {
+        let suggestion_text = suggestion.trim();
+        if suggestion_text.is_empty() || !seen.insert(fold(suggestion_text)) {
             continue;
         }
         items.push(Candidate {
-            name: text.to_owned(),
-            detail: "Gợi ý trên web".to_owned(),
+            name: suggestion_text.to_owned(),
+            detail: text.web_suggestion_detail.to_owned(),
             kind: Kind::Web,
-            target: OsString::from(search_url(text)),
+            target: OsString::from(search_url(suggestion_text)),
             shell_item: None,
             keywords: "",
         });
@@ -421,7 +424,7 @@ mod tests {
         .into_iter()
         .map(str::to_owned)
         .collect();
-        let items = candidates("thời tiết", &suggestions);
+        let items = candidates("thời tiết", &suggestions, Language::Vi);
         assert_eq!(items.len(), MAX_ITEMS);
         assert_eq!(items[0].name, "Tìm trên Google “thời tiết”");
         assert_eq!(items[1].name, "thời tiết hôm nay");

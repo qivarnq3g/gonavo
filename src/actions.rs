@@ -1,3 +1,4 @@
+use crate::i18n::{Language, action_name, strings};
 use crate::launcher::{Candidate, Kind};
 use crate::pipe::wide;
 use std::ffi::OsString;
@@ -344,16 +345,26 @@ pub const ACTIONS: &[Action] = &[
     ),
 ];
 
-pub fn candidates() -> Vec<Candidate> {
+pub fn candidates(lang: Language) -> Vec<Candidate> {
+    let text = strings(lang);
     ACTIONS
         .iter()
-        .map(|action| Candidate {
-            name: action.name.to_owned(),
-            detail: action.group.to_owned(),
-            kind: Kind::Action,
-            target: OsString::from(action.target),
-            shell_item: None,
-            keywords: action.keywords,
+        .map(|action| {
+            let group = match action.group {
+                SYSTEM => text.group_system,
+                SETTING => text.group_settings,
+                _ => text.group_tools,
+            };
+            Candidate {
+                name: action_name(lang, action.target)
+                    .unwrap_or(action.name)
+                    .to_owned(),
+                detail: group.to_owned(),
+                kind: Kind::Action,
+                target: OsString::from(action.target),
+                shell_item: None,
+                keywords: action.keywords,
+            }
         })
         .collect()
 }
@@ -414,31 +425,19 @@ fn shell(hwnd: HWND, file: &str, parameters: &str) -> bool {
     result as isize > 32
 }
 
-pub fn run(hwnd: HWND, target: &str) -> bool {
+pub fn run(hwnd: HWND, target: &str, lang: Language) -> bool {
     let Some(command) = target.strip_prefix(COMMAND_PREFIX) else {
         return shell(hwnd, target, "");
     };
+    let text = strings(lang);
     match command {
         "lock" => unsafe { LockWorkStation() != 0 },
         "sleep" => unsafe { SetSuspendState(false, false, false) },
-        "restart" => {
-            !confirm(
-                hwnd,
-                "Khởi động lại máy ngay bây giờ? Hãy lưu công việc đang mở trước.",
-            ) || shell(hwnd, "shutdown.exe", "/r /t 0")
-        }
+        "restart" => !confirm(hwnd, text.confirm_restart) || shell(hwnd, "shutdown.exe", "/r /t 0"),
         "shutdown" => {
-            !confirm(
-                hwnd,
-                "Tắt máy ngay bây giờ? Hãy lưu công việc đang mở trước.",
-            ) || shell(hwnd, "shutdown.exe", "/s /t 0")
+            !confirm(hwnd, text.confirm_shutdown) || shell(hwnd, "shutdown.exe", "/s /t 0")
         }
-        "signout" => {
-            !confirm(
-                hwnd,
-                "Đăng xuất khỏi Windows ngay bây giờ? Hãy lưu công việc đang mở trước.",
-            ) || shell(hwnd, "shutdown.exe", "/l")
-        }
+        "signout" => !confirm(hwnd, text.confirm_signout) || shell(hwnd, "shutdown.exe", "/l"),
         "empty-bin" => {
             unsafe { SHEmptyRecycleBinW(null_mut(), null(), 0) };
             true
@@ -467,7 +466,7 @@ mod tests {
 
     #[test]
     fn finds_settings_by_vietnamese_name_or_keyword() {
-        let actions = candidates();
+        let actions = candidates(Language::Vi);
         let names = |query: &str| -> Vec<String> {
             crate::launcher::ranked(query, actions.iter())
                 .into_iter()
