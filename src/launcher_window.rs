@@ -1,4 +1,5 @@
 use crate::broker;
+use crate::calc;
 use crate::catalog::fold;
 use crate::fuzzy;
 use crate::glass::{Scene, Shape};
@@ -16,7 +17,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::mem::{ManuallyDrop, size_of};
 use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -57,11 +58,16 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::{BOOL, BSTR, Interface, PCWSTR};
 use windows_numerics::Vector2;
-use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, GlobalFree};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows_sys::Win32::UI::Controls::{EM_GETSEL, EM_REPLACESEL, EM_SETLIMITTEXT, EM_SETSEL};
@@ -125,6 +131,7 @@ const APP_ICON: f32 = 64.0;
 const RULE_GAP: f32 = 15.0;
 const RECENT_LIMIT: usize = 40;
 const RECENT_TTL: Duration = Duration::from_secs(5);
+const APPS_TTL: Duration = Duration::from_secs(60);
 const MODES: [(&str, &str); 4] = [
     ("Ứng dụng", "Ctrl 1"),
     ("Tệp", "Ctrl 2"),
@@ -133,6 +140,7 @@ const MODES: [(&str, &str); 4] = [
 ];
 const ACTION_GLYPH: usize = 2;
 const WEB_GLYPH: usize = 4;
+const CALC_GLYPH: usize = 5;
 const CHIPS: [Category; 5] = [
     Category::Document,
     Category::Folder,
@@ -166,6 +174,7 @@ enum Category {
     Media,
     Other,
     Web,
+    Calc,
 }
 
 impl Category {
@@ -174,6 +183,7 @@ impl Category {
             Kind::Application => Self::Application,
             Kind::Action => Self::Action,
             Kind::Web => Self::Web,
+            Kind::Calc => Self::Calc,
             Kind::Directory => Self::Folder,
             Kind::File => {
                 let extension = Path::new(&item.target)
@@ -203,6 +213,7 @@ impl Category {
             Self::Media => "Nhạc và phim",
             Self::Other => "Khác",
             Self::Web => "Web",
+            Self::Calc => "Máy tính",
         }
     }
 
@@ -212,7 +223,7 @@ impl Category {
             Self::Document => "Tài liệu",
             Self::Folder => "Thư mục",
             Self::Image => "Hình ảnh",
-            Self::Action | Self::Media | Self::Other | Self::Web => "",
+            Self::Action | Self::Media | Self::Other | Self::Web | Self::Calc => "",
         }
     }
 }
@@ -367,6 +378,8 @@ struct Ui {
     caret_on: Cell<bool>,
     mouse: Cell<(i32, i32)>,
     apps: RefCell<Vec<Candidate>>,
+    apps_at: Cell<Option<Instant>>,
+    apps_refreshing: Cell<bool>,
     actions: Vec<Candidate>,
     found: RefCell<Vec<Candidate>>,
     items: RefCell<Vec<Candidate>>,
@@ -375,6 +388,7 @@ struct Ui {
     icon_channel: RefCell<Option<(Sender<Request>, Receiver<Image>)>>,
     outgoing: Sender<Work>,
     incoming: Receiver<Update>,
+    updates: Sender<Update>,
     web_outgoing: Sender<(u64, String)>,
     web_pending: RefCell<Option<(u64, String)>>,
     web_query: RefCell<String>,
@@ -492,6 +506,8 @@ fn run_window(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
         caret_on: Cell::new(true),
         mouse: Cell::new((i32::MIN, i32::MIN)),
         apps: RefCell::new(Vec::new()),
+        apps_at: Cell::new(None),
+        apps_refreshing: Cell::new(true),
         actions: crate::actions::candidates(),
         found: RefCell::new(Vec::new()),
         items: RefCell::new(Vec::new()),
@@ -500,6 +516,7 @@ fn run_window(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
         icon_channel: RefCell::new(None),
         outgoing,
         incoming,
+        updates: updates.clone(),
         web_outgoing,
         web_pending: RefCell::new(None),
         web_query: RefCell::new(String::new()),
@@ -1189,8 +1206,30 @@ impl Ui {
         }
     }
 
+    fn maybe_refresh_apps(&self) {
+        if self.apps_refreshing.get() {
+            return;
+        }
+        let stale = self
+            .apps_at
+            .get()
+            .is_some_and(|at| at.elapsed() >= APPS_TTL);
+        if !stale {
+            return;
+        }
+        self.apps_refreshing.set(true);
+        let updates = self.updates.clone();
+        let handle = self.hwnd.get() as usize;
+        thread::spawn(move || {
+            if updates.send(Update::Apps(launcher::applications())).is_ok() {
+                unsafe { PostMessageW(handle as HWND, WORK_DONE, 0, 0) };
+            }
+        });
+    }
+
     fn show(&self, select: bool) {
         let hwnd = self.hwnd.get();
+        self.maybe_refresh_apps();
         self.theme.set(theme());
         self.place();
         if unsafe { IsWindowVisible(hwnd) } == 0 {
@@ -1285,6 +1324,8 @@ impl Ui {
             && self.chip.get().is_none()
             && !query.is_empty()
             && crate::catalog::Query::parse(query).extensions.is_empty()
+            && calc::evaluate(query).is_none()
+            && direct_path_candidate(query).is_none()
     }
 
     fn cancel_web(&self) {
@@ -1456,6 +1497,8 @@ impl Ui {
             match update {
                 Update::Apps(apps) => {
                     self.apps.replace(apps);
+                    self.apps_at.set(Some(Instant::now()));
+                    self.apps_refreshing.set(false);
                     if self.mode.get() == Mode::Apps {
                         self.changed();
                     }
@@ -1669,15 +1712,41 @@ impl Ui {
                 }
             }
             _ => {
+                let query = self.items_query.borrow().clone();
                 let found = self.found.borrow();
-                let best = found.first().filter(|item| allowed(item)).cloned();
+                let mut pinned = Vec::new();
+                if chip.is_none() {
+                    if mode == Mode::Search
+                        && let Some(answer) = calc::candidate(&query)
+                    {
+                        pinned.push(answer.target.clone());
+                        items.push(answer);
+                    }
+                    if let Some(direct) = direct_path_candidate(&query) {
+                        pinned.push(direct.target.clone());
+                        items.push(direct);
+                    } else if mode == Mode::Search
+                        && let Some(direct) = web::direct_candidate(&query)
+                    {
+                        pinned.push(direct.target.clone());
+                        items.push(direct);
+                    }
+                }
+                let best = found
+                    .first()
+                    .filter(|item| allowed(item) && !pinned.contains(&item.target))
+                    .cloned();
                 items.extend(best);
                 for (category, limit) in GROUPS {
                     items.extend(
                         found
                             .iter()
                             .skip(1)
-                            .filter(|item| Category::of(item) == category && allowed(item))
+                            .filter(|item| {
+                                Category::of(item) == category
+                                    && allowed(item)
+                                    && !pinned.contains(&item.target)
+                            })
                             .take(limit)
                             .cloned(),
                     );
@@ -1686,7 +1755,6 @@ impl Ui {
                     slots.push((Slot::Row(index), rect(PAD, y, width, ROW)));
                     y += ROW;
                 }
-                let query = self.items_query.borrow().clone();
                 if self.web_eligible(&query) {
                     let suggestions = if *self.web_query.borrow() == query {
                         self.web_suggestions.borrow().clone()
@@ -1976,7 +2044,7 @@ impl Ui {
             return None;
         }
         let item = self.item_at(self.selected.get())?;
-        if item.kind == Kind::Web {
+        if matches!(item.kind, Kind::Web | Kind::Calc) {
             return None;
         }
         let name = item.name;
@@ -2039,7 +2107,11 @@ impl Ui {
             }
             VK_RETURN => {
                 if self.highlight_visible() {
-                    self.open(self.selected.get());
+                    if control {
+                        self.reveal_in_explorer(self.selected.get());
+                    } else {
+                        self.open(self.selected.get());
+                    }
                 }
             }
             VK_ESCAPE => {
@@ -2082,7 +2154,7 @@ impl Ui {
                         let target = item.target.clone();
                         thread::spawn(move || usage::record(&target));
                     }
-                    if item.kind != Kind::Web && !query.trim().is_empty() {
+                    if !matches!(item.kind, Kind::Web | Kind::Calc) && !query.trim().is_empty() {
                         self.learned.borrow_mut().add(&query, &item.target);
                         let target = item.target.clone();
                         thread::spawn(move || usage::record_learned(&query, &target));
@@ -2095,6 +2167,26 @@ impl Ui {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn reveal_in_explorer(&self, index: usize) {
+        if self.searching.get() {
+            return;
+        }
+        let Some(item) = self.item_at(index) else {
+            return;
+        };
+        if !matches!(item.kind, Kind::File | Kind::Directory) {
+            self.open(index);
+            return;
+        }
+        if reveal_target(self.hwnd.get(), &item.target) {
+            self.hide();
+        } else {
+            self.message
+                .replace("Không mở được vị trí tệp đã chọn.".to_owned());
+            self.invalidate();
         }
     }
 
@@ -2561,7 +2653,7 @@ impl Ui {
         let top = area.top;
         let middle = top + ROW / 2.0;
         let icon = rect(area.left + 18.0, middle - ICON / 2.0, ICON, ICON);
-        if key == "glyph:web" {
+        if key == "glyph:web" || key == "glyph:calc" {
             let fill = if theme.glass {
                 D2D1_COLOR_F {
                     a: 0.28,
@@ -2570,9 +2662,14 @@ impl Ui {
             } else {
                 theme.tile
             };
+            let glyph = if key == "glyph:calc" {
+                CALC_GLYPH
+            } else {
+                WEB_GLYPH
+            };
             painter.round(icon, ICON * 0.225, fill)?;
             painter.glyph(
-                WEB_GLYPH,
+                glyph,
                 (icon.left + icon.right) / 2.0,
                 (icon.top + icon.bottom) / 2.0,
                 theme.text,
@@ -2594,8 +2691,10 @@ impl Ui {
         let title = self
             .fonts
             .layout(&utf16(&item.name), &self.fonts.title, width, 22.0)?;
-        for range in matched_ranges(&item.name, &self.items_query.borrow()) {
-            unsafe { title.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, range) }?;
+        if item.kind != Kind::Calc {
+            for range in matched_ranges(&item.name, &self.items_query.borrow()) {
+                unsafe { title.SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, range) }?;
+            }
         }
         let text = if selected {
             theme.selected_text
@@ -2605,7 +2704,7 @@ impl Ui {
         let category = Category::of(item);
         let place = if item.kind == Kind::Application {
             String::new()
-        } else if item.kind == Kind::Web {
+        } else if matches!(item.kind, Kind::Web | Kind::Calc) {
             item.detail.clone()
         } else if item.kind == Kind::Action {
             if self.mode.get() == Mode::Actions && self.items_query.borrow().is_empty() {
@@ -2971,6 +3070,12 @@ impl<'a> Painter<'a> {
                     );
                 }
             }
+            5 => {
+                self.outline(rect(x - 8.0, y - 9.5, 16.0, 19.0), 2.8, color, 1.5);
+                self.path(&at(&[(-4.5, -5.0), (4.5, -5.0)]), false, color)?;
+                self.path(&at(&[(-4.5, 0.5), (4.5, 0.5)]), false, color)?;
+                self.path(&at(&[(-4.5, 5.0), (4.5, 5.0)]), false, color)?;
+            }
             _ => {
                 self.path(
                     &at(&[
@@ -3320,6 +3425,7 @@ fn icon_source(item: &Candidate) -> (String, Source) {
             None => (format!("glyph:{target}"), Source::Path(OsString::new())),
         },
         Kind::Web => ("glyph:web".to_owned(), Source::Path(OsString::new())),
+        Kind::Calc => ("glyph:calc".to_owned(), Source::Path(OsString::new())),
         Kind::Application => (
             format!("app:{target}"),
             item.shell_item
@@ -3443,7 +3549,81 @@ fn theme() -> Theme {
     }
 }
 
+fn direct_path_candidate(query: &str) -> Option<Candidate> {
+    let trimmed = query.trim();
+    let cleaned = trimmed
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .unwrap_or(trimmed)
+        .trim();
+    if cleaned.is_empty() || (!cleaned.contains('\\') && !cleaned.contains('/')) {
+        return None;
+    }
+    let path = Path::new(cleaned);
+    if !path.is_absolute() || std::fs::symlink_metadata(path).is_err() {
+        return None;
+    }
+    launcher::from_path(PathBuf::from(cleaned))
+}
+
+fn copy_to_clipboard(hwnd: HWND, text: &str) -> bool {
+    let units: Vec<u16> = text.encode_utf16().chain([0]).collect();
+    let bytes = units.len() * size_of::<u16>();
+    unsafe {
+        if OpenClipboard(hwnd) == 0 {
+            return false;
+        }
+        let ok = EmptyClipboard() != 0 && {
+            let handle = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            if handle.is_null() {
+                false
+            } else {
+                let locked = GlobalLock(handle) as *mut u16;
+                if locked.is_null() {
+                    GlobalFree(handle);
+                    false
+                } else {
+                    std::ptr::copy_nonoverlapping(units.as_ptr(), locked, units.len());
+                    GlobalUnlock(handle);
+                    if SetClipboardData(u32::from(CF_UNICODETEXT), handle).is_null() {
+                        GlobalFree(handle);
+                        false
+                    } else {
+                        true
+                    }
+                }
+            }
+        };
+        CloseClipboard();
+        ok
+    }
+}
+
+fn reveal_target(hwnd: HWND, target: &OsString) -> bool {
+    let path = target.to_string_lossy().replace('"', "");
+    if path.is_empty() {
+        return false;
+    }
+    let explorer = wide("explorer.exe");
+    let open = wide("open");
+    let args = wide(&format!("/select,\"{path}\""));
+    unsafe {
+        ShellExecuteW(
+            hwnd,
+            open.as_ptr(),
+            explorer.as_ptr(),
+            args.as_ptr(),
+            null(),
+            SW_SHOWNORMAL,
+        ) as isize
+            > 32
+    }
+}
+
 fn open_target(hwnd: HWND, item: &Candidate) -> bool {
+    if item.kind == Kind::Calc {
+        return copy_to_clipboard(hwnd, &item.target.to_string_lossy());
+    }
     if item.kind == Kind::Action {
         return crate::actions::run(hwnd, &item.target.to_string_lossy());
     }
@@ -3566,5 +3746,15 @@ mod tests {
     fn treats_punctuation_as_its_own_word() {
         assert_eq!(start("report.pdf"), "report.".encode_utf16().count());
         assert_eq!(start("report."), "report".encode_utf16().count());
+    }
+
+    #[test]
+    fn resolves_existing_absolute_paths_including_quoted_paths() {
+        let dir = std::env::temp_dir();
+        let raw = dir.to_string_lossy().into_owned();
+        assert!(super::direct_path_candidate(&raw).is_some());
+        assert!(super::direct_path_candidate(&format!("\"{raw}\"")).is_some());
+        assert!(super::direct_path_candidate("relative\\path").is_none());
+        assert!(super::direct_path_candidate(r"Z:\definitely_missing_gonavo_path").is_none());
     }
 }

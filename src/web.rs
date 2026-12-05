@@ -51,6 +51,52 @@ pub fn search_url(query: &str) -> String {
     format!("https://www.google.com/search?q={}", encode_query(query))
 }
 
+pub fn direct_url(query: &str) -> Option<String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+    {
+        let host = rest.split('/').next().unwrap_or("");
+        let valid = !host.is_empty()
+            && !host.starts_with('.')
+            && !host.ends_with('.')
+            && (host == "localhost"
+                || host.starts_with("localhost:")
+                || host.contains('.')
+                || host.contains(':'));
+        return valid.then(|| trimmed.to_owned());
+    }
+    if let Some(rest) = lower.strip_prefix("www.") {
+        let host = rest.split('/').next().unwrap_or("");
+        if let Some((name, tld)) = host.rsplit_once('.')
+            && !name.is_empty()
+            && !name.starts_with('.')
+            && tld.len() >= 2
+            && tld.bytes().all(|b| b.is_ascii_alphabetic())
+        {
+            return Some(format!("https://{trimmed}"));
+        }
+    }
+    None
+}
+
+pub fn direct_candidate(query: &str) -> Option<Candidate> {
+    let url = direct_url(query)?;
+    Some(Candidate {
+        name: url.clone(),
+        detail: "Mở địa chỉ web".to_owned(),
+        kind: Kind::Web,
+        target: OsString::from(url),
+        shell_item: None,
+        keywords: "",
+    })
+}
+
 pub fn suggest(query: &str) -> Vec<String> {
     let query = query.trim();
     if query.is_empty() {
@@ -383,5 +429,25 @@ mod tests {
         assert_eq!(items[3].name, "thời tiết tp hcm");
         assert_eq!(items[4].name, "thời tiết đà nẵng");
         assert!(items.iter().all(|item| item.kind == Kind::Web));
+    }
+
+    #[test]
+    fn recognizes_explicit_urls_without_confusing_filenames() {
+        assert_eq!(
+            direct_url("https://github.com/rust-lang/rust").as_deref(),
+            Some("https://github.com/rust-lang/rust")
+        );
+        assert_eq!(
+            direct_url("http://localhost:3000/test").as_deref(),
+            Some("http://localhost:3000/test")
+        );
+        assert_eq!(
+            direct_url("www.google.com").as_deref(),
+            Some("https://www.google.com")
+        );
+        assert_eq!(direct_url("report.pdf"), None);
+        assert_eq!(direct_url("index.html"), None);
+        assert_eq!(direct_url("https://"), None);
+        assert_eq!(direct_url("www.example.com extra"), None);
     }
 }

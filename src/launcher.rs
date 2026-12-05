@@ -32,6 +32,7 @@ pub enum Kind {
     Directory,
     Action,
     Web,
+    Calc,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -384,7 +385,7 @@ pub fn ranked_with<'a>(
                 0
             };
             let noise = match item.kind {
-                Kind::Application | Kind::Action | Kind::Web => 0,
+                Kind::Application | Kind::Action | Kind::Web | Kind::Calc => 0,
                 Kind::File | Kind::Directory => path_noise(Path::new(&item.target)),
             };
             let app_initials = if matches!(item.kind, Kind::Application | Kind::Action)
