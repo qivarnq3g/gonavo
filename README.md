@@ -86,6 +86,54 @@ gonavo index D:              # Build or refresh an index cache (Administrator)
 gonavo search D: "report"    # Diagnostic direct NTFS search (Administrator)
 ```
 
+## Benchmarks & Resource Footprint
+
+Measured on Windows 11 Pro x64 (Build 26300), Intel Core i5-12450HX, 11.8 GB RAM, NVIDIA GeForce RTX 3050 Laptop GPU, two live NTFS SSD volumes (`C:` 225.6 GB used and `D:` 192.9 GB used), running Gonavo `v0.2.9` release binaries (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`, `+crt-static`).
+
+### Binary Size & Live Process Footprint
+
+| Component | Measured Value | Notes |
+|---|---|---|
+| **`gonavo.exe`** | 1.61 MB (1,647 KB) | Statically linked CRT; zero `VCRUNTIME140.dll` dependency |
+| **`gonavo-launcher.exe`** | 1.37 MB (1,406 KB) | Native Win32 + Direct2D + Windows.UI.Composition only |
+| **Background service (`gonavo`)** | 142.8 MB WS / 208.6 MB Private, 2 threads, 135 handles | Live C: + D: index; +0.0 MB delta across repeated 100-query bursts |
+| **Launcher UI (`gonavo-launcher`)** | < 20 MB WS idle / ~71-77 MB WS active | Consistent across Liquid, Standard, Light, and Lite styles |
+
+### Core Engine Stress Benchmarks (`tests/extreme_bench.rs`)
+
+| Benchmark | Workload | Measured Result |
+|---|---|---|
+| **1,000,016-item mega-catalog** | Full build + 300 queries (15 patterns) + 20,000 USN events | Build 978 ms; p50 2.95 ms, p95 11.23 ms, p99 13.49 ms, max 15.97 ms; 20k USN storm 25 ms |
+| **16-thread parallel reads** | 1,600 concurrent queries across 16 OS threads (250,000 items) | 216 ms wall time (7,407 QPS); p50 0.91 ms, p95 6.11 ms, p99 23.49 ms |
+| **Binary disk snapshot** | Write + read + exact parity check (250,000 items) | 13.1 MB on disk (~55 bytes/item); write 54 ms (~243 MB/s), read 84 ms (~156 MB/s) |
+| **Adversarial fuzzing** | 10,000 randomized inputs across 7 parsers (~70,000 calls) | 37 ms total, 0 panics, 0 hangs |
+| **Mutation churn stability** | 50 cycles x 3,000 USN ops (150,000 create/rename/delete ops) | 59 ms total, exact baseline item count preserved (0 slot leaks) |
+
+### Linear Memory Scaling by Catalog Size
+
+| Indexed Items | Index Build Time | Delta Working Set | Delta Private Commit | Bytes per Item |
+|---|---|---|---|---|
+| **100,000** | 95 ms | 7.4 MB | 7.4 MB | ~77 bytes |
+| **300,000** | 373 ms | 22.4 MB | 22.6 MB | ~79 bytes |
+| **600,000** | 746 ms | 43.6 MB | 44.3 MB | ~77 bytes |
+| **1,000,000** | 1,006 ms | 71.9 MB | 72.4 MB | ~76 bytes |
+
+### Live Service IPC, Real-Time USN & Low-RAM / 97% Pressure Tests
+
+| Live System Test | Workload | Measured Result |
+|---|---|---|
+| **Sustained burst (CLI + IPC + NTFS ACL)** | 300 sequential queries on live C: + D: | 300/300 ok (0 errors); min 20 ms, p50 41 ms, p95 86 ms, p99 119 ms, max 218 ms |
+| **High-concurrency IPC storm** | 20 parallel workers x 10 queries (200 concurrent requests) | 200/200 ok (0 errors, 0 broken pipes) |
+| **Real-time NTFS USN propagation** | Live create, rename, delete on `D:` + immediate CLI query | Create visible 54 ms, rename updated 71 ms, delete removed 48 ms |
+| **Hard OS Job Object memory cap** | `gonavo query` under 4 MB cap; 100k stress binary under 16 MB cap | Both exited 0 cleanly (40 ms and 167 ms) |
+| **97% physical RAM + 4-thread CPU load** | 50 live queries while system held at 97% RAM used (356 MB free) + CPU burn | 50/50 ok (0 errors); p50 75 ms, p95 134 ms, max 155 ms (vs 39 ms p50 normal) |
+
+Reproduce the full core engine torture suite locally:
+
+```powershell
+cargo test --release --test extreme_bench -- --ignored --nocapture --test-threads=1
+```
+
 ## Building from Source
 
 Requires Windows 10 (1809+) or Windows 11 x64 and the Rust MSVC toolchain (`x86_64-pc-windows-msvc`, Rust edition 2024). Windows 7, 8, and 8.1 are not supported because Rust 1.76+ and the WinRT Composition / Per-Monitor DPI v2 APIs require Windows 10+.
