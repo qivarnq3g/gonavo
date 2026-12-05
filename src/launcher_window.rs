@@ -451,6 +451,9 @@ pub fn start(background: bool, settings: bool) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        if background && !settings {
+            return Ok(());
+        }
         let class = wide(CLASS);
         let existing = unsafe { FindWindowW(class.as_ptr(), null()) };
         if !existing.is_null() {
@@ -603,8 +606,15 @@ fn run_window(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
     };
     ui.place();
     let (width, height) = client_size(hwnd);
-    let scene = Scene::new(windows::Win32::Foundation::HWND(hwnd), width, height, 2)
-        .map_err(io::Error::other)?;
+    let mut scene_result = Scene::new(windows::Win32::Foundation::HWND(hwnd), width, height, 2);
+    for _ in 0..5 {
+        if scene_result.is_ok() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(250));
+        scene_result = Scene::new(windows::Win32::Foundation::HWND(hwnd), width, height, 2);
+    }
+    let scene = scene_result.map_err(io::Error::other)?;
     ui.scene.replace(Some(scene));
     ui.icon_channel.replace(Some(icons::spawn(hwnd, ICON_DONE)));
     ui.add_tray();

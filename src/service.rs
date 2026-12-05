@@ -19,18 +19,34 @@ use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 use windows::core::{Interface, PCWSTR};
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_BROKEN_PIPE, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS,
-    ERROR_SERVICE_NOT_ACTIVE, NO_ERROR,
+    ERROR_SERVICE_NOT_ACTIVE, ERROR_SUCCESS, HANDLE, NO_ERROR,
+};
+use windows_sys::Win32::Security::{
+    DuplicateTokenEx, GetTokenInformation, ImpersonateLoggedOnUser, RevertToSelf,
+    SecurityIdentification, TOKEN_ELEVATION_TYPE, TOKEN_LINKED_TOKEN, TokenElevationType,
+    TokenElevationTypeFull, TokenLinkedToken, TokenPrimary,
 };
 use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
-use windows_sys::Win32::System::Services::*;
-use windows_sys::Win32::System::Threading::{
-    GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess,
-    WaitForSingleObject,
+use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
+use windows_sys::Win32::System::Registry::{
+    HKEY, KEY_READ, RRF_RT_REG_BINARY, RRF_RT_REG_SZ, RegCloseKey, RegGetValueW, RegOpenCurrentUser,
 };
+use windows_sys::Win32::System::RemoteDesktop::{
+    WTSGetActiveConsoleSessionId, WTSQueryUserToken, WTSSESSION_NOTIFICATION,
+};
+use windows_sys::Win32::System::Services::*;
+use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+use windows_sys::Win32::System::SystemServices::MAXIMUM_ALLOWED;
+use windows_sys::Win32::System::Threading::{
+    CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, GetCurrentProcessId, OpenProcess,
+    PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW, STARTUPINFOW,
+    TerminateProcess, WaitForSingleObject,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::WTS_SESSION_LOGON;
 
 pub const NAME: &str = "Gonavo";
 const DESCRIPTION: &str = "Lập chỉ mục tên tệp trên các ổ NTFS cho trình khởi chạy Gonavo.";
@@ -54,7 +70,7 @@ fn report(state: u32, exit: u32) {
         dwServiceType: SERVICE_WIN32_OWN_PROCESS,
         dwCurrentState: state,
         dwControlsAccepted: if state == SERVICE_RUNNING {
-            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN
+            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_SESSIONCHANGE
         } else {
             0
         },
@@ -68,8 +84,8 @@ fn report(state: u32, exit: u32) {
 
 unsafe extern "system" fn control(
     code: u32,
-    _kind: u32,
-    _data: *mut c_void,
+    kind: u32,
+    data: *mut c_void,
     _context: *mut c_void,
 ) -> u32 {
     match code {
@@ -80,6 +96,13 @@ unsafe extern "system" fn control(
                 report(SERVICE_STOPPED, NO_ERROR);
                 std::process::exit(0);
             });
+            NO_ERROR
+        }
+        SERVICE_CONTROL_SESSIONCHANGE => {
+            if kind == WTS_SESSION_LOGON && !data.is_null() {
+                let session_id = unsafe { (*(data as *const WTSSESSION_NOTIFICATION)).dwSessionId };
+                thread::spawn(move || launch_in_session(session_id));
+            }
             NO_ERROR
         }
         _ => NO_ERROR,
@@ -94,11 +117,201 @@ unsafe extern "system" fn service_main(_count: u32, _arguments: *mut *mut u16) {
     }
     STATUS.store(handle as usize, Ordering::SeqCst);
     report(SERVICE_RUNNING, NO_ERROR);
+    if unsafe { GetTickCount64() } < 90_000 {
+        let active = unsafe { WTSGetActiveConsoleSessionId() };
+        if active != 0 && active != u32::MAX {
+            thread::spawn(move || launch_in_session(active));
+        }
+    }
     let code = match crate::broker::serve(false) {
         Ok(()) => NO_ERROR,
         Err(error) => error.raw_os_error().map_or(1, |code| code as u32),
     };
     report(SERVICE_STOPPED, code);
+}
+
+struct OwnedWinHandle(HANDLE);
+
+impl Drop for OwnedWinHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+}
+
+fn standard_primary_token(raw: HANDLE) -> Option<OwnedWinHandle> {
+    let mut elev_type: TOKEN_ELEVATION_TYPE = 0;
+    let mut len = size_of::<TOKEN_ELEVATION_TYPE>() as u32;
+    let mut source = raw;
+    let mut linked_holder: Option<OwnedWinHandle> = None;
+    if unsafe {
+        GetTokenInformation(
+            raw,
+            TokenElevationType,
+            (&mut elev_type as *mut TOKEN_ELEVATION_TYPE).cast(),
+            len,
+            &mut len,
+        )
+    } != 0
+        && elev_type == TokenElevationTypeFull
+    {
+        let mut linked = TOKEN_LINKED_TOKEN::default();
+        let mut linked_len = size_of::<TOKEN_LINKED_TOKEN>() as u32;
+        if unsafe {
+            GetTokenInformation(
+                raw,
+                TokenLinkedToken,
+                (&mut linked as *mut TOKEN_LINKED_TOKEN).cast(),
+                linked_len,
+                &mut linked_len,
+            )
+        } != 0
+            && !linked.LinkedToken.is_null()
+        {
+            source = linked.LinkedToken;
+            linked_holder = Some(OwnedWinHandle(linked.LinkedToken));
+        }
+    }
+    let mut primary: HANDLE = null_mut();
+    let ok = unsafe {
+        DuplicateTokenEx(
+            source,
+            MAXIMUM_ALLOWED,
+            null(),
+            SecurityIdentification,
+            TokenPrimary,
+            &mut primary,
+        )
+    };
+    drop(linked_holder);
+    (ok != 0 && !primary.is_null()).then_some(OwnedWinHandle(primary))
+}
+
+fn user_wants_startup(primary: HANDLE) -> bool {
+    if unsafe { ImpersonateLoggedOnUser(primary) } == 0 {
+        return false;
+    }
+    let mut hkcu: HKEY = null_mut();
+    let opened = unsafe { RegOpenCurrentUser(KEY_READ, &mut hkcu) };
+    if unsafe { RevertToSelf() } == 0 {
+        std::process::abort();
+    }
+    if opened != ERROR_SUCCESS || hkcu.is_null() {
+        return false;
+    }
+    let run_key = wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
+    let value = wide(NAME);
+    let mut size = 0u32;
+    let has_run = unsafe {
+        RegGetValueW(
+            hkcu,
+            run_key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ,
+            null_mut(),
+            null_mut(),
+            &mut size,
+        ) == ERROR_SUCCESS
+    };
+    let mut approved = true;
+    if has_run {
+        let approved_key =
+            wide(r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run");
+        let mut buf = [0u8; 16];
+        let mut buf_len = buf.len() as u32;
+        if unsafe {
+            RegGetValueW(
+                hkcu,
+                approved_key.as_ptr(),
+                value.as_ptr(),
+                RRF_RT_REG_BINARY,
+                null_mut(),
+                buf.as_mut_ptr().cast(),
+                &mut buf_len,
+            ) == ERROR_SUCCESS
+        } && buf_len > 0
+            && (buf[0] & 1) != 0
+        {
+            approved = false;
+        }
+    }
+    unsafe { RegCloseKey(hkcu) };
+    has_run && approved
+}
+
+fn launch_in_session(session_id: u32) {
+    if session_id == 0 || session_id == u32::MAX {
+        return;
+    }
+    let Ok(exe) = env::current_exe() else {
+        return;
+    };
+    let Some(dir) = exe.parent() else {
+        return;
+    };
+    let launcher = dir.join(LAUNCHER_EXE);
+    if !launcher.is_file() {
+        return;
+    }
+    let mut raw_token: HANDLE = null_mut();
+    for _ in 0..5 {
+        if unsafe { WTSQueryUserToken(session_id, &mut raw_token) } != 0 && !raw_token.is_null() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    if raw_token.is_null() {
+        return;
+    }
+    let raw_token = OwnedWinHandle(raw_token);
+    let Some(primary) = standard_primary_token(raw_token.0) else {
+        return;
+    };
+    if !user_wants_startup(primary.0) {
+        return;
+    }
+    let mut env_block: *mut c_void = null_mut();
+    let has_env = unsafe { CreateEnvironmentBlock(&mut env_block, primary.0, 0) } != 0;
+    let mut desktop = wide(r"winsta0\default");
+    let exe_w = wide_path(&launcher);
+    let mut cmd_w = wide(&format!("\"{}\" --background", launcher.display()));
+    let dir_w = wide_path(dir);
+    let si = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        lpDesktop: desktop.as_mut_ptr(),
+        ..Default::default()
+    };
+    let mut pi = PROCESS_INFORMATION::default();
+    let flags = if has_env {
+        CREATE_UNICODE_ENVIRONMENT
+    } else {
+        0
+    };
+    let created = unsafe {
+        CreateProcessAsUserW(
+            primary.0,
+            exe_w.as_ptr(),
+            cmd_w.as_mut_ptr(),
+            null(),
+            null(),
+            0,
+            flags,
+            if has_env { env_block } else { null() },
+            dir_w.as_ptr(),
+            &si,
+            &mut pi,
+        )
+    };
+    if has_env && !env_block.is_null() {
+        unsafe { DestroyEnvironmentBlock(env_block) };
+    }
+    if created != 0 {
+        unsafe {
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+    }
 }
 
 pub fn run() -> io::Result<()> {
