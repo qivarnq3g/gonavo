@@ -16,6 +16,7 @@ use std::mem::{ManuallyDrop, size_of};
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -81,6 +82,8 @@ const WORK_DONE: u32 = WM_APP + 1;
 const ICON_DONE: u32 = WM_APP + 2;
 const TRAY_EVENT: u32 = WM_APP + 3;
 const SHOW_LAUNCHER: u32 = WM_APP + 5;
+const OPEN_SETTINGS: u32 = WM_APP + 6;
+static SETTINGS_AT_START: AtomicBool = AtomicBool::new(false);
 const MENU_OPEN: usize = 1;
 const MENU_SETTINGS: usize = 2;
 const MENU_EXIT: usize = 3;
@@ -385,7 +388,7 @@ pub fn alert(text: &str) {
     };
 }
 
-pub fn start(background: bool) -> io::Result<()> {
+pub fn start(background: bool, settings: bool) -> io::Result<()> {
     let name = wide(r"Local\GonavoLauncher");
     let mutex = unsafe { CreateMutexW(null(), 0, name.as_ptr()) };
     if mutex.is_null() {
@@ -395,11 +398,17 @@ pub fn start(background: bool) -> io::Result<()> {
         let class = wide(CLASS);
         let existing = unsafe { FindWindowW(class.as_ptr(), null()) };
         if !existing.is_null() {
-            unsafe { PostMessageW(existing, SHOW_LAUNCHER, 0, 0) };
+            let message = if settings {
+                OPEN_SETTINGS
+            } else {
+                SHOW_LAUNCHER
+            };
+            unsafe { PostMessageW(existing, message, 0, 0) };
         }
         return Ok(());
     }
-    run(None, !background)
+    SETTINGS_AT_START.store(settings, Ordering::Relaxed);
+    run(None, !background && !settings)
 }
 
 pub fn run(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
@@ -562,6 +571,8 @@ fn run_window(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
             ui.hotkey.borrow().label
         ));
         settings_window::open(hwnd);
+    } else if SETTINGS_AT_START.swap(false, Ordering::Relaxed) {
+        settings_window::open(hwnd);
     } else if visible {
         ui.show(false);
     }
@@ -677,6 +688,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
         WORK_DONE => ui.receive(),
         ICON_DONE => ui.receive_icons(),
         SHOW_LAUNCHER => ui.show(true),
+        OPEN_SETTINGS => settings_window::open(hwnd),
         settings_window::APPLY => ui.apply_settings(),
         TRAY_EVENT => match (l & 0xffff) as u32 {
             WM_LBUTTONUP => ui.show(true),
