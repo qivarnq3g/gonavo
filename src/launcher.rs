@@ -1,4 +1,4 @@
-use crate::catalog::fold;
+use crate::catalog::{Query, fold};
 use std::collections::HashSet;
 use std::env;
 use std::ffi::OsString;
@@ -299,15 +299,23 @@ pub fn from_path(path: PathBuf) -> Option<Candidate> {
 }
 
 pub fn ranked<'a>(query: &str, items: impl IntoIterator<Item = &'a Candidate>) -> Vec<Candidate> {
-    let normalized = fold(query.trim());
-    if normalized.trim().is_empty() {
+    let parsed = Query::parse(query.trim());
+    let normalized = parsed.text.trim().to_owned();
+    if normalized.is_empty() && parsed.extensions.is_empty() {
         return Vec::new();
     }
     let mut matches: Vec<_> = items
         .into_iter()
         .filter_map(|item| {
             let name = fold(&item.name);
-            let quality = if name == normalized {
+            if !parsed.extensions.is_empty()
+                && (item.kind == Kind::Application || !parsed.accepts(name.as_bytes()))
+            {
+                return None;
+            }
+            let quality = if normalized.is_empty() {
+                1
+            } else if name == normalized {
                 0
             } else if name.starts_with(&normalized) {
                 1
@@ -346,6 +354,22 @@ mod tests {
             target: OsString::from(target),
             shell_item: None,
         }
+    }
+
+    #[test]
+    fn extension_queries_keep_matching_files_and_drop_applications() {
+        let app = item("Báo cáo", Kind::Application, "app");
+        let pdf = item("Báo cáo tuần.pdf", Kind::File, "pdf");
+        let docx = item("Báo cáo tuần.docx", Kind::File, "docx");
+        let targets = |query: &str| -> Vec<OsString> {
+            ranked(query, [&app, &pdf, &docx])
+                .into_iter()
+                .map(|item| item.target)
+                .collect()
+        };
+        assert_eq!(targets("báo cáo .pdf"), [OsString::from("pdf")]);
+        assert_eq!(targets(".pdf"), [OsString::from("pdf")]);
+        assert_eq!(targets("tuần .pdf .docx").len(), 2);
     }
 
     #[test]

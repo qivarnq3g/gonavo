@@ -18,8 +18,8 @@ use windows::Win32::System::Com::{
 use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 use windows::core::{Interface, PCWSTR};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS, ERROR_SERVICE_NOT_ACTIVE,
-    NO_ERROR,
+    CloseHandle, ERROR_BROKEN_PIPE, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS,
+    ERROR_SERVICE_NOT_ACTIVE, NO_ERROR,
 };
 use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -28,7 +28,8 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 use windows_sys::Win32::System::Services::*;
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess,
+    WaitForSingleObject,
 };
 
 pub const NAME: &str = "Gonavo";
@@ -74,8 +75,12 @@ unsafe extern "system" fn control(
     match code {
         SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
             report(SERVICE_STOP_PENDING, NO_ERROR);
-            report(SERVICE_STOPPED, NO_ERROR);
-            std::process::exit(0);
+            thread::spawn(|| {
+                thread::sleep(Duration::from_millis(50));
+                report(SERVICE_STOPPED, NO_ERROR);
+                std::process::exit(0);
+            });
+            NO_ERROR
         }
         _ => NO_ERROR,
     }
@@ -163,7 +168,8 @@ fn stop(service: &Handle) -> io::Result<()> {
     let mut status = SERVICE_STATUS::default();
     if unsafe { ControlService(service.0, SERVICE_CONTROL_STOP, &mut status) } == 0 {
         let error = io::Error::last_os_error();
-        if error.raw_os_error() != Some(ERROR_SERVICE_NOT_ACTIVE as i32) {
+        let code = error.raw_os_error();
+        if code != Some(ERROR_SERVICE_NOT_ACTIVE as i32) && code != Some(ERROR_BROKEN_PIPE as i32) {
             return Err(error);
         }
     }
@@ -207,6 +213,19 @@ fn image_path(pid: u32) -> Option<PathBuf> {
     (ok != 0).then(|| PathBuf::from(String::from_utf16_lossy(&buffer[..size as usize])))
 }
 
+fn copy_with_retry(from: &Path, to: &Path) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match fs::copy(from, to) {
+            Ok(_) => return Ok(()),
+            Err(error) if error.raw_os_error() == Some(32) && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(200));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 fn stop_processes_in(directory: &Path) {
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot.is_null() || snapshot as isize == -1 {
@@ -227,7 +246,7 @@ fn stop_processes_in(directory: &Path) {
                 .parent()
                 .is_some_and(|parent| parent.to_string_lossy().to_lowercase() == folder)
         {
-            let process = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+            let process = unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid) };
             if !process.is_null() {
                 unsafe {
                     TerminateProcess(process, 0);
@@ -299,8 +318,8 @@ pub fn install() -> io::Result<()> {
     let launcher = target.join(LAUNCHER_EXE);
     let icon = target.join("gonavo.ico");
     if !same_file(&source, &program) {
-        fs::copy(&source, &program)?;
-        fs::copy(&launcher_source, &launcher)?;
+        copy_with_retry(&source, &program)?;
+        copy_with_retry(&launcher_source, &launcher)?;
     }
     fs::write(&icon, crate::logo::ico())?;
 

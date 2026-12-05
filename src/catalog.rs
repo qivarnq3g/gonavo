@@ -77,6 +77,61 @@ pub fn fold(text: &str) -> String {
         .collect()
 }
 
+#[derive(Debug, PartialEq)]
+pub struct Query {
+    pub text: String,
+    pub extensions: Vec<String>,
+}
+
+impl Query {
+    pub fn parse(query: &str) -> Self {
+        let mut extensions = Vec::new();
+        let mut words = Vec::new();
+        for word in query.split_whitespace() {
+            let folded = fold(word);
+            let rest = folded
+                .strip_prefix("*.")
+                .or_else(|| folded.strip_prefix('.'))
+                .filter(|rest| {
+                    !rest.is_empty()
+                        && rest.len() <= 16
+                        && rest.chars().all(|letter| letter.is_alphanumeric())
+                });
+            match rest {
+                Some(rest) => {
+                    let extension = format!(".{rest}");
+                    if !extensions.contains(&extension) {
+                        extensions.push(extension);
+                    }
+                }
+                None => words.push(folded),
+            }
+        }
+        let text = if extensions.is_empty() {
+            fold(query)
+        } else {
+            words.join(" ")
+        };
+        Self { text, extensions }
+    }
+
+    pub fn accepts(&self, folded_name: &[u8]) -> bool {
+        self.extensions.is_empty()
+            || self
+                .extensions
+                .iter()
+                .any(|extension| folded_name.ends_with(extension.as_bytes()))
+    }
+
+    fn pattern(&self) -> &str {
+        match self.extensions.as_slice() {
+            _ if !self.text.is_empty() => &self.text,
+            [only] => only,
+            _ => ".",
+        }
+    }
+}
+
 fn fold_into(name: &[u8], output: &mut Vec<u8>) {
     if name.is_ascii() {
         output.extend(name.iter().map(u8::to_ascii_lowercase));
@@ -553,14 +608,15 @@ impl SearchIndex {
         catalog: &'a Catalog,
         query: &str,
     ) -> impl Iterator<Item = Slot> + 'a {
-        let query = fold(query);
-        let finder = Finder::new(query.as_bytes()).into_owned();
-        let blocked = query.as_bytes().contains(&0);
+        let query = Query::parse(query);
+        let pattern = query.pattern().to_owned();
+        let finder = Finder::new(pattern.as_bytes()).into_owned();
+        let blocked = pattern.as_bytes().contains(&0);
         let delta: Vec<(&[u8], u32)> = self
             .delta
             .iter()
             .map(|&(slot, start, end)| (&self.delta_names[start as usize..end as usize], slot))
-            .filter(|(name, _)| !blocked && finder.find(name).is_some())
+            .filter(|(name, _)| !blocked && finder.find(name).is_some() && query.accepts(name))
             .collect();
         let main = Scan {
             index: self,
@@ -568,7 +624,7 @@ impl SearchIndex {
             position: if blocked { self.names.len() } else { 0 },
             row: 0,
         }
-        .filter(|&(_, slot)| !catalog.is_dirty(slot as usize));
+        .filter(move |&(name, slot)| query.accepts(name) && !catalog.is_dirty(slot as usize));
         Merge {
             catalog,
             main: main.peekable(),
@@ -717,6 +773,31 @@ mod tests {
                 PathBuf::from(r"D:\Đồ đạc.txt")
             ]
         );
+    }
+
+    #[test]
+    fn parses_extensions_out_of_the_query() {
+        let query = Query::parse("Báo cáo .PDF *.docx .pdf");
+        assert_eq!(query.text, "bao cao");
+        assert_eq!(query.extensions, [".pdf", ".docx"]);
+        assert_eq!(Query::parse("a  b").text, "a  b");
+        assert!(Query::parse("v1.2 ...").extensions.is_empty());
+    }
+
+    #[test]
+    fn filters_matches_by_extension_with_or_without_name_text() {
+        let mut catalog = Catalog::new(1, 0);
+        catalog.insert(record(21, 5, false, "Báo cáo.pdf", 0));
+        catalog.insert(record(22, 5, false, "Báo cáo.docx", 0));
+        catalog.insert(record(23, 5, false, "notes.pdf", 0));
+        catalog.insert(record(24, 5, true, "báo cáo.pdf.d", 0));
+
+        let named = full(&mut catalog, "D:\\", "báo cáo .pdf", 20);
+        assert_eq!(named.paths, [PathBuf::from(r"D:\Báo cáo.pdf")]);
+        let only = full(&mut catalog, "D:\\", ".pdf", 20);
+        assert_eq!(only.total, 2);
+        let several = full(&mut catalog, "D:\\", "cáo .pdf .docx", 20);
+        assert_eq!(several.total, 2);
     }
 
     #[test]

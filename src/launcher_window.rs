@@ -60,7 +60,7 @@ use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
-use windows_sys::Win32::UI::Controls::{EM_GETSEL, EM_SETLIMITTEXT, EM_SETSEL};
+use windows_sys::Win32::UI::Controls::{EM_GETSEL, EM_REPLACESEL, EM_SETLIMITTEXT, EM_SETSEL};
 use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::Ime::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
@@ -335,6 +335,7 @@ struct Ui {
     scroll: Cell<f32>,
     scroll_now: Cell<f32>,
     last_frame: Cell<Instant>,
+    animating: Cell<bool>,
     presence: Cell<Presence>,
     panel_in: Cell<Option<Instant>>,
     field: RefCell<Field>,
@@ -443,6 +444,7 @@ fn run_window(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
         scroll: Cell::new(0.0),
         scroll_now: Cell::new(0.0),
         last_frame: Cell::new(Instant::now()),
+        animating: Cell::new(false),
         presence: Cell::new(Presence::Hidden),
         panel_in: Cell::new(None),
         field: RefCell::new(Field::default()),
@@ -576,6 +578,33 @@ fn run_window(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
     }
 }
 
+fn word_start(text: &[u16], caret: usize) -> usize {
+    let chars: Vec<(usize, char)> =
+        char::decode_utf16(text[..caret.min(text.len())].iter().copied())
+            .scan(0, |offset, unit| {
+                let unit = unit.unwrap_or(char::REPLACEMENT_CHARACTER);
+                let at = *offset;
+                *offset += unit.len_utf16();
+                Some((at, unit))
+            })
+            .collect();
+    let mut index = chars.len();
+    while index > 0 && chars[index - 1].1.is_whitespace() {
+        index -= 1;
+    }
+    let word = index > 0 && chars[index - 1].1.is_alphanumeric();
+    while index > 0 {
+        let letter = chars[index - 1].1;
+        if letter.is_whitespace() || letter.is_alphanumeric() != word {
+            break;
+        }
+        index -= 1;
+    }
+    chars
+        .get(index)
+        .map_or(caret.min(text.len()), |(at, _)| *at)
+}
+
 unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     if message == WM_NCCREATE {
         let create = unsafe { &*(l as *const CREATESTRUCTW) };
@@ -672,7 +701,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
             }
             FRAME_TIMER => {
                 if !ui.step() {
-                    unsafe { KillTimer(hwnd, FRAME_TIMER) };
+                    ui.stop_animation();
                 }
                 ui.render();
             }
@@ -1126,8 +1155,16 @@ impl Ui {
     }
 
     fn animate(&self) {
+        if self.animating.replace(true) {
+            return;
+        }
         self.last_frame.set(Instant::now());
         unsafe { SetTimer(self.hwnd.get(), FRAME_TIMER, 8, None) };
+    }
+
+    fn stop_animation(&self) {
+        self.animating.set(false);
+        unsafe { KillTimer(self.hwnd.get(), FRAME_TIMER) };
     }
 
     fn invalidate(&self) {
@@ -1228,9 +1265,9 @@ impl Ui {
             1 => Mode::Files,
             _ => {
                 let hwnd = self.hwnd.get();
+                self.stop_animation();
                 unsafe {
                     KillTimer(hwnd, CARET_TIMER);
-                    KillTimer(hwnd, FRAME_TIMER);
                     ShowWindow(hwnd, SW_HIDE);
                     SetTimer(hwnd, CLIPBOARD_TIMER, 30, None);
                 }
@@ -1546,8 +1583,10 @@ impl Ui {
         if index != self.selected.get() {
             self.selected.set(index);
             self.reveal_selection();
+            self.animate();
+        } else if self.highlight.get().is_none() {
+            self.animate();
         }
-        self.animate();
     }
 
     fn point(&self) -> bool {
@@ -1714,7 +1753,34 @@ impl Ui {
             .then(|| name.chars().skip(typed).collect())
     }
 
+    fn delete_word(&self) {
+        let edit = self.edit.get();
+        self.sync_field();
+        let (text, start, end) = {
+            let field = self.field.borrow();
+            (field.text.clone(), field.start, field.end)
+        };
+        let from = if start != end {
+            start.min(end)
+        } else {
+            word_start(&text, start)
+        };
+        let to = start.max(end);
+        if from == to {
+            return;
+        }
+        let empty = wide("");
+        unsafe {
+            SendMessageW(edit, EM_SETSEL, from, to as LPARAM);
+            SendMessageW(edit, EM_REPLACESEL, 1, empty.as_ptr() as LPARAM);
+        }
+        self.sync_field();
+    }
+
     fn handle_key(&self, message: &MSG) -> bool {
+        if message.message == WM_CHAR && message.hwnd == self.edit.get() && message.wParam == 0x7f {
+            return true;
+        }
         if message.message != WM_KEYDOWN || message.hwnd != self.edit.get() {
             return false;
         }
@@ -1727,6 +1793,7 @@ impl Ui {
         let control = unsafe { GetKeyState(VK_CONTROL as i32) } < 0
             && unsafe { GetKeyState(VK_MENU as i32) } >= 0;
         match key {
+            VK_BACK if control && !composing(self.edit.get()) => self.delete_word(),
             0x31..=0x33 if control => self.set_mode((key - 0x31) as usize),
             VK_DOWN => self.vertical(true),
             VK_UP => self.vertical(false),
@@ -2795,6 +2862,12 @@ fn plain(character: char) -> char {
 }
 
 fn matched(name: &str, query: &str) -> Option<DWRITE_TEXT_RANGE> {
+    let parsed = crate::catalog::Query::parse(query);
+    let query = if parsed.extensions.is_empty() {
+        query
+    } else {
+        parsed.text.as_str()
+    };
     let needle: Vec<char> = query.trim().chars().map(plain).collect();
     if needle.is_empty() {
         return None;
@@ -3034,4 +3107,28 @@ fn composing(edit: HWND) -> bool {
     let length = unsafe { ImmGetCompositionStringW(context, GCS_COMPSTR, null_mut(), 0) };
     unsafe { ImmReleaseContext(edit, context) };
     length > 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::word_start;
+
+    fn start(text: &str) -> usize {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        word_start(&units, units.len())
+    }
+
+    #[test]
+    fn deletes_the_previous_word_and_trailing_spaces() {
+        assert_eq!(start("báo cáo"), "báo ".encode_utf16().count());
+        assert_eq!(start("báo cáo  "), "báo ".encode_utf16().count());
+        assert_eq!(start("genshin"), 0);
+        assert_eq!(start(""), 0);
+    }
+
+    #[test]
+    fn treats_punctuation_as_its_own_word() {
+        assert_eq!(start("report.pdf"), "report.".encode_utf16().count());
+        assert_eq!(start("report."), "report".encode_utf16().count());
+    }
 }
