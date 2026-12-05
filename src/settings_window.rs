@@ -99,7 +99,6 @@ struct Palette {
     line: D2D1_COLOR_F,
     group: D2D1_COLOR_F,
     border: D2D1_COLOR_F,
-    divider: D2D1_COLOR_F,
     accent: D2D1_COLOR_F,
     accent_hover: D2D1_COLOR_F,
     off: D2D1_COLOR_F,
@@ -287,7 +286,6 @@ fn palette(dark: bool) -> Palette {
             line: white(0.08),
             group: color(0x27272B, 1.0),
             border: white(0.09),
-            divider: black(0.45),
             accent: color(0x0A84FF, 1.0),
             accent_hover: color(0x2997FF, 1.0),
             off: white(0.20),
@@ -305,7 +303,6 @@ fn palette(dark: bool) -> Palette {
             line: black(0.065),
             group: white(1.0),
             border: black(0.085),
-            divider: black(0.075),
             accent: color(0x007AFF, 1.0),
             accent_hover: color(0x0066D6, 1.0),
             off: black(0.14),
@@ -615,11 +612,12 @@ impl Window {
             target.BeginDraw();
             target.Clear(Some(&pal.content));
         }
-        painter.fill(rect(0.0, 0.0, SIDE_W, HEIGHT), pal.side);
-        painter.fill(rect(SIDE_W - 1.0, 0.0, SIDE_W, HEIGHT), pal.divider);
+        let side = rect(10.0, 10.0, SIDE_W - 6.0, HEIGHT - 10.0);
+        painter.round(side, 14.0, pal.side);
+        painter.outline(side, 14.0, pal.border, 1.0);
         self.sidebar(&painter, &pal, logo.as_ref(), &mut hits);
-        let x0 = SIDE_W + 22.0;
-        let x1 = WIDTH - 22.0;
+        let x0 = SIDE_W + 14.0;
+        let x1 = WIDTH - 20.0;
         painter.text(
             self.page_name(self.page),
             &self.fonts.title,
@@ -660,42 +658,43 @@ impl Window {
         logo: Option<&ID2D1Bitmap>,
         hits: &mut Vec<(Hit, D2D_RECT_F)>,
     ) {
-        let top = 16.0;
+        let top = 22.0;
         if let Some(logo) = logo {
-            painter.bitmap(logo, rect(14.0, top, 48.0, top + 34.0));
+            painter.bitmap(logo, rect(22.0, top, 56.0, top + 34.0));
         }
         painter.text(
             "Gonavo",
             &self.fonts.bold,
-            rect(56.0, top, SIDE_W - 12.0, top + 18.0),
+            rect(64.0, top, SIDE_W - 18.0, top + 18.0),
             pal.text,
         );
         let text = strings(self.lang());
         painter.text(
             &format!("{} {}", text.version_prefix, env!("CARGO_PKG_VERSION")),
             &self.fonts.body,
-            rect(56.0, top + 17.0, SIDE_W - 12.0, top + 34.0),
+            rect(64.0, top + 17.0, SIDE_W - 18.0, top + 34.0),
             pal.text2,
         );
-        let mut y = SIDE_TOP;
+        painter.fill(rect(22.0, 67.5, SIDE_W - 18.0, 68.5), pal.line);
+        let mut y = SIDE_TOP + 6.0;
         for (index, (glyph, tint)) in PAGE_ICONS.iter().enumerate() {
-            let area = rect(10.0, y, SIDE_W - 10.0, y + SIDE_ROW);
+            let area = rect(18.0, y, SIDE_W - 14.0, y + SIDE_ROW);
             let selected = index == self.page;
             if selected {
-                painter.round(area, 8.0, pal.accent);
+                painter.round(area, 9.0, pal.accent);
             } else if self.hovered == Some(Hit::Page(index)) {
-                painter.round(area, 8.0, pal.hover);
+                painter.round(area, 9.0, pal.hover);
             }
             let tile_top = y + (SIDE_ROW - 20.0) / 2.0;
-            painter.tile(rect(14.0, tile_top, 34.0, tile_top + 20.0), *glyph, *tint);
+            painter.tile(rect(24.0, tile_top, 44.0, tile_top + 20.0), *glyph, *tint);
             painter.text(
                 self.page_name(index),
                 &self.fonts.body,
-                rect(42.0, y, SIDE_W - 14.0, y + SIDE_ROW),
+                rect(52.0, y, SIDE_W - 20.0, y + SIDE_ROW),
                 if selected { white(1.0) } else { pal.text },
             );
             hits.push((Hit::Page(index), area));
-            y += SIDE_ROW + 2.0;
+            y += SIDE_ROW + 3.0;
         }
     }
 
