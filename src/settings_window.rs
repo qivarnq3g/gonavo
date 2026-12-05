@@ -55,6 +55,7 @@ const TOGGLE_MS: f32 = 160.0;
 const PAGE_ICONS: [(u16, u32); 3] = [(0xE713, 0x6366F1), (0xE721, 0x0A84FF), (0xE946, 0x32ADE6)];
 const FAMILIES: [&str; 4] = ["SF Pro Text", "Inter", "Segoe UI Variable Text", "Segoe UI"];
 const ICON_FAMILIES: [&str; 2] = ["Segoe Fluent Icons", "Segoe MDL2 Assets"];
+const FEEDBACK_URL: &str = "https://www.facebook.com/qivarn";
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Switch {
@@ -72,6 +73,7 @@ enum Hit {
     Appearance,
     UpdateAction,
     OpenReleases,
+    OpenFeedback,
 }
 
 #[derive(Clone)]
@@ -955,7 +957,7 @@ impl Window {
         let lang = self.lang();
         let text = strings(lang);
         let middle = (x0 + x1) / 2.0;
-        let top = 66.0;
+        let top = 52.0;
         if let Some(logo) = logo {
             painter.bitmap(logo, rect(middle - 36.0, top, middle + 36.0, top + 72.0));
         }
@@ -981,8 +983,8 @@ impl Window {
             rect(middle - 180.0, top + 140.0, middle + 180.0, top + 176.0),
             pal.text2,
         );
-        let card_top = top + 188.0;
-        let card_bottom = self.group(painter, pal, x0, x1, card_top, &[54.0, 44.0]);
+        let card_top = top + 184.0;
+        let card_bottom = self.group(painter, pal, x0, x1, card_top, &[54.0, 42.0, 42.0]);
         let status_text = match &self.update_state {
             UpdateState::Idle => text.update_idle.to_owned(),
             UpdateState::Checking => text.update_checking.to_owned(),
@@ -1045,7 +1047,7 @@ impl Window {
         if btn_enabled {
             hits.push((Hit::UpdateAction, btn_rect));
         }
-        let row2 = rect(x0, card_top + 54.0, x1, card_bottom);
+        let row2 = rect(x0, card_top + 54.0, x1, card_top + 96.0);
         if self.hovered == Some(Hit::OpenReleases) {
             painter.round(
                 rect(
@@ -1075,6 +1077,36 @@ impl Window {
             },
         );
         hits.push((Hit::OpenReleases, row2));
+        let row3 = rect(x0, card_top + 96.0, x1, card_bottom);
+        if self.hovered == Some(Hit::OpenFeedback) {
+            painter.round(
+                rect(
+                    row3.left + 4.0,
+                    row3.top + 3.0,
+                    row3.right - 4.0,
+                    row3.bottom - 3.0,
+                ),
+                8.0,
+                pal.hover,
+            );
+        }
+        painter.text(
+            text.about_feedback,
+            &self.fonts.body,
+            rect(x0 + 12.0, row3.top, x1 - 60.0, row3.bottom),
+            pal.accent,
+        );
+        painter.text(
+            "\u{2197}",
+            &self.fonts.value,
+            rect(x1 - 40.0, row3.top, x1 - 12.0, row3.bottom),
+            if self.hovered == Some(Hit::OpenFeedback) {
+                pal.accent
+            } else {
+                pal.text2
+            },
+        );
+        hits.push((Hit::OpenFeedback, row3));
     }
 
     fn toggle(
@@ -1475,6 +1507,7 @@ fn click(hwnd: HWND, x: i32, y: i32) {
         Hit::Appearance => choose_appearance(hwnd),
         Hit::UpdateAction => trigger_update_action(hwnd),
         Hit::OpenReleases => open_releases_page(),
+        Hit::OpenFeedback => open_url(FEEDBACK_URL),
     }
 }
 
@@ -1519,8 +1552,12 @@ fn open_releases_page() {
         _ => update::RELEASES_URL.to_owned(),
     })
     .unwrap_or_else(|| update::RELEASES_URL.to_owned());
+    open_url(&url);
+}
+
+fn open_url(url: &str) {
     let open = wide("open");
-    let target = wide(&url);
+    let target = wide(url);
     unsafe {
         ShellExecuteW(
             null_mut(),
