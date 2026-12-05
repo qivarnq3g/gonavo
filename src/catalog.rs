@@ -137,8 +137,22 @@ pub fn segment_noise(folded: &str) -> u8 {
         | "dawngpucache"
         | "dawngraphitecache"
         | "shadercache"
-        | "obj" => 2,
-        "deps" | "debug" | "build" | "programdata" | "appdata" | "wer" => 1,
+        | "obj"
+        | "mergetools"
+        | "microsoft shared"
+        | "windows kits" => 2,
+        "deps"
+        | "debug"
+        | "build"
+        | "programdata"
+        | "appdata"
+        | "wer"
+        | "program files"
+        | "program files (x86)"
+        | "windows"
+        | "auxiliary"
+        | "fingerprint" => 1,
+        other if other.starts_with('.') && other.len() > 1 => 1,
         _ => 0,
     }
 }

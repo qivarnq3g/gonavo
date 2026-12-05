@@ -479,7 +479,7 @@ fn run_window(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
         pointing: Cell::new(false),
         clipboard_wait: Cell::new(0),
         recent: RefCell::new(None),
-        usage: RefCell::new(Usage::default()),
+        usage: RefCell::new(Usage::load()),
         learned: RefCell::new(Learned::load()),
         scroll: Cell::new(0.0),
         scroll_now: Cell::new(0.0),
@@ -1343,11 +1343,13 @@ impl Ui {
             self.web_suggestions.borrow_mut().clear();
             self.finish_search();
             let learned = self.learned.borrow();
+            let usage = self.usage.borrow();
             let found = if self.mode.get() == Mode::Apps {
-                launcher::ranked_with(query, self.apps.borrow().iter(), &learned)
+                launcher::ranked_with(query, self.apps.borrow().iter(), &learned, &usage)
             } else {
-                launcher::ranked_with(query, self.actions.iter(), &learned)
+                launcher::ranked_with(query, self.actions.iter(), &learned, &usage)
             };
+            drop(usage);
             drop(learned);
             self.found.replace(found);
             self.items_query.replace(query.to_owned());
@@ -1494,8 +1496,14 @@ impl Ui {
                         }
                     }
                     drop(settings);
-                    let found =
-                        launcher::ranked_with(&job.query, pool.into_iter().chain(&files), &learned);
+                    let usage = self.usage.borrow();
+                    let found = launcher::ranked_with(
+                        &job.query,
+                        pool.into_iter().chain(&files),
+                        &learned,
+                        &usage,
+                    );
+                    drop(usage);
                     drop(learned);
                     drop(apps);
                     let count = found.len();

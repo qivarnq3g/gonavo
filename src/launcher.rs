@@ -1,6 +1,6 @@
 use crate::catalog::{Query, fold, name_stem, path_noise};
 use crate::fuzzy;
-use crate::usage::Learned;
+use crate::usage::{Learned, Usage};
 use std::collections::HashSet;
 use std::env;
 use std::ffi::OsString;
@@ -25,7 +25,7 @@ use windows_sys::Win32::UI::Shell::{ILGetSize, SHGetIDListFromObject};
 
 pub const MAX_RESULTS: usize = 20;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Kind {
     Application,
     File,
@@ -306,14 +306,28 @@ pub fn from_path(path: PathBuf) -> Option<Candidate> {
     })
 }
 
+fn initials(folded: &str) -> String {
+    let mut out = String::new();
+    let mut prev_alnum = false;
+    for ch in folded.chars() {
+        let alnum = ch.is_alphanumeric();
+        if alnum && !prev_alnum {
+            out.push(ch);
+        }
+        prev_alnum = alnum;
+    }
+    out
+}
+
 pub fn ranked<'a>(query: &str, items: impl IntoIterator<Item = &'a Candidate>) -> Vec<Candidate> {
-    ranked_with(query, items, &Learned::default())
+    ranked_with(query, items, &Learned::default(), &Usage::default())
 }
 
 pub fn ranked_with<'a>(
     query: &str,
     items: impl IntoIterator<Item = &'a Candidate>,
     learned: &Learned,
+    usage: &Usage,
 ) -> Vec<Candidate> {
     let parsed = Query::parse(query.trim());
     let normalized = parsed.text.trim().to_owned();
@@ -326,6 +340,7 @@ pub fn ranked_with<'a>(
         .map(str::as_bytes)
         .collect();
     let allow_fuzzy = tokens.iter().map(|token| token.len()).sum::<usize>() >= 2;
+    let is_single_word = !normalized.is_empty() && !normalized.contains(char::is_whitespace);
     let mut matches: Vec<_> = items
         .into_iter()
         .filter_map(|item| {
@@ -336,9 +351,22 @@ pub fn ranked_with<'a>(
                 return None;
             }
             let boost = learned.boost(query, &item.target);
+            let app_usage = if item.kind == Kind::Application {
+                usage.score(item)
+            } else {
+                0
+            };
             let noise = match item.kind {
                 Kind::Application | Kind::Action | Kind::Web => 0,
                 Kind::File | Kind::Directory => path_noise(Path::new(&item.target)),
+            };
+            let app_initials = if matches!(item.kind, Kind::Application | Kind::Action)
+                && is_single_word
+                && normalized.len() >= 2
+            {
+                initials(&name)
+            } else {
+                String::new()
             };
             let (quality, fuzzy_rank) = if normalized.is_empty() {
                 (1u8, 0i32)
@@ -346,32 +374,36 @@ pub fn ranked_with<'a>(
                 (0, 0)
             } else if item.kind == Kind::File && name_stem(&name) == normalized {
                 (0, 0)
+            } else if !app_initials.is_empty() && app_initials == normalized {
+                (1, 0)
             } else if name.starts_with(&normalized) {
                 (1, 0)
-            } else if name.contains(&normalized) {
+            } else if !app_initials.is_empty() && app_initials.starts_with(&normalized) {
                 (2, 0)
+            } else if name.contains(&normalized) {
+                (3, 0)
             } else if normalized
                 .split_whitespace()
                 .all(|word| name.contains(word))
             {
-                (3, 0)
+                (4, 0)
             } else if !item.keywords.is_empty() && {
                 let keywords = fold(item.keywords);
                 normalized
                     .split_whitespace()
                     .all(|word| keywords.contains(word) || name.contains(word))
             } {
-                (4, 0)
+                (5, 0)
             } else if allow_fuzzy && let Some(score) = fuzzy::score_tokens(&tokens, name.as_bytes())
             {
-                (5, -score)
+                (6, -score)
             } else if allow_fuzzy
                 && !item.keywords.is_empty()
                 && let Some(score) = fuzzy::score_tokens(&tokens, fold(item.keywords).as_bytes())
             {
-                (6, -score)
+                (7, -score)
             } else if boost >= 100 {
-                (7, 0)
+                (8, 0)
             } else {
                 return None;
             };
@@ -382,11 +414,20 @@ pub fn ranked_with<'a>(
             } else {
                 2
             };
+            let primary_bucket = if item.kind == Kind::Application && quality <= 2 {
+                0u8
+            } else if item.kind == Kind::Action && quality <= 1 {
+                1
+            } else {
+                2
+            };
             Some((
                 learned_tier,
                 std::cmp::Reverse(boost),
+                primary_bucket,
                 noise,
                 quality,
+                std::cmp::Reverse(app_usage),
                 fuzzy_rank,
                 item.kind != Kind::Application,
                 name.len(),
@@ -396,28 +437,57 @@ pub fn ranked_with<'a>(
         })
         .collect();
     matches.sort_by(|a, b| {
-        (&a.0, &a.1, &a.2, &a.3, &a.4, &a.5, &a.6, &a.7, &a.8.target).cmp(&(
-            &b.0,
-            &b.1,
-            &b.2,
-            &b.3,
-            &b.4,
-            &b.5,
-            &b.6,
-            &b.7,
-            &b.8.target,
-        ))
+        (
+            &a.0,
+            &a.1,
+            &a.2,
+            &a.3,
+            &a.4,
+            &a.5,
+            &a.6,
+            &a.7,
+            &a.8,
+            &a.9,
+            &a.10.target,
+        )
+            .cmp(&(
+                &b.0,
+                &b.1,
+                &b.2,
+                &b.3,
+                &b.4,
+                &b.5,
+                &b.6,
+                &b.7,
+                &b.8,
+                &b.9,
+                &b.10.target,
+            ))
     });
     let has_clean = matches
         .iter()
-        .any(|(learned_tier, _, noise, _, _, _, _, _, _)| *learned_tier < 2 || *noise < 2);
+        .any(|(learned_tier, _, _, noise, _, _, _, _, _, _, _)| *learned_tier < 2 || *noise < 2);
     let mut seen = HashSet::new();
+    let mut name_counts: std::collections::HashMap<(Kind, String), usize> =
+        std::collections::HashMap::new();
     matches
         .into_iter()
-        .filter(|(learned_tier, _, noise, _, _, _, _, _, _)| {
+        .filter(|(learned_tier, _, _, noise, _, _, _, _, _, _, _)| {
             !has_clean || *learned_tier < 2 || *noise < 2
         })
-        .filter_map(|(_, _, _, _, _, _, _, _, item)| seen.insert(&item.target).then_some(item))
+        .filter_map(|(_, _, _, _, _, _, _, _, _, folded_name, item)| {
+            if !seen.insert(&item.target) {
+                return None;
+            }
+            if matches!(item.kind, Kind::File | Kind::Directory) {
+                let count = name_counts.entry((item.kind, folded_name)).or_insert(0);
+                if *count >= 2 {
+                    return None;
+                }
+                *count += 1;
+            }
+            Some(item)
+        })
         .take(MAX_RESULTS)
         .cloned()
         .collect()
@@ -489,8 +559,35 @@ mod tests {
         let report_b = item("Báo cáo cuối kỳ.pdf", Kind::File, r"D:\b.pdf");
         let mut learned = Learned::default();
         learned.add("bc", std::ffi::OsStr::new(r"D:\b.pdf"));
-        let boosted = ranked_with("bc", [&report_a, &report_b], &learned);
+        let boosted = ranked_with("bc", [&report_a, &report_b], &learned, &Usage::default());
         assert_eq!(boosted[0].target, OsString::from(r"D:\b.pdf"));
+    }
+
+    #[test]
+    fn prioritizes_prefix_and_initials_applications_over_program_files_and_duplicates() {
+        let sunbird = item("Sunbird", Kind::Application, "sunbird");
+        let sun_lm = item(
+            "sun.lm",
+            Kind::File,
+            r"C:\Program Files\LibreOffice\share\fingerprint\sun.lm",
+        );
+        let sun_results = ranked("sun", [&sun_lm, &sunbird]);
+        assert_eq!(sun_results[0].target, sunbird.target);
+
+        let vscode = item("Visual Studio Code", Kind::Application, "vscode-app");
+        let vs = item("Visual Studio", Kind::Application, "vs-app");
+        let vs_dir = item(
+            "VS",
+            Kind::Directory,
+            r"C:\Program Files\Microsoft Visual Studio\Auxiliary\VS",
+        );
+        let vsc_file = item("vscontent.md", Kind::File, r"C:\Users\me\docs\vscontent.md");
+        let vsc_results = ranked("vsc", [&vsc_file, &vscode]);
+        assert_eq!(vsc_results[0].target, vscode.target);
+
+        let vs_results = ranked("vs", [&vs_dir, &vscode, &vs]);
+        assert_eq!(vs_results[0].target, vs.target);
+        assert_eq!(vs_results[1].target, vscode.target);
     }
 
     #[test]
