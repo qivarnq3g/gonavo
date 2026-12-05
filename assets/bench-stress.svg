@@ -1,76 +1,512 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 340" width="880" height="340" role="img" aria-label="Gonavo live stress test, real-time NTFS USN latency, and 97 percent RAM pressure resilience">
-  <defs>
-    <linearGradient id="bg3" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#0f1420"/>
-      <stop offset="100%" stop-color="#151b2b"/>
-    </linearGradient>
-    <linearGradient id="okBar" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#10b981"/>
-      <stop offset="100%" stop-color="#34d399"/>
-    </linearGradient>
-    <linearGradient id="stressBar" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#f59e0b"/>
-      <stop offset="100%" stop-color="#fbbf24"/>
-    </linearGradient>
-    <linearGradient id="usnBar" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#38bdf8"/>
-      <stop offset="100%" stop-color="#818cf8"/>
-    </linearGradient>
-  </defs>
-  <rect x="0.5" y="0.5" width="879" height="339" rx="16" fill="url(#bg3)" stroke="#27324a"/>
-
-  <g font-family="Segoe UI, -apple-system, BlinkMacSystemFont, sans-serif">
-    <text x="32" y="38" fill="#f8fafc" font-size="18" font-weight="700">Live Stress Resilience &amp; 97% RAM Pressure Test</text>
-    <text x="32" y="59" fill="#94a3b8" font-size="12">Running Gonavo v0.2.9 Windows service across live C: + D: NTFS drives (includes cold CLI spawn + pipe IPC + ACL)</text>
-
-    <rect x="32" y="78" width="194" height="66" rx="11" fill="#172033" stroke="#27324a"/>
-    <text x="48" y="102" fill="#94a3b8" font-size="11.5">16-Thread Throughput</text>
-    <text x="48" y="129" fill="#38bdf8" font-size="22" font-weight="700">7,407 QPS</text>
-
-    <rect x="239" y="78" width="194" height="66" rx="11" fill="#172033" stroke="#27324a"/>
-    <text x="255" y="102" fill="#94a3b8" font-size="11.5">Live IPC Storm</text>
-    <text x="255" y="129" fill="#34d399" font-size="22" font-weight="700">500 / 500 ok</text>
-
-    <rect x="446" y="78" width="194" height="66" rx="11" fill="#172033" stroke="#27324a"/>
-    <text x="462" y="102" fill="#94a3b8" font-size="11.5">Job Object Hard Cap</text>
-    <text x="462" y="129" fill="#a78bfa" font-size="22" font-weight="700">4 MB / 16 MB</text>
-
-    <rect x="653" y="78" width="195" height="66" rx="11" fill="#172033" stroke="#27324a"/>
-    <text x="669" y="102" fill="#94a3b8" font-size="11.5">10k Fuzz &amp; 150k Churn</text>
-    <text x="669" y="129" fill="#34d399" font-size="22" font-weight="700">0 panics/leaks</text>
-
-    <text x="32" y="182" fill="#f8fafc" font-size="14" font-weight="700">97% RAM + 4-Thread CPU Starvation</text>
-    <text x="32" y="200" fill="#94a3b8" font-size="11.5">50/50 live queries succeeded (0 errors, 0 crashes)</text>
-
-    <text x="32" y="232" fill="#cbd5e1" font-size="12">Normal (~86% RAM) p50</text>
-    <rect x="194" y="218" width="76" height="16" rx="4" fill="url(#okBar)"/>
-    <text x="278" y="230.5" fill="#34d399" font-size="12" font-weight="700">39 ms</text>
-
-    <text x="32" y="260" fill="#cbd5e1" font-size="12">97% RAM + CPU p50</text>
-    <rect x="194" y="246" width="146" height="16" rx="4" fill="url(#stressBar)"/>
-    <text x="348" y="258.5" fill="#fbbf24" font-size="12" font-weight="700">75 ms</text>
-
-    <text x="32" y="288" fill="#cbd5e1" font-size="12">97% RAM + CPU p95</text>
-    <rect x="194" y="274" width="214" height="16" rx="4" fill="url(#stressBar)"/>
-    <text x="415" y="286.5" fill="#fbbf24" font-size="12" font-weight="700">134 ms</text>
-
-    <line x1="472" y1="166" x2="472" y2="306" stroke="#1e293b" stroke-width="1"/>
-
-    <text x="500" y="182" fill="#f8fafc" font-size="14" font-weight="700">Real-Time NTFS USN Live Latency</text>
-    <text x="500" y="200" fill="#94a3b8" font-size="11.5">End-to-end file event on D: until searchable via CLI</text>
-
-    <text x="500" y="232" fill="#cbd5e1" font-size="12">Delete -> Removed</text>
-    <rect x="630" y="218" width="115" height="16" rx="4" fill="url(#usnBar)"/>
-    <text x="754" y="230.5" fill="#38bdf8" font-size="12" font-weight="700">48 ms</text>
-
-    <text x="500" y="260" fill="#cbd5e1" font-size="12">Create -> Visible</text>
-    <rect x="630" y="246" width="130" height="16" rx="4" fill="url(#usnBar)"/>
-    <text x="769" y="258.5" fill="#38bdf8" font-size="12" font-weight="700">54 ms</text>
-
-    <text x="500" y="288" fill="#cbd5e1" font-size="12">Rename -> Updated</text>
-    <rect x="630" y="274" width="170" height="16" rx="4" fill="url(#usnBar)"/>
-    <text x="809" y="286.5" fill="#38bdf8" font-size="12" font-weight="700">71 ms</text>
-
-    <text x="32" y="324" fill="#64748b" font-size="11">Leak verification: +0.0 MB WS / +0.0 MB Private / +0 handles across repeat 100-query burst after warmup.</text>
+<?xml version="1.0" encoding="utf-8" standalone="no"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN"
+  "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+<svg xmlns:xlink="http://www.w3.org/1999/xlink" width="745.007492pt" height="284.056687pt" viewBox="0 0 745.007492 284.056687" xmlns="http://www.w3.org/2000/svg" version="1.1">
+ <metadata>
+  <rdf:RDF xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:cc="http://creativecommons.org/ns#" xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+   <cc:Work>
+    <dc:type rdf:resource="http://purl.org/dc/dcmitype/StillImage"/>
+    <dc:date>2026-12-05T20:07:10.870351</dc:date>
+    <dc:format>image/svg+xml</dc:format>
+    <dc:creator>
+     <cc:Agent>
+      <dc:title>Matplotlib v3.11.1, https://matplotlib.org/</dc:title>
+     </cc:Agent>
+    </dc:creator>
+   </cc:Work>
+  </rdf:RDF>
+ </metadata>
+ <defs>
+  <style type="text/css">*{stroke-linejoin: round; stroke-linecap: butt}</style>
+ </defs>
+ <g id="figure_1">
+  <g id="patch_1">
+   <path d="M 0 284.056687 
+L 745.007492 284.056687 
+L 745.007492 0 
+L 0 0 
+z
+" style="fill: #ffffff"/>
   </g>
+  <g id="axes_1">
+   <g id="patch_2">
+    <path d="M 50.639492 212.544 
+L 370.188185 212.544 
+L 370.188185 57.312 
+L 50.639492 57.312 
+z
+" style="fill: #ffffff"/>
+   </g>
+   <g id="matplotlib.axis_1">
+    <g id="xtick_1">
+     <g id="line2d_1">
+      <defs>
+       <path id="m2e0e6667a8" d="M 0 0 
+L 0 3.5 
+" style="stroke: #9ca3af; stroke-width: 0.8"/>
+      </defs>
+      <g>
+       <use xlink:href="#m2e0e6667a8" x="104.777907" y="212.544" style="fill: #9ca3af; stroke: #9ca3af; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_1">
+      <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Segoe UI', 'Arial', sans-serif; text-anchor: middle; fill: #4b5563" x="104.777907" y="226.382594" transform="rotate(-0 104.777907 226.382594)">p50 (Median)</text>
+     </g>
+    </g>
+    <g id="xtick_2">
+     <g id="line2d_2">
+      <g>
+       <use xlink:href="#m2e0e6667a8" x="210.413839" y="212.544" style="fill: #9ca3af; stroke: #9ca3af; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_2">
+      <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Segoe UI', 'Arial', sans-serif; text-anchor: middle; fill: #4b5563" x="210.413839" y="226.381891" transform="rotate(-0 210.413839 226.381891)">p95</text>
+     </g>
+    </g>
+    <g id="xtick_3">
+     <g id="line2d_3">
+      <g>
+       <use xlink:href="#m2e0e6667a8" x="316.04977" y="212.544" style="fill: #9ca3af; stroke: #9ca3af; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_3">
+      <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Segoe UI', 'Arial', sans-serif; text-anchor: middle; fill: #4b5563" x="316.04977" y="226.381891" transform="rotate(-0 316.04977 226.381891)">Max</text>
+     </g>
+    </g>
+   </g>
+   <g id="matplotlib.axis_2">
+    <g id="ytick_1">
+     <g id="line2d_4">
+      <path d="M 50.639492 212.544 
+L 370.188185 212.544 
+" clip-path="url(#p56f984b9b3)" style="fill: none; stroke-dasharray: 2.775,1.2; stroke-dashoffset: 0; stroke: #e5e7eb; stroke-width: 0.75"/>
+     </g>
+     <g id="line2d_5">
+      <defs>
+       <path id="mc347929eea" d="M 0 0 
+L -3.5 0 
+" style="stroke: #9ca3af; stroke-width: 0.8"/>
+      </defs>
+      <g>
+       <use xlink:href="#mc347929eea" x="50.639492" y="212.544" style="fill: #9ca3af; stroke: #9ca3af; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_4">
+      <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Segoe UI', 'Arial', sans-serif; text-anchor: end; fill: #4b5563" x="43.639492" y="215.962945" transform="rotate(-0 43.639492 215.962945)">0</text>
+     </g>
+    </g>
+    <g id="ytick_2">
+     <g id="line2d_6">
+      <path d="M 50.639492 183.254943 
+L 370.188185 183.254943 
+" clip-path="url(#p56f984b9b3)" style="fill: none; stroke-dasharray: 2.775,1.2; stroke-dashoffset: 0; stroke: #e5e7eb; stroke-width: 0.75"/>
+     </g>
+     <g id="line2d_7">
+      <g>
+       <use xlink:href="#mc347929eea" x="50.639492" y="183.254943" style="fill: #9ca3af; stroke: #9ca3af; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_5">
+      <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Segoe UI', 'Arial', sans-serif; text-anchor: end; fill: #4b5563" x="43.639492" y="186.673889" transform="rotate(-0 43.639492 186.673889)">50</text>
+     </g>
+    </g>
+    <g id="ytick_3">
+     <g id="line2d_8">
+      <path d="M 50.639492 153.965887 
+L 370.188185 153.965887 
+" clip-path="url(#p56f984b9b3)" style="fill: none; stroke-dasharray: 2.775,1.2; stroke-dashoffset: 0; stroke: #e5e7eb; stroke-width: 0.75"/>
+     </g>
+     <g id="line2d_9">
+      <g>
+       <use xlink:href="#mc347929eea" x="50.639492" y="153.965887" style="fill: #9ca3af; stroke: #9ca3af; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_6">
+      <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Segoe UI', 'Arial', sans-serif; text-anchor: end; fill: #4b5563" x="43.639492" y="157.384832" transform="rotate(-0 43.639492 157.384832)">100</text>
+     </g>
+    </g>
+    <g id="ytick_4">
+     <g id="line2d_10">
+      <path d="M 50.639492 124.67683 
+L 370.188185 124.67683 
+" clip-path="url(#p56f984b9b3)" style="fill: none; stroke-dasharray: 2.775,1.2; stroke-dashoffset: 0; stroke: #e5e7eb; stroke-width: 0.75"/>
+     </g>
+     <g id="line2d_11">
+      <g>
+       <use xlink:href="#mc347929eea" x="50.639492" y="124.67683" style="fill: #9ca3af; stroke: #9ca3af; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_7">
+      <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Segoe UI', 'Arial', sans-serif; text-anchor: end; fill: #4b5563" x="43.639492" y="128.095776" transform="rotate(-0 43.639492 128.095776)">150</text>
+     </g>
+    </g>
+    <g id="ytick_5">
+     <g id="line2d_12">
+      <path d="M 50.639492 95.387774 
+L 370.188185 95.387774 
+" clip-path="url(#p56f984b9b3)" style="fill: none; stroke-dasharray: 2.775,1.2; stroke-dashoffset: 0; stroke: #e5e7eb; stroke-width: 0.75"/>
+     </g>
+     <g id="line2d_13">
+      <g>
+       <use xlink:href="#mc347929eea" x="50.639492" y="95.387774" style="fill: #9ca3af; stroke: #9ca3af; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_8">
+      <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Segoe UI', 'Arial', sans-serif; text-anchor: end; fill: #4b5563" x="43.639492" y="98.806719" transform="rotate(-0 43.639492 98.806719)">200</text>
+     </g>
+    </g>
+    <g id="ytick_6">
+     <g id="line2d_14">
+      <path d="M 50.639492 66.098717 
+L 370.188185 66.098717 
+" clip-path="url(#p56f984b9b3)" style="fill: none; stroke-dasharray: 2.775,1.2; stroke-dashoffset: 0; stroke: #e5e7eb; stroke-width: 0.75"/>
+     </g>
+     <g id="line2d_15">
+      <g>
+       <use xlink:href="#mc347929eea" x="50.639492" y="66.098717" style="fill: #9ca3af; stroke: #9ca3af; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_9">
+      <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Segoe UI', 'Arial', sans-serif; text-anchor: end; fill: #4b5563" x="43.639492" y="69.517662" transform="rotate(-0 43.639492 69.517662)">250</text>
+     </g>
+    </g>
+    <g id="text_10">
+     <text style="font-size: 9.5px; font-family: 'DejaVu Sans', 'Segoe UI', 'Arial', sans-serif; text-anchor: middle; fill: #111827" x="20.178516" y="134.928" transform="rotate(-90 20.178516 134.928)">End-to-End CLI Latency (ms)</text>
+    </g>
+   </g>
+   <g id="patch_3">
+    <path d="M 65.164433 212.544 
+L 91.573416 212.544 
+L 91.573416 189.698536 
+L 65.164433 189.698536 
+z
+" clip-path="url(#p56f984b9b3)" style="fill: #0072b2"/>
+   </g>
+   <g id="patch_4">
+    <path d="M 170.800364 212.544 
+L 197.209347 212.544 
+L 197.209347 161.581042 
+L 170.800364 161.581042 
+z
+" clip-path="url(#p56f984b9b3)" style="fill: #0072b2"/>
+   </g>
+   <g id="patch_5">
+    <path d="M 276.436296 212.544 
+L 302.845279 212.544 
+L 302.845279 160.99526 
+L 276.436296 160.99526 
+z
+" clip-path="url(#p56f984b9b3)" style="fill: #0072b2"/>
+   </g>
+   <g id="patch_6">
+    <path d="M 91.573416 212.544 
+L 117.982399 212.544 
+L 117.982399 188.526974 
+L 91.573416 188.526974 
+z
+" clip-path="url(#p56f984b9b3)" style="fill: #94a3b8"/>
+   </g>
+   <g id="patch_7">
+    <path d="M 197.209347 212.544 
+L 223.61833 212.544 
+L 223.61833 162.166823 
+L 197.209347 162.166823 
+z
+" clip-path="url(#p56f984b9b3)" style="fill: #94a3b8"/>
+   </g>
+   <g id="patch_8">
+    <path d="M 302.845279 212.544 
+L 329.254262 212.544 
+L 329.254262 84.843713 
+L 302.845279 84.843713 
+z
+" clip-path="url(#p56f984b9b3)" style="fill: #94a3b8"/>
+   </g>
+   <g id="patch_9">
+    <path d="M 117.982399 212.544 
+L 144.391381 212.544 
+L 144.391381 168.610415 
+L 117.982399 168.610415 
+z
+" clip-path="url(#p56f984b9b3)" style="fill: #d55e00"/>
+   </g>
+   <g id="patch_10">
+    <path d="M 223.61833 212.544 
+L 250.027313 212.544 
+L 250.027313 134.049328 
+L 223.61833 134.049328 
+z
+" clip-path="url(#p56f984b9b3)" style="fill: #d55e00"/>
+   </g>
+   <g id="patch_11">
+    <path d="M 329.254262 212.544 
+L 355.663245 212.544 
+L 355.663245 121.747925 
+L 329.254262 121.747925 
+z
+" clip-path="url(#p56f984b9b3)" style="fill: #d55e00"/>
+   </g>
+   <g id="patch_12">
+    <path d="M 50.639492 212.544 
+L 50.639492 57.312 
+" style="fill: none; stroke: #9ca3af; stroke-width: 0.8; stroke-linejoin: miter; stroke-linecap: square"/>
+   </g>
+   <g id="patch_13">
+    <path d="M 50.639492 212.544 
+L 370.188185 212.544 
+" style="fill: none; stroke: #9ca3af; stroke-width: 0.8; stroke-linejoin: miter; stroke-linecap: square"/>
+   </g>
+   <g id="text_11">
+    <text style="font-weight: 700; font-size: 8.2px; font-family: 'DejaVu Sans', 'Segoe UI', 'Arial', sans-serif; text-anchor: middle; fill: #0072b2" x="78.368924" y="184.799708" transform="rotate(-0 78.368924 184.799708)">39</text>
+   </g>
+   <g id="text_12">
+    <text style="font-weight: 700; font-size: 8.2px; font-family: 'DejaVu Sans', 'Segoe UI', 'Arial', sans-serif; text-anchor: middle; fill: #0072b2" x="184.004856" y="156.682214" transform="rotate(-0 184.004856 156.682214)">87</text>
+   </g>
+   <g id="text_13">
+    <text style="font-weight: 700; font-size: 8.2px; font-family: 'DejaVu Sans', 'Segoe UI', 'Arial', sans-serif; text-anchor: middle; fill: #0072b2" x="289.640787" y="156.096433" transform="rotate(-0 289.640787 156.096433)">88</text>
+   </g>
+   <g id="text_14">
+    <text style="font-size: 8.2px; font-family: 'DejaVu Sans', 'Segoe UI', 'Arial', sans-serif; text-anchor: middle; fill: #475569" x="104.777907" y="183.628146" transform="rotate(-0 104.777907 183.628146)">41</text>
+   </g>
+   <g id="text_15">
+    <text style="font-size: 8.2px; font-family: 'DejaVu Sans', 'Segoe UI', 'Arial', sans-serif; text-anchor: middle; fill: #475569" x="210.413839" y="157.267995" transform="rotate(-0 210.413839 157.267995)">86</text>
+   </g>
+   <g id="text_16">
+    <text style="font-size: 8.2px; font-family: 'DejaVu Sans', 'Segoe UI', 'Arial', sans-serif; text-anchor: middle; fill: #475569" x="316.04977" y="79.944886" transform="rotate(-0 316.04977 79.944886)">218</text>
+   </g>
+   <g id="text_17">
+    <text style="font-weight: 700; font-size: 8.2px; font-family: 'DejaVu Sans', 'Segoe UI', 'Arial', sans-serif; text-anchor: middle; fill: #d55e00" x="131.18689" y="163.711588" transform="rotate(-0 131.18689 163.711588)">75</text>
+   </g>
+   <g id="text_18">
+    <text style="font-weight: 700; font-size: 8.2px; font-family: 'DejaVu Sans', 'Segoe UI', 'Arial', sans-serif; text-anchor: middle; fill: #d55e00" x="236.822822" y="129.150501" transform="rotate(-0 236.822822 129.150501)">134</text>
+   </g>
+   <g id="text_19">
+    <text style="font-weight: 700; font-size: 8.2px; font-family: 'DejaVu Sans', 'Segoe UI', 'Arial', sans-serif; text-anchor: middle; fill: #d55e00" x="342.458753" y="116.849097" transform="rotate(-0 342.458753 116.849097)">155</text>
+   </g>
+   <g id="text_20">
+    <text style="font-weight: 700; font-size: 10.5px; font-family: 'DejaVu Sans', 'Segoe UI', 'Arial', sans-serif; text-anchor: start; fill: #111827" x="50.639492" y="49.312" transform="rotate(-0 50.639492 49.312)">(a) Live Service Query Latency Under Load</text>
+   </g>
+   <g id="legend_1">
+    <g id="patch_14">
+     <path d="M 57.839492 70.59075 
+L 73.839492 70.59075 
+L 73.839492 64.99075 
+L 57.839492 64.99075 
+z
+" style="fill: #0072b2"/>
+    </g>
+    <g id="text_21">
+     <text style="font-size: 8px; font-family: 'DejaVu Sans', 'Segoe UI', 'Arial', sans-serif; text-anchor: start; fill: #111827" x="80.239492" y="70.59075" transform="rotate(-0 80.239492 70.59075)">Normal ~86% RAM (n = 30)</text>
+    </g>
+    <g id="patch_15">
+     <path d="M 57.839492 82.591375 
+L 73.839492 82.591375 
+L 73.839492 76.991375 
+L 57.839492 76.991375 
+z
+" style="fill: #94a3b8"/>
+    </g>
+    <g id="text_22">
+     <text style="font-size: 8px; font-family: 'DejaVu Sans', 'Segoe UI', 'Arial', sans-serif; text-anchor: start; fill: #111827" x="80.239492" y="82.591375" transform="rotate(-0 80.239492 82.591375)">Sustained burst (n = 300)</text>
+    </g>
+    <g id="patch_16">
+     <path d="M 57.839492 94.592 
+L 73.839492 94.592 
+L 73.839492 88.992 
+L 57.839492 88.992 
+z
+" style="fill: #d55e00"/>
+    </g>
+    <g id="text_23">
+     <text style="font-size: 8px; font-family: 'DejaVu Sans', 'Segoe UI', 'Arial', sans-serif; text-anchor: start; fill: #111827" x="80.239492" y="94.592" transform="rotate(-0 80.239492 94.592)">97% RAM + 4-thread CPU (n = 50)</text>
+    </g>
+   </g>
+  </g>
+  <g id="axes_2">
+   <g id="patch_17">
+    <path d="M 495.344757 212.544 
+L 732.047492 212.544 
+L 732.047492 57.312 
+L 495.344757 57.312 
+z
+" style="fill: #ffffff"/>
+   </g>
+   <g id="matplotlib.axis_3">
+    <g id="xtick_4">
+     <g id="line2d_16">
+      <path d="M 495.344757 212.544 
+L 495.344757 57.312 
+" clip-path="url(#pc00725fd72)" style="fill: none; stroke-dasharray: 2.775,1.2; stroke-dashoffset: 0; stroke: #e5e7eb; stroke-width: 0.75"/>
+     </g>
+     <g id="line2d_17">
+      <g>
+       <use xlink:href="#m2e0e6667a8" x="495.344757" y="212.544" style="fill: #9ca3af; stroke: #9ca3af; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_24">
+      <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Segoe UI', 'Arial', sans-serif; text-anchor: middle; fill: #4b5563" x="495.344757" y="226.381891" transform="rotate(-0 495.344757 226.381891)">0</text>
+     </g>
+    </g>
+    <g id="xtick_5">
+     <g id="line2d_18">
+      <path d="M 546.801873 212.544 
+L 546.801873 57.312 
+" clip-path="url(#pc00725fd72)" style="fill: none; stroke-dasharray: 2.775,1.2; stroke-dashoffset: 0; stroke: #e5e7eb; stroke-width: 0.75"/>
+     </g>
+     <g id="line2d_19">
+      <g>
+       <use xlink:href="#m2e0e6667a8" x="546.801873" y="212.544" style="fill: #9ca3af; stroke: #9ca3af; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_25">
+      <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Segoe UI', 'Arial', sans-serif; text-anchor: middle; fill: #4b5563" x="546.801873" y="226.381891" transform="rotate(-0 546.801873 226.381891)">20</text>
+     </g>
+    </g>
+    <g id="xtick_6">
+     <g id="line2d_20">
+      <path d="M 598.258989 212.544 
+L 598.258989 57.312 
+" clip-path="url(#pc00725fd72)" style="fill: none; stroke-dasharray: 2.775,1.2; stroke-dashoffset: 0; stroke: #e5e7eb; stroke-width: 0.75"/>
+     </g>
+     <g id="line2d_21">
+      <g>
+       <use xlink:href="#m2e0e6667a8" x="598.258989" y="212.544" style="fill: #9ca3af; stroke: #9ca3af; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_26">
+      <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Segoe UI', 'Arial', sans-serif; text-anchor: middle; fill: #4b5563" x="598.258989" y="226.381891" transform="rotate(-0 598.258989 226.381891)">40</text>
+     </g>
+    </g>
+    <g id="xtick_7">
+     <g id="line2d_22">
+      <path d="M 649.716106 212.544 
+L 649.716106 57.312 
+" clip-path="url(#pc00725fd72)" style="fill: none; stroke-dasharray: 2.775,1.2; stroke-dashoffset: 0; stroke: #e5e7eb; stroke-width: 0.75"/>
+     </g>
+     <g id="line2d_23">
+      <g>
+       <use xlink:href="#m2e0e6667a8" x="649.716106" y="212.544" style="fill: #9ca3af; stroke: #9ca3af; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_27">
+      <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Segoe UI', 'Arial', sans-serif; text-anchor: middle; fill: #4b5563" x="649.716106" y="226.381891" transform="rotate(-0 649.716106 226.381891)">60</text>
+     </g>
+    </g>
+    <g id="xtick_8">
+     <g id="line2d_24">
+      <path d="M 701.173222 212.544 
+L 701.173222 57.312 
+" clip-path="url(#pc00725fd72)" style="fill: none; stroke-dasharray: 2.775,1.2; stroke-dashoffset: 0; stroke: #e5e7eb; stroke-width: 0.75"/>
+     </g>
+     <g id="line2d_25">
+      <g>
+       <use xlink:href="#m2e0e6667a8" x="701.173222" y="212.544" style="fill: #9ca3af; stroke: #9ca3af; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_28">
+      <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Segoe UI', 'Arial', sans-serif; text-anchor: middle; fill: #4b5563" x="701.173222" y="226.381891" transform="rotate(-0 701.173222 226.381891)">80</text>
+     </g>
+    </g>
+    <g id="text_29">
+     <text style="font-size: 9.5px; font-family: 'DejaVu Sans', 'Segoe UI', 'Arial', sans-serif; text-anchor: middle; fill: #111827" x="613.696124" y="239.762516" transform="rotate(-0 613.696124 239.762516)">Detection Latency incl. CLI Spawn (ms)</text>
+    </g>
+   </g>
+   <g id="matplotlib.axis_4">
+    <g id="ytick_7">
+     <g id="line2d_26">
+      <g>
+       <use xlink:href="#mc347929eea" x="495.344757" y="191.831226" style="fill: #9ca3af; stroke: #9ca3af; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_30">
+      <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Segoe UI', 'Arial', sans-serif; fill: #4b5563" transform="translate(451.433507 190.29938)">Rename</text>
+      <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Segoe UI', 'Arial', sans-serif; fill: #4b5563" transform="translate(443.896007 201.101841)">(updated)</text>
+     </g>
+    </g>
+    <g id="ytick_8">
+     <g id="line2d_27">
+      <g>
+       <use xlink:href="#mc347929eea" x="495.344757" y="134.928" style="fill: #9ca3af; stroke: #9ca3af; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_31">
+      <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Segoe UI', 'Arial', sans-serif; fill: #4b5563" transform="translate(458.439444 133.396154)">Create</text>
+      <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Segoe UI', 'Arial', sans-serif; fill: #4b5563" transform="translate(452.554288 144.198615)">(visible)</text>
+     </g>
+    </g>
+    <g id="ytick_9">
+     <g id="line2d_28">
+      <g>
+       <use xlink:href="#mc347929eea" x="495.344757" y="78.024774" style="fill: #9ca3af; stroke: #9ca3af; stroke-width: 0.8"/>
+      </g>
+     </g>
+     <g id="text_32">
+      <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Segoe UI', 'Arial', sans-serif; fill: #4b5563" transform="translate(458.772725 76.49328)">Delete</text>
+      <text style="font-size: 9px; font-family: 'DejaVu Sans', 'Segoe UI', 'Arial', sans-serif; fill: #4b5563" transform="translate(441.43085 87.295741)">(removed)</text>
+     </g>
+    </g>
+   </g>
+   <g id="patch_18">
+    <path d="M 495.344757 205.488 
+L 678.01752 205.488 
+L 678.01752 178.174452 
+L 495.344757 178.174452 
+z
+" clip-path="url(#pc00725fd72)" style="fill: #0072b2"/>
+   </g>
+   <g id="patch_19">
+    <path d="M 495.344757 148.584774 
+L 634.278971 148.584774 
+L 634.278971 121.271226 
+L 495.344757 121.271226 
+z
+" clip-path="url(#pc00725fd72)" style="fill: #0072b2"/>
+   </g>
+   <g id="patch_20">
+    <path d="M 495.344757 91.681548 
+L 618.841836 91.681548 
+L 618.841836 64.368 
+L 495.344757 64.368 
+z
+" clip-path="url(#pc00725fd72)" style="fill: #0072b2"/>
+   </g>
+   <g id="patch_21">
+    <path d="M 495.344757 212.544 
+L 495.344757 57.312 
+" style="fill: none; stroke: #9ca3af; stroke-width: 0.8; stroke-linejoin: miter; stroke-linecap: square"/>
+   </g>
+   <g id="patch_22">
+    <path d="M 495.344757 212.544 
+L 732.047492 212.544 
+" style="fill: none; stroke: #9ca3af; stroke-width: 0.8; stroke-linejoin: miter; stroke-linecap: square"/>
+   </g>
+   <g id="text_33">
+    <text style="font-weight: 700; font-size: 8.5px; font-family: 'DejaVu Sans', 'Segoe UI', 'Arial', sans-serif; text-anchor: start; fill: #0072b2" x="683.677803" y="194.039234" transform="rotate(-0 683.677803 194.039234)">71 ms</text>
+   </g>
+   <g id="text_34">
+    <text style="font-weight: 700; font-size: 8.5px; font-family: 'DejaVu Sans', 'Segoe UI', 'Arial', sans-serif; text-anchor: start; fill: #0072b2" x="639.939254" y="137.136008" transform="rotate(-0 639.939254 137.136008)">54 ms</text>
+   </g>
+   <g id="text_35">
+    <text style="font-weight: 700; font-size: 8.5px; font-family: 'DejaVu Sans', 'Segoe UI', 'Arial', sans-serif; text-anchor: start; fill: #0072b2" x="624.502119" y="80.232782" transform="rotate(-0 624.502119 80.232782)">48 ms</text>
+   </g>
+   <g id="text_36">
+    <text style="font-weight: 700; font-size: 10.5px; font-family: 'DejaVu Sans', 'Segoe UI', 'Arial', sans-serif; text-anchor: start; fill: #111827" x="495.344757" y="49.312" transform="rotate(-0 495.344757 49.312)">(b) Live NTFS USN Propagation (D:)</text>
+   </g>
+  </g>
+  <g id="text_37">
+   <text style="font-weight: 700; font-size: 11.5px; font-family: 'DejaVu Sans', 'Segoe UI', 'Arial', sans-serif; text-anchor: start; fill: #111827" x="50.639492" y="21.698203" transform="rotate(-0 50.639492 21.698203)">Live Windows Service Resilience Under 97% RAM Pressure and Real-Time USN Events</text>
+  </g>
+  <g id="text_38">
+   <text style="font-size: 7.8px; font-family: 'DejaVu Sans', 'Segoe UI', 'Arial', sans-serif; fill: #4b5563" transform="translate(50.639492 257.454)">Scope: Live Gonavo v0.2.9 service across C: + D: (includes cold CLI process spawn + Named Pipe IPC + per-user NTFS ACL).</text>
+   <text style="font-size: 7.8px; font-family: 'DejaVu Sans', 'Segoe UI', 'Arial', sans-serif; fill: #4b5563" transform="translate(50.639492 267.984)">Reliability: 0 errors across 300-query burst, 200-query 20-worker storm, and 50 queries at 97% RAM (+0.0 MB RAM / +0 handles on repeat burst).</text>
+  </g>
+ </g>
+ <defs>
+  <clipPath id="p56f984b9b3">
+   <rect x="50.639492" y="57.312" width="319.548693" height="155.232"/>
+  </clipPath>
+  <clipPath id="pc00725fd72">
+   <rect x="495.344757" y="57.312" width="236.702736" height="155.232"/>
+  </clipPath>
+ </defs>
 </svg>

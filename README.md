@@ -88,72 +88,71 @@ gonavo search D: "report"    # Diagnostic direct NTFS search (Administrator)
 
 ## Benchmarks & Resource Footprint
 
-Measured on Windows 11 Pro x64 (Build 26300), Intel Core i5-12450HX, 11.8 GB RAM, NVIDIA GeForce RTX 3050 Laptop GPU, two live NTFS NVMe SSD volumes (`C:` 225.6 GB used and `D:` 192.9 GB used), running Gonavo release binaries (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`, `+crt-static`).
+All measurements were recorded on Windows 11 Pro x64 (Build 26300), Intel Core i5-12450HX, 11.8 GB RAM, NVIDIA GeForce RTX 3050 Laptop GPU, and two NVMe SSD NTFS volumes (`C:` 225.6 GB used and `D:` 192.9 GB used). Release binaries use `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`, and `+crt-static`.
 
-### Gonavo vs Everything 1.4 (Paired 1.04M-Item NTFS Benchmark)
+Measurements below are separated strictly by experimental scope so in-process engine numbers, client-server IPC numbers, and full CLI process-spawn numbers are never conflated.
 
-Both tools indexed the same live 1.04M-item NTFS NVMe volume (`D:`) on the same PC, tested across 900 interleaved paired queries (same 15 queries, exact identical results and ordering verified on every pair; Everything 1.4.1.1032 tested via its official SDK with size/date indexing disabled):
+### 1. Paired NTFS Benchmark: Gonavo vs Everything 1.4.1.1032
+
+Controlled head-to-head comparison on the same live 1.04M-item NTFS volume (`D:`), running 3 runs x 300 interleaved paired queries (`n = 900`, 15 queries shuffled per round). Both tools ran concurrently; query timing covers client IPC to result retrieval (no CLI spawn, no UI paint). Everything 1.4.1.1032 ran via its official SDK with size/date indexing disabled; Gonavo enforced per-user NTFS ACL impersonation. Percentiles use nearest-rank `sorted[ceil(p * n) - 1]`.
 
 ![Gonavo vs Everything 1.4 Paired Benchmark](assets/bench-everything.svg)
 
-| Metric | Gonavo | Everything 1.4.1.1032 | Difference |
-|---|---|---|---|
-| **Query Latency - Median (p50)** | 2.90 ms | 11.82 ms | Gonavo 4.1x faster |
-| **Query Latency - p95** | 4.85 ms | 15.89 ms | Gonavo 3.3x faster |
-| **Head-to-Head Query Wins** | 899 / 900 (99.9%) | 1 / 900 (0.1%) | Exact result parity on all 900 pairs |
-| **Cold Index Ready (1.04M items)** | 1.99 s | 7.47 s | Gonavo 3.75x faster |
-| **Process RAM (Working Set)** | 94.7 MiB | 61.9 MiB* | Everything 1.53x leaner (*excludes shared service) |
-
-### Architecture Comparison with Popular Windows Tools
-
-| Capability | Gonavo | Everything 1.4 | PowerToys Run | Flow Launcher |
+| Metric | Scope / Sample Size | Gonavo | Everything 1.4.1.1032 | Notes |
 |---|---|---|---|---|
-| **Runtime & Stack** | Native Rust (Win32 + Direct2D + Composition) | Native C (Win32) | .NET / WPF | .NET / WPF |
-| **Built-in Real-Time NTFS MFT + USN Indexer** | Yes (zero external plugins) | Yes | No (relies on Windows Search or plugins) | No (relies on Everything plugin) |
-| **Keyboard Launcher UI** | Native frosted / Liquid Glass | Classic file list window | Fluent WPF bar | WPF bar |
-| **Per-User NTFS ACL Enforcement** | Yes (caller impersonation) | Service-level | User-level | Depends on plugin |
-| **Zero External Runtime Required** | Yes (`+crt-static`, ~3 MB total) | Yes | Requires .NET runtime | Requires .NET runtime |
-| **Offline Calculator, Web Suggest & Actions** | Built-in | No | Built-in | Built-in / plugins |
-| **Multi-Language UI** | 9 languages + Auto | Multilingual | Multilingual | Multilingual |
+| **Query latency (p50)** | 3-run median of `n = 900` paired queries | 2.90 ms | 11.82 ms | Exact path and order parity on 900/900 pairs |
+| **Query latency (p95)** | 3-run median of `n = 900` paired queries | 4.85 ms | 15.89 ms | Gonavo faster on 899/900 pairs |
+| **Cold index ready** | Single observation (`n = 1`, warm OS cache) | 1.99 s | 7.47 s | Fresh MFT scan of ~1.04M items |
+| **Process RAM (Working Set)** | Median of 10 idle samples | 94.7 MiB | 61.9 MiB | Everything figure counts client process only (excludes shared service) |
 
-### Linear Scaling & 1,000,016-Item Engine Stress (`tests/extreme_bench.rs`)
+### 2. Core Engine Scaling & Stress (`tests/extreme_bench.rs`)
+
+In-process `Catalog + SearchIndex` benchmarks on synthetic corpora containing realistic system and build noise directories (`WinSxS`, `node_modules`, `.cargo`, `target/.fingerprint`), excluding IPC and ACL checks. Percentiles use nearest-rank `sorted[floor(p * n)]`.
 
 ![Gonavo Linear Memory Scaling and 1M Query Latency](assets/bench-scale.svg)
 
-| Benchmark | Workload | Measured Result |
+| Benchmark | Sample / Workload | Measured Result |
 |---|---|---|
-| **1,000,016-item mega-catalog** | Full build + 300 queries (15 patterns) + 20,000 USN events | Build 978 ms; p50 2.95 ms, p95 11.23 ms, p99 13.49 ms, max 15.97 ms; 20k USN storm 25 ms |
-| **16-thread parallel reads** | 1,600 concurrent queries across 16 OS threads (250,000 items) | 216 ms wall time (7,407 QPS); p50 0.91 ms, p95 6.11 ms, p99 23.49 ms |
-| **Binary disk snapshot** | Write + read + exact parity check (250,000 items) | 13.1 MB on disk (~55 bytes/item); write 54 ms (~243 MB/s), read 84 ms (~156 MB/s) |
-| **Adversarial fuzzing** | 10,000 randomized inputs across 7 parsers (~70,000 calls) | 37 ms total, 0 panics, 0 hangs |
-| **Mutation churn stability** | 50 cycles x 3,000 USN ops (150,000 create/rename/delete ops) | 59 ms total, exact baseline item count preserved (0 slot leaks) |
+| **Memory scaling (`100k` to `1.0M` items)** | `100k`, `300k`, `600k`, `1.0M` items | 7.4 MB (95 ms), 22.6 MB (373 ms), 44.3 MB (746 ms), 72.4 MB (1,006 ms); OLS fit 75.6 B/item (`R^2 = 0.9998`) |
+| **1,000,016-item query distribution** | `n = 300` (20 rounds x 15 patterns) | p50 2.95 ms, p95 11.23 ms, p99 13.49 ms, max 15.97 ms (all < 16.67 ms 60 Hz frame) |
+| **USN incremental update storm** | 20,000 events (8k create, 6k rename, 6k delete) | 25 ms including `SearchIndex::update` |
+| **16-thread parallel read throughput** | `n = 1,600` concurrent queries on 250k items | 216 ms wall time (7,407 QPS); p50 0.91 ms, p95 6.11 ms, p99 23.49 ms |
+| **Binary disk snapshot round-trip** | 250,000 items write + read + count parity | 13.1 MB (~55 B/item); write 54 ms (~243 MB/s), read 84 ms (~156 MB/s) |
+| **Adversarial input fuzzing** | 10,000 randomized inputs x 7 parsers (~70k calls) | 37 ms total, 0 panics, 0 hangs |
+| **Repeated churn leak check** | 50 cycles x 3,000 USN ops (150,000 mutations) | 59 ms total, exact baseline `(50004, 12)` preserved (0 slot leaks) |
 
-### Linear Memory Scaling by Catalog Size
+### 3. Live Windows Service, Real-Time USN & 97% RAM Pressure
 
-| Indexed Items | Index Build Time | Delta Working Set | Delta Private Commit | Bytes per Item |
-|---|---|---|---|---|
-| **100,000** | 95 ms | 7.4 MB | 7.4 MB | ~77 bytes |
-| **300,000** | 373 ms | 22.4 MB | 22.6 MB | ~79 bytes |
-| **600,000** | 746 ms | 43.6 MB | 44.3 MB | ~77 bytes |
-| **1,000,000** | 1,006 ms | 71.9 MB | 72.4 MB | ~76 bytes |
-
-### Live Service IPC, Real-Time USN & 97% RAM Pressure Resilience
+End-to-end tests against the installed `Gonavo` Windows service (`v0.2.9`) indexing live `C:` + `D:` drives. Each CLI query timing includes cold `gonavo.exe` process startup, Named Pipe IPC, and per-user NTFS ACL validation.
 
 ![Gonavo Live Stress and 97% RAM Pressure Test](assets/bench-stress.svg)
 
-| Live System Test | Workload | Measured Result |
+| Live Test | Sample / Condition | Measured Result |
 |---|---|---|
-| **Binary sizes (`+crt-static`)** | `gonavo.exe` + `gonavo-launcher.exe` | 1.61 MB + 1.37 MB (zero `VCRUNTIME140.dll` dependency) |
-| **Sustained burst (CLI + IPC + NTFS ACL)** | 300 sequential queries on live C: + D: | 300/300 ok (0 errors); min 20 ms, p50 41 ms, p95 86 ms, p99 119 ms, max 218 ms |
-| **High-concurrency IPC storm** | 20 parallel workers x 10 queries (200 concurrent requests) | 200/200 ok (0 errors, 0 broken pipes) |
-| **Real-time NTFS USN propagation** | Live create, rename, delete on `D:` + immediate CLI query | Create visible 54 ms, rename updated 71 ms, delete removed 48 ms |
-| **Hard OS Job Object memory cap** | `gonavo query` under 4 MB cap; 100k stress binary under 16 MB cap | Both exited 0 cleanly (40 ms and 167 ms) |
-| **97% physical RAM + 4-thread CPU load** | 50 live queries while system held at 97% RAM used (356 MB free) + CPU burn | 50/50 ok (0 errors); p50 75 ms, p95 134 ms, max 155 ms (vs 39 ms p50 normal) |
+| **Static binary sizes** | Release `+crt-static` builds | `gonavo.exe` 1.61 MB, `gonavo-launcher.exe` 1.37 MB (0 `VCRUNTIME140.dll` imports) |
+| **Baseline query latency** | `n = 30`, normal load (~86% RAM) | 30/30 ok (0 errors); p50 39 ms, p95 87 ms, max 88 ms |
+| **Sustained sequential burst** | `n = 300`, 20 mixed patterns | 300/300 ok (0 errors); p50 41 ms, p95 86 ms, p99 119 ms, max 218 ms |
+| **High-concurrency IPC storm** | 20 parallel workers x 10 queries (`n = 200`) | 200/200 ok (0 errors, 0 broken pipes) |
+| **97% RAM + 4-thread CPU starvation** | `n = 50` at 97% physical RAM (356 MB free) | 50/50 ok (0 errors); p50 75 ms, p95 134 ms, max 155 ms |
+| **Repeat-burst memory stability** | Repeat `n = 100` burst on warm service | Working Set 142.8 -> 142.8 MB (+0.0 MB), Private 208.6 -> 208.6 MB (+0.0 MB), Handles 135 -> 135 |
+| **Windows Job Object hard memory cap** | OS `JOB_OBJECT_LIMIT_PROCESS_MEMORY` | `gonavo query` passes at 4 MB cap (40 ms); 100k stress suite passes at 16 MB cap (167 ms) |
+| **Live NTFS USN propagation (`D:`)** | Single-probe create, rename, delete + CLI query | Delete 48 ms, create 54 ms, rename 71 ms |
 
-Reproduce the full core engine torture suite locally:
+### 4. Architectural Comparison (Factual Capabilities Only)
+
+| Capability | Gonavo | Everything 1.4 | PowerToys Run | Flow Launcher |
+|---|---|---|---|---|
+| **Implementation stack** | Rust (Win32 + Direct2D + Composition) | C (Win32) | .NET / WPF | .NET / WPF |
+| **Built-in NTFS MFT + USN indexer** | Yes | Yes | No (Windows Search / plugins) | No (requires Everything plugin) |
+| **Per-user NTFS ACL enforcement** | Yes (caller impersonation) | Service-level | User-level | Depends on plugin |
+| **External runtime required** | None (`+crt-static`) | None | .NET runtime | .NET runtime |
+| **Launcher UI, calculator & web suggest** | Built-in (4 glass styles, 9 languages) | Classic file list | Built-in | Built-in / plugins |
+
+Reproduce the core engine torture suite and regenerate all benchmark figures locally:
 
 ```powershell
 cargo test --release --test extreme_bench -- --ignored --nocapture --test-threads=1
+python scripts/plot_benchmarks.py
 ```
 
 ## Building from Source
