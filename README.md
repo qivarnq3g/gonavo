@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/qivarnq3g/gonavo/actions/workflows/ci.yml/badge.svg)](https://github.com/qivarnq3g/gonavo/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/qivarnq3g/gonavo)](https://github.com/qivarnq3g/gonavo/releases/latest)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-orange.svg)](LICENSE)
 [![Platform: Windows 11 x64](https://img.shields.io/badge/Platform-Windows%2011%20x64-0078D6.svg)](https://github.com/qivarnq3g/gonavo/releases)
 
 A fast, lightweight Windows 11 x64 keyboard launcher and real-time NTFS file indexer written in Rust.
@@ -92,4 +92,9 @@ Built binaries are written to `target\release\gonavo.exe` and `target\release\go
 
 ## License
 
-MIT License. See [LICENSE](LICENSE) for details.
+Licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE) (`PolyForm-Noncommercial-1.0.0`).
+
+- **Allowed:** You may use, study, modify, and share Gonavo or reuse parts of its source code for any noncommercial purpose (personal use, learning, research, hobby projects, noncommercial open projects).
+- **Attribution required:** If you reuse or distribute any part of the software, you must keep the license link and include the credit line:
+  `Required Notice: Copyright (c) 2026 qivarnq3g - Gonavo (https://github.com/qivarnq3g/gonavo)`
+- **No commercial use:** Commercial use or selling products based on this code is not permitted without prior permission from the author.
