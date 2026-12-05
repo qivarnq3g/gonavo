@@ -9,6 +9,12 @@ A fast, lightweight Windows 11 x64 keyboard launcher and real-time NTFS file ind
 
 Gonavo reads the NTFS Master File Table (MFT) and tracks changes live through the USN Journal in a lightweight Windows service, paired with a native Direct2D / Windows.UI.Composition frosted-glass launcher that stays out of your way until you press `Alt+Space`.
 
+## Preview
+
+| Modes (`Ctrl+1` to `Ctrl+4`) | Offline Calculator | Direct URL & Web Search |
+|---|---|---|
+| ![Gonavo Modes](assets/modes.png) | ![Gonavo Calculator](assets/calculator.png) | ![Gonavo Web Search](assets/web.png) |
+
 ## Features
 
 - **Real-time NTFS indexing:** Reads the NTFS MFT directly (including all hard links) and updates incrementally via the USN Journal with millisecond query latency and strict per-user ACL visibility checks.
