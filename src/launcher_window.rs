@@ -6,6 +6,7 @@ use crate::launcher::{self, Candidate, Hotkey, Kind};
 use crate::pipe::wide;
 use crate::settings::Settings;
 use crate::settings_window;
+use crate::usage::{self, Usage};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{OsString, c_void};
@@ -114,6 +115,7 @@ const GRID_PAD: f32 = 18.5;
 const CELL_W: f32 = (WIDTH - GRID_PAD * 2.0) / COLUMNS as f32;
 const CELL_H: f32 = 102.0;
 const APP_ICON: f32 = 64.0;
+const RULE_GAP: f32 = 15.0;
 const RECENT_LIMIT: usize = 40;
 const RECENT_TTL: Duration = Duration::from_secs(5);
 const MODES: [(&str, &str); 4] = [
@@ -218,6 +220,7 @@ enum Slot {
     Head,
     Row(usize),
     Cell(usize),
+    Rule,
     Note,
 }
 
@@ -339,6 +342,7 @@ struct Ui {
     pointing: Cell<bool>,
     clipboard_wait: Cell<u32>,
     recent: RefCell<Option<(Instant, Vec<Candidate>)>>,
+    usage: RefCell<Usage>,
     scroll: Cell<f32>,
     scroll_now: Cell<f32>,
     last_frame: Cell<Instant>,
@@ -449,6 +453,7 @@ fn run_window(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
         pointing: Cell::new(false),
         clipboard_wait: Cell::new(0),
         recent: RefCell::new(None),
+        usage: RefCell::new(Usage::default()),
         scroll: Cell::new(0.0),
         scroll_now: Cell::new(0.0),
         last_frame: Cell::new(Instant::now()),
@@ -1294,6 +1299,9 @@ impl Ui {
     }
 
     fn enter(&self, mode: Mode) {
+        if mode == Mode::Apps {
+            self.usage.replace(Usage::load());
+        }
         self.mode.set(mode);
         self.chip.set(None);
         self.scroll.set(0.0);
@@ -1418,24 +1426,53 @@ impl Ui {
                 }
             }
             (Mode::Apps, _) => {
+                let mut top = 0;
                 if empty {
-                    items = self.apps.borrow().clone();
-                    items.sort_by_cached_key(|item| fold(&item.name));
+                    let apps = self.apps.borrow();
+                    if apps.len() > COLUMNS * 2 {
+                        items = self.usage.borrow().most_used(&apps, COLUMNS);
+                        if items.len() < COLUMNS {
+                            items.clear();
+                        }
+                        top = items.len();
+                    }
+                    let mut sorted = apps.clone();
+                    sorted.sort_by_cached_key(|item| fold(&item.name));
+                    items.extend(sorted);
                 } else {
                     items = self.found.borrow().clone();
                 }
                 y = 17.5;
+                if top > 0 {
+                    slots.push((
+                        Slot::Rule,
+                        rect(
+                            GRID_PAD,
+                            y + CELL_H + RULE_GAP / 2.0 - 0.5,
+                            width + PAD * 2.0 - GRID_PAD * 2.0,
+                            1.0,
+                        ),
+                    ));
+                }
                 for index in 0..items.len() {
                     let (line, column) = (index / COLUMNS, index % COLUMNS);
+                    let gap = if top > 0 && index >= top {
+                        RULE_GAP
+                    } else {
+                        0.0
+                    };
                     let area = rect(
                         GRID_PAD + column as f32 * CELL_W,
-                        y + line as f32 * CELL_H,
+                        y + line as f32 * CELL_H + gap,
                         CELL_W,
                         CELL_H,
                     );
                     slots.push((Slot::Cell(index), area));
                 }
                 y += items.len().div_ceil(COLUMNS) as f32 * CELL_H;
+                if top > 0 {
+                    y += RULE_GAP;
+                }
                 if items.is_empty() {
                     message = if empty {
                         "Đang tải danh sách ứng dụng…"
@@ -1872,6 +1909,10 @@ impl Ui {
                     return;
                 };
                 if open_target(self.hwnd.get(), &item) {
+                    if item.kind == Kind::Application {
+                        let target = item.target.clone();
+                        thread::spawn(move || usage::record(&target));
+                    }
                     self.hide();
                 } else {
                     self.message
@@ -2482,6 +2523,13 @@ impl Ui {
                     )?;
                     painter.text(&layout, area.left + 10.0, area.top + 8.0, theme.muted)?;
                 }
+                Slot::Rule => painter.fill(
+                    area,
+                    D2D1_COLOR_F {
+                        a: if theme.glass { 0.24 } else { 0.14 },
+                        ..theme.text
+                    },
+                )?,
                 Slot::Note => {
                     let message = self.message.borrow();
                     let layout = self.fonts.layout(

@@ -11,4 +11,5 @@ pub mod pipe;
 pub mod service;
 pub mod settings;
 pub mod settings_window;
+pub mod usage;
 pub mod visibility;
