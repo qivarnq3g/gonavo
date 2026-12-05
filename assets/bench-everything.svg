@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 390" width="880" height="390" role="img" aria-label="Gonavo vs Everything 1.4 paired benchmark on 1.04 million NTFS items">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0f1420"/>
+      <stop offset="100%" stop-color="#151b2b"/>
+    </linearGradient>
+    <linearGradient id="gonavoBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="100%" stop-color="#3b82f6"/>
+    </linearGradient>
+    <linearGradient id="evBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#64748b"/>
+      <stop offset="100%" stop-color="#475569"/>
+    </linearGradient>
+  </defs>
+  <rect x="0.5" y="0.5" width="879" height="389" rx="16" fill="url(#bg)" stroke="#27324a"/>
+
+  <text x="32" y="40" fill="#f8fafc" font-family="Segoe UI, -apple-system, BlinkMacSystemFont, sans-serif" font-size="19" font-weight="700">Gonavo vs Everything 1.4.1.1032 (Paired Benchmark)</text>
+  <text x="32" y="62" fill="#94a3b8" font-family="Segoe UI, -apple-system, BlinkMacSystemFont, sans-serif" font-size="12.5">Same Windows 11 x64 PC, same 1.04M-item NTFS NVMe volume (D:), 900 interleaved paired queries (lower is better)</text>
+
+  <rect x="650" y="25" width="12" height="12" rx="3" fill="url(#gonavoBar)"/>
+  <text x="668" y="35.5" fill="#e2e8f0" font-family="Segoe UI, -apple-system, BlinkMacSystemFont, sans-serif" font-size="12.5" font-weight="600">Gonavo</text>
+  <rect x="736" y="25" width="12" height="12" rx="3" fill="url(#evBar)"/>
+  <text x="754" y="35.5" fill="#cbd5e1" font-family="Segoe UI, -apple-system, BlinkMacSystemFont, sans-serif" font-size="12.5">Everything 1.4</text>
+
+  <line x1="32" y1="78" x2="848" y2="78" stroke="#1e293b" stroke-width="1"/>
+
+  <g font-family="Segoe UI, -apple-system, BlinkMacSystemFont, sans-serif">
+    <text x="32" y="114" fill="#e2e8f0" font-size="13.5" font-weight="600">Query Median (p50)</text>
+    <text x="32" y="131" fill="#64748b" font-size="11.5">IPC + NTFS ACL check</text>
+    <rect x="220" y="96" width="94" height="18" rx="5" fill="url(#gonavoBar)"/>
+    <text x="322" y="109.5" fill="#38bdf8" font-size="12.5" font-weight="700">2.90 ms</text>
+    <rect x="386" y="96" width="84" height="18" rx="9" fill="#064e3b"/>
+    <text x="428" y="109" text-anchor="middle" fill="#34d399" font-size="11" font-weight="700">4.1x faster</text>
+    <rect x="220" y="119" width="383" height="18" rx="5" fill="url(#evBar)"/>
+    <text x="612" y="132.5" fill="#cbd5e1" font-size="12.5">11.82 ms</text>
+
+    <text x="32" y="176" fill="#e2e8f0" font-size="13.5" font-weight="600">Query Tail (p95)</text>
+    <text x="32" y="193" fill="#64748b" font-size="11.5">900 paired queries</text>
+    <rect x="220" y="158" width="157" height="18" rx="5" fill="url(#gonavoBar)"/>
+    <text x="385" y="171.5" fill="#38bdf8" font-size="12.5" font-weight="700">4.85 ms</text>
+    <rect x="448" y="158" width="84" height="18" rx="9" fill="#064e3b"/>
+    <text x="490" y="171" text-anchor="middle" fill="#34d399" font-size="11" font-weight="700">3.3x faster</text>
+    <rect x="220" y="181" width="515" height="18" rx="5" fill="url(#evBar)"/>
+    <text x="744" y="194.5" fill="#cbd5e1" font-size="12.5">15.89 ms</text>
+
+    <text x="32" y="238" fill="#e2e8f0" font-size="13.5" font-weight="600">Cold Index Ready</text>
+    <text x="32" y="255" fill="#64748b" font-size="11.5">Fresh 1.04M MFT scan</text>
+    <rect x="220" y="220" width="136" height="18" rx="5" fill="url(#gonavoBar)"/>
+    <text x="364" y="233.5" fill="#38bdf8" font-size="12.5" font-weight="700">1.99 s</text>
+    <rect x="420" y="220" width="90" height="18" rx="9" fill="#064e3b"/>
+    <text x="465" y="233" text-anchor="middle" fill="#34d399" font-size="11" font-weight="700">3.75x faster</text>
+    <rect x="220" y="243" width="510" height="18" rx="5" fill="url(#evBar)"/>
+    <text x="739" y="256.5" fill="#cbd5e1" font-size="12.5">7.47 s</text>
+
+    <text x="32" y="300" fill="#e2e8f0" font-size="13.5" font-weight="600">Process RAM (WS)</text>
+    <text x="32" y="317" fill="#64748b" font-size="11.5">1.04M items in memory</text>
+    <rect x="220" y="282" width="380" height="18" rx="5" fill="url(#gonavoBar)"/>
+    <text x="609" y="295.5" fill="#38bdf8" font-size="12.5" font-weight="700">94.7 MiB</text>
+    <rect x="220" y="305" width="248" height="18" rx="5" fill="url(#evBar)"/>
+    <text x="477" y="318.5" fill="#cbd5e1" font-size="12.5">61.9 MiB (Everything leaner*)</text>
+  </g>
+
+  <line x1="32" y1="344" x2="848" y2="344" stroke="#1e293b" stroke-width="1"/>
+  <text x="32" y="368" fill="#94a3b8" font-family="Segoe UI, -apple-system, BlinkMacSystemFont, sans-serif" font-size="11.5">Paired wins: Gonavo faster on 899 / 900 queries (99.9%) · *Everything RAM counts client process only (excludes shared service).</text>
+</svg>

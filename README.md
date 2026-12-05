@@ -88,18 +88,37 @@ gonavo search D: "report"    # Diagnostic direct NTFS search (Administrator)
 
 ## Benchmarks & Resource Footprint
 
-Measured on Windows 11 Pro x64 (Build 26300), Intel Core i5-12450HX, 11.8 GB RAM, NVIDIA GeForce RTX 3050 Laptop GPU, two live NTFS SSD volumes (`C:` 225.6 GB used and `D:` 192.9 GB used), running Gonavo `v0.2.9` release binaries (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`, `+crt-static`).
+Measured on Windows 11 Pro x64 (Build 26300), Intel Core i5-12450HX, 11.8 GB RAM, NVIDIA GeForce RTX 3050 Laptop GPU, two live NTFS NVMe SSD volumes (`C:` 225.6 GB used and `D:` 192.9 GB used), running Gonavo release binaries (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`, `+crt-static`).
 
-### Binary Size & Live Process Footprint
+### Gonavo vs Everything 1.4 (Paired 1.04M-Item NTFS Benchmark)
 
-| Component | Measured Value | Notes |
-|---|---|---|
-| **`gonavo.exe`** | 1.61 MB (1,647 KB) | Statically linked CRT; zero `VCRUNTIME140.dll` dependency |
-| **`gonavo-launcher.exe`** | 1.37 MB (1,406 KB) | Native Win32 + Direct2D + Windows.UI.Composition only |
-| **Background service (`gonavo`)** | 142.8 MB WS / 208.6 MB Private, 2 threads, 135 handles | Live C: + D: index; +0.0 MB delta across repeated 100-query bursts |
-| **Launcher UI (`gonavo-launcher`)** | < 20 MB WS idle / ~71-77 MB WS active | Consistent across Liquid, Standard, Light, and Lite styles |
+Both tools indexed the same live 1.04M-item NTFS NVMe volume (`D:`) on the same PC, tested across 900 interleaved paired queries (same 15 queries, exact identical results and ordering verified on every pair; Everything 1.4.1.1032 tested via its official SDK with size/date indexing disabled):
 
-### Core Engine Stress Benchmarks (`tests/extreme_bench.rs`)
+![Gonavo vs Everything 1.4 Paired Benchmark](assets/bench-everything.svg)
+
+| Metric | Gonavo | Everything 1.4.1.1032 | Difference |
+|---|---|---|---|
+| **Query Latency - Median (p50)** | 2.90 ms | 11.82 ms | Gonavo 4.1x faster |
+| **Query Latency - p95** | 4.85 ms | 15.89 ms | Gonavo 3.3x faster |
+| **Head-to-Head Query Wins** | 899 / 900 (99.9%) | 1 / 900 (0.1%) | Exact result parity on all 900 pairs |
+| **Cold Index Ready (1.04M items)** | 1.99 s | 7.47 s | Gonavo 3.75x faster |
+| **Process RAM (Working Set)** | 94.7 MiB | 61.9 MiB* | Everything 1.53x leaner (*excludes shared service) |
+
+### Architecture Comparison with Popular Windows Tools
+
+| Capability | Gonavo | Everything 1.4 | PowerToys Run | Flow Launcher |
+|---|---|---|---|---|
+| **Runtime & Stack** | Native Rust (Win32 + Direct2D + Composition) | Native C (Win32) | .NET / WPF | .NET / WPF |
+| **Built-in Real-Time NTFS MFT + USN Indexer** | Yes (zero external plugins) | Yes | No (relies on Windows Search or plugins) | No (relies on Everything plugin) |
+| **Keyboard Launcher UI** | Native frosted / Liquid Glass | Classic file list window | Fluent WPF bar | WPF bar |
+| **Per-User NTFS ACL Enforcement** | Yes (caller impersonation) | Service-level | User-level | Depends on plugin |
+| **Zero External Runtime Required** | Yes (`+crt-static`, ~3 MB total) | Yes | Requires .NET runtime | Requires .NET runtime |
+| **Offline Calculator, Web Suggest & Actions** | Built-in | No | Built-in | Built-in / plugins |
+| **Multi-Language UI** | 9 languages + Auto | Multilingual | Multilingual | Multilingual |
+
+### Linear Scaling & 1,000,016-Item Engine Stress (`tests/extreme_bench.rs`)
+
+![Gonavo Linear Memory Scaling and 1M Query Latency](assets/bench-scale.svg)
 
 | Benchmark | Workload | Measured Result |
 |---|---|---|
@@ -118,10 +137,13 @@ Measured on Windows 11 Pro x64 (Build 26300), Intel Core i5-12450HX, 11.8 GB RAM
 | **600,000** | 746 ms | 43.6 MB | 44.3 MB | ~77 bytes |
 | **1,000,000** | 1,006 ms | 71.9 MB | 72.4 MB | ~76 bytes |
 
-### Live Service IPC, Real-Time USN & Low-RAM / 97% Pressure Tests
+### Live Service IPC, Real-Time USN & 97% RAM Pressure Resilience
+
+![Gonavo Live Stress and 97% RAM Pressure Test](assets/bench-stress.svg)
 
 | Live System Test | Workload | Measured Result |
 |---|---|---|
+| **Binary sizes (`+crt-static`)** | `gonavo.exe` + `gonavo-launcher.exe` | 1.61 MB + 1.37 MB (zero `VCRUNTIME140.dll` dependency) |
 | **Sustained burst (CLI + IPC + NTFS ACL)** | 300 sequential queries on live C: + D: | 300/300 ok (0 errors); min 20 ms, p50 41 ms, p95 86 ms, p99 119 ms, max 218 ms |
 | **High-concurrency IPC storm** | 20 parallel workers x 10 queries (200 concurrent requests) | 200/200 ok (0 errors, 0 broken pipes) |
 | **Real-time NTFS USN propagation** | Live create, rename, delete on `D:` + immediate CLI query | Create visible 54 ms, rename updated 71 ms, delete removed 48 ms |
