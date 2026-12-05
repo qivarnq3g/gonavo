@@ -56,6 +56,7 @@ pub struct Shape {
 
 struct Layer {
     visual: ContainerVisual,
+    blur: SpriteVisual,
     geometry: CompositionRoundedRectangleGeometry,
     tint: CompositionColorBrush,
     shape: Option<Shape>,
@@ -64,6 +65,7 @@ struct Layer {
 
 pub struct Scene {
     _queue: DispatcherQueueController,
+    compositor: Compositor,
     _target: DesktopWindowTarget,
     graphics: CompositionGraphicsDevice,
     _surface: CompositionDrawingSurface,
@@ -72,6 +74,7 @@ pub struct Scene {
     content: SpriteVisual,
     interop: ICompositionDrawingSurfaceInterop,
     size: (i32, i32),
+    frost_params: (f32, f32),
 }
 
 impl Scene {
@@ -93,7 +96,7 @@ impl Scene {
         root.SetRelativeSizeAdjustment(Vector2 { X: 1.0, Y: 1.0 })?;
         target.SetRoot(&root)?;
         let children = root.Children()?;
-        let frost = frost(&compositor)?;
+        let frost = frost(&compositor, FROST, VIBRANCE)?;
         let mut built = Vec::with_capacity(layers);
         for _ in 0..layers {
             let visual = compositor.CreateContainerVisual()?;
@@ -113,6 +116,7 @@ impl Scene {
             children.InsertAtTop(&visual)?;
             built.push(Layer {
                 visual,
+                blur,
                 geometry,
                 tint,
                 shape: None,
@@ -142,6 +146,7 @@ impl Scene {
         let interop = surface.cast()?;
         Ok(Self {
             _queue: queue,
+            compositor,
             _target: target,
             graphics,
             _surface: surface,
@@ -150,7 +155,22 @@ impl Scene {
             content,
             interop,
             size: (width, height),
+            frost_params: (FROST, VIBRANCE),
         })
+    }
+
+    pub fn set_frost(&mut self, blur_radius: f32, vibrance: f32) -> Result<()> {
+        if (self.frost_params.0 - blur_radius).abs() < 0.05
+            && (self.frost_params.1 - vibrance).abs() < 0.01
+        {
+            return Ok(());
+        }
+        let brush = frost(&self.compositor, blur_radius, vibrance)?;
+        for layer in &self.layers {
+            layer.blur.SetBrush(&brush)?;
+        }
+        self.frost_params = (blur_radius, vibrance);
+        Ok(())
     }
 
     pub fn resize(&mut self, width: i32, height: i32) -> Result<()> {
@@ -336,7 +356,7 @@ fn effect(
     .into()
 }
 
-fn frost(compositor: &Compositor) -> Result<CompositionBrush> {
+fn frost(compositor: &Compositor, blur_radius: f32, vibrance: f32) -> Result<CompositionBrush> {
     let built = (|| -> Result<CompositionBrush> {
         let source: IGraphicsEffectSource =
             CompositionEffectSourceParameter::Create(&HSTRING::from("backdrop"))?.cast()?;
@@ -347,7 +367,7 @@ fn frost(compositor: &Compositor) -> Result<CompositionBrush> {
             vec![
                 (
                     D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32,
-                    PropertyValue::CreateSingle(FROST)?,
+                    PropertyValue::CreateSingle(blur_radius)?,
                 ),
                 (
                     D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION.0 as u32,
@@ -365,7 +385,7 @@ fn frost(compositor: &Compositor) -> Result<CompositionBrush> {
             blur.cast()?,
             vec![(
                 D2D1_SATURATION_PROP_SATURATION.0 as u32,
-                PropertyValue::CreateSingle(VIBRANCE)?,
+                PropertyValue::CreateSingle(vibrance)?,
             )],
         );
         let brush = compositor.CreateEffectFactory(&vivid)?.CreateBrush()?;

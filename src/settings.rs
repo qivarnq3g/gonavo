@@ -21,12 +21,59 @@ pub const LAUNCHER_EXE: &str = "gonavo-launcher.exe";
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE: &str = "Gonavo";
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum GlassStyle {
+    #[default]
+    Standard,
+    Liquid,
+    Light,
+    Lite,
+}
+
+pub const ALL_GLASS_STYLES: [GlassStyle; 4] = [
+    GlassStyle::Standard,
+    GlassStyle::Liquid,
+    GlassStyle::Light,
+    GlassStyle::Lite,
+];
+
+impl GlassStyle {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "liquid" => Self::Liquid,
+            "light" => Self::Light,
+            "lite" | "solid" | "minimal" => Self::Lite,
+            _ => Self::Standard,
+        }
+    }
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Liquid => "liquid",
+            Self::Light => "light",
+            Self::Lite => "lite",
+        }
+    }
+
+    pub fn label(self, lang: Language) -> &'static str {
+        let text = crate::i18n::strings(lang);
+        match self {
+            Self::Standard => text.style_standard,
+            Self::Liquid => text.style_liquid,
+            Self::Light => text.style_light,
+            Self::Lite => text.style_lite,
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub struct Settings {
     pub hotkey: String,
     pub excluded: String,
     pub web_suggestions: bool,
     pub language: LanguageSetting,
+    pub glass_style: GlassStyle,
 }
 
 impl Default for Settings {
@@ -36,6 +83,7 @@ impl Default for Settings {
             excluded: String::new(),
             web_suggestions: true,
             language: LanguageSetting::Auto,
+            glass_style: GlassStyle::Standard,
         }
     }
 }
@@ -72,6 +120,9 @@ impl Settings {
                 "language" => {
                     settings.language = LanguageSetting::parse(value);
                 }
+                "glass_style" => {
+                    settings.glass_style = GlassStyle::parse(value);
+                }
                 _ => {}
             }
         }
@@ -84,11 +135,12 @@ impl Settings {
 
     pub fn render(&self) -> String {
         format!(
-            "hotkey={}\nexcluded={}\nweb_suggestions={}\nlanguage={}\n",
+            "hotkey={}\nexcluded={}\nweb_suggestions={}\nlanguage={}\nglass_style={}\n",
             self.hotkey,
             self.excluded,
             if self.web_suggestions { 1 } else { 0 },
-            self.language.code()
+            self.language.code(),
+            self.glass_style.code()
         )
     }
 
@@ -189,13 +241,24 @@ mod tests {
             excluded: "EF".to_owned(),
             web_suggestions: false,
             language: LanguageSetting::Fixed(Language::Ja),
+            glass_style: GlassStyle::Liquid,
         };
         assert_eq!(Settings::parse(&settings.render()), settings);
         assert_eq!(Settings::parse("hotkey=Space\n").hotkey, "Alt+Space");
-        let parsed = Settings::parse("excluded=e, f\nweb_suggestions=0\nlanguage=ru\n");
+        let parsed =
+            Settings::parse("excluded=e, f\nweb_suggestions=0\nlanguage=ru\nglass_style=light\n");
         assert!(!parsed.searches(std::path::Path::new(r"e:\data")));
         assert!(parsed.searches(std::path::Path::new(r"D:\data")));
         assert!(!parsed.web_suggestions);
         assert_eq!(parsed.language, LanguageSetting::Fixed(Language::Ru));
+        assert_eq!(parsed.glass_style, GlassStyle::Light);
+        assert_eq!(
+            Settings::parse("glass_style=lite\n").glass_style,
+            GlassStyle::Lite
+        );
+        assert_eq!(
+            Settings::parse("glass_style=unknown\n").glass_style,
+            GlassStyle::Standard
+        );
     }
 }

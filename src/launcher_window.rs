@@ -9,7 +9,7 @@ use crate::i18n::{
 use crate::icons::{self, Image, Request, Source};
 use crate::launcher::{self, Candidate, Hotkey, Kind};
 use crate::pipe::wide;
-use crate::settings::Settings;
+use crate::settings::{GlassStyle, Settings};
 use crate::settings_window;
 use crate::update::{self, CheckOutcome, Release};
 use crate::usage::{self, Learned, Usage};
@@ -304,6 +304,12 @@ enum Icon {
 #[derive(Clone, Copy)]
 struct Theme {
     glass: bool,
+    dark: bool,
+    liquid: bool,
+    high_contrast: bool,
+    blur: f32,
+    vibrance: f32,
+    rim_strength: f32,
     bar_top: D2D1_COLOR_F,
     bar_bottom: D2D1_COLOR_F,
     panel: D2D1_COLOR_F,
@@ -359,7 +365,8 @@ struct Ui {
     scene: RefCell<Option<Scene>>,
     fonts: RefCell<Fonts>,
     theme: Cell<Theme>,
-    tint: Cell<f32>,
+    luminance: Cell<f32>,
+    cursor: Cell<Option<(f32, f32)>>,
     dpi: Cell<u32>,
     generation: Cell<u64>,
     searching: Cell<bool>,
@@ -478,6 +485,7 @@ fn run_window(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
     let trace = std::env::var_os("GONAVO_UI_TIMING_FILE")
         .map(|path| OpenOptions::new().append(true).create(true).open(path))
         .transpose()?;
+    let initial_style = settings.glass_style;
     let ui = Box::new(Ui {
         hotkey: RefCell::new(hotkey),
         fixed_hotkey,
@@ -490,8 +498,9 @@ fn run_window(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
         edit_font: Cell::new(null_mut()),
         scene: RefCell::new(None),
         fonts: RefCell::new(Fonts::new(lang).map_err(io::Error::other)?),
-        theme: Cell::new(theme()),
-        tint: Cell::new(0.42),
+        theme: Cell::new(theme(initial_style)),
+        luminance: Cell::new(0.35),
+        cursor: Cell::new(None),
         dpi: Cell::new(96),
         generation: Cell::new(0),
         searching: Cell::new(false),
@@ -827,7 +836,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
             _ => {}
         },
         WM_SETTINGCHANGE | WM_THEMECHANGED => {
-            ui.theme.set(theme());
+            ui.theme.set(theme(ui.settings.borrow().glass_style));
             ui.invalidate();
         }
         WM_DESTROY => unsafe {
@@ -1113,8 +1122,7 @@ impl Ui {
             ReleaseDC(null_mut(), screen);
         }
         if let Some(luminance) = luminance {
-            self.tint
-                .set(0.42 + ((luminance - 0.35) / 0.45).clamp(0.0, 1.0) * 0.36);
+            self.luminance.set(luminance);
         }
     }
 
@@ -1237,12 +1245,18 @@ impl Ui {
         let settings = Settings::load();
         let next_lang = settings.resolved_language();
         let lang_changed = next_lang != self.lang.get();
+        let style = settings.glass_style;
         let wanted = if self.fixed_hotkey {
             None
         } else {
             Hotkey::parse(&settings.hotkey)
         };
         self.settings.replace(settings);
+        let next_theme = theme(style);
+        self.theme.set(next_theme);
+        if !next_theme.liquid {
+            self.cursor.set(None);
+        }
         if lang_changed {
             self.lang.set(next_lang);
             if let Ok(fonts) = Fonts::new(next_lang) {
@@ -1272,6 +1286,8 @@ impl Ui {
             self.changed();
         } else if lang_changed {
             self.arrange(self.unavailable.get());
+        } else {
+            self.invalidate();
         }
     }
 
@@ -1299,7 +1315,7 @@ impl Ui {
     fn show(&self, select: bool) {
         let hwnd = self.hwnd.get();
         self.maybe_refresh_apps();
-        self.theme.set(theme());
+        self.theme.set(theme(self.settings.borrow().glass_style));
         self.place();
         if unsafe { IsWindowVisible(hwnd) } == 0 {
             self.measure_backdrop();
@@ -1332,6 +1348,7 @@ impl Ui {
             KillTimer(self.hwnd.get(), WEB_DEBOUNCE_TIMER);
         }
         self.web_pending.borrow_mut().take();
+        self.cursor.set(None);
         self.presence.set(Presence::Closing(Instant::now()));
         self.animate();
     }
@@ -2483,9 +2500,16 @@ impl Ui {
         if self.mouse.replace(position) == position {
             return;
         }
+        let moved_light = self.theme.get().liquid;
+        if moved_light {
+            self.cursor.set(Some(self.dip(position)));
+        }
         if let Some(index) = self.row_at(position) {
             self.pointing.set(true);
             self.select(index);
+        }
+        if moved_light {
+            self.invalidate();
         }
     }
 
@@ -2582,10 +2606,20 @@ impl Ui {
         let bottom = self.panel_bottom();
         let mut tint = theme.panel;
         if theme.glass {
-            tint.a = self.tint.get();
+            let lum = self.luminance.get();
+            tint.a = if !theme.dark {
+                0.62 + ((0.65 - lum) / 0.50).clamp(0.0, 1.0) * 0.20
+            } else if theme.liquid {
+                0.26 + ((lum - 0.30) / 0.50).clamp(0.0, 1.0) * 0.32
+            } else {
+                0.42 + ((lum - 0.35) / 0.45).clamp(0.0, 1.0) * 0.36
+            };
         }
         let (fade, zoom) = self.presence();
         if let Some(scene) = self.scene.borrow_mut().as_mut() {
+            if theme.glass {
+                let _ = scene.set_frost(theme.blur, theme.vibrance);
+            }
             let bar = Shape {
                 left: 0.0,
                 top: 0.0,
@@ -2641,6 +2675,11 @@ impl Ui {
         let Some(scene) = scene.as_ref() else {
             return;
         };
+        let pointer = if theme.liquid {
+            self.cursor.get()
+        } else {
+            None
+        };
         let result = scene.draw(scale, |context| {
             unsafe { context.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE) };
             let painter = Painter::new(context, theme)?;
@@ -2654,7 +2693,20 @@ impl Ui {
                 &[(0.0, theme.bar_top), (1.0, theme.bar_bottom)],
             )?;
             painter.round_with(bar, BAR / 2.0, &fill);
-            painter.rim(bar, BAR / 2.0, 0.8)?;
+            if theme.liquid {
+                let sheen = painter.gradient(
+                    (0.0, 0.0),
+                    (0.0, BAR * 0.52),
+                    &[
+                        (0.0, color(1.0, 1.0, 1.0, 0.14)),
+                        (1.0, color(1.0, 1.0, 1.0, 0.0)),
+                    ],
+                )?;
+                painter.round_with(bar, BAR / 2.0, &sheen);
+            }
+            if theme.rim_strength > 0.0 {
+                painter.rim(bar, BAR / 2.0, theme.rim_strength, pointer)?;
+            }
             self.draw_field(&painter)?;
             if panel && alpha > 0.0 {
                 painter.push_opacity(alpha, None);
@@ -2662,7 +2714,20 @@ impl Ui {
                 if !theme.glass {
                     painter.round(sheet, PANEL_RADIUS, theme.panel)?;
                 }
-                painter.rim(sheet, PANEL_RADIUS, 0.8)?;
+                if theme.liquid {
+                    let sheen = painter.gradient(
+                        (0.0, sheet.top),
+                        (0.0, sheet.top + 44.0),
+                        &[
+                            (0.0, color(1.0, 1.0, 1.0, 0.09)),
+                            (1.0, color(1.0, 1.0, 1.0, 0.0)),
+                        ],
+                    )?;
+                    painter.round_with(sheet, PANEL_RADIUS, &sheen);
+                }
+                if theme.rim_strength > 0.0 {
+                    painter.rim(sheet, PANEL_RADIUS, theme.rim_strength, pointer)?;
+                }
                 if chips {
                     self.draw_chips(&painter)?;
                 }
@@ -2794,8 +2859,8 @@ impl Ui {
             let mut fill = theme.accent;
             fill.a = 0.85;
             painter.round(area, CHIP_HALF, if on { fill } else { theme.chip })?;
-            if !on {
-                painter.rim(area, CHIP_HALF, 0.6)?;
+            if !on && theme.rim_strength > 0.0 {
+                painter.rim(area, CHIP_HALF, theme.rim_strength * 0.7, None)?;
             }
             let layout = fonts.layout(&label, &fonts.chip, width, CHIP_HALF * 2.0)?;
             let color = if on { theme.selected_text } else { theme.text };
@@ -3057,7 +3122,12 @@ impl Ui {
         let items = self.items.borrow();
         let selected = self.selected.get();
         if let (Some(area), Some((slot, _))) = (self.highlight.get(), slots.get(selected)) {
-            painter.round(shift(area), slot.radius(area), theme.selection)?;
+            let pill = shift(area);
+            let radius = slot.radius(area);
+            painter.round(pill, radius, theme.selection)?;
+            if theme.liquid {
+                painter.rim(pill, radius, 0.45, None)?;
+            }
         }
         for (position, (slot, area)) in slots.iter().enumerate() {
             let area = shift(*area);
@@ -3107,7 +3177,7 @@ impl Ui {
             }
         }
         let mut icons = self.icons.borrow_mut();
-        let pointed = self.highlight.get().is_some() && !theme.glass;
+        let pointed = self.highlight.get().is_some() && theme.high_contrast;
         for (index, key) in keys {
             let (slot, area) = slots[*index];
             let area = shift(area);
@@ -3399,7 +3469,13 @@ impl<'a> Painter<'a> {
         }
     }
 
-    fn rim(&self, area: D2D_RECT_F, radius: f32, strength: f32) -> windows::core::Result<()> {
+    fn rim(
+        &self,
+        area: D2D_RECT_F,
+        radius: f32,
+        strength: f32,
+        pointer: Option<(f32, f32)>,
+    ) -> windows::core::Result<()> {
         let (width, height) = (area.right - area.left, area.bottom - area.top);
         if width < 4.0 || height < 4.0 {
             return Ok(());
@@ -3415,24 +3491,44 @@ impl<'a> Painter<'a> {
                 (radius - by).max(0.0),
             )
         };
+        let dark = self.theme.dark;
+        let outer_alpha = if dark { 0.28 } else { 0.14 } * strength.min(1.0);
+        unsafe {
+            self.context.DrawRoundedRectangle(
+                &inset(0.5),
+                self.color(color(0.0, 0.0, 0.0, outer_alpha)),
+                1.0,
+                None,
+            )
+        };
         let reach = (width.min(height) * 0.5 + width.max(height) * 0.18) / std::f32::consts::SQRT_2;
-        let gain = 0.75 * strength;
-        let lit = self.linear(
-            (area.left, area.top),
-            (area.left + reach, area.top + reach),
-            &self.glints,
-        )?;
-        let back = self.linear(
-            (area.right, area.bottom),
-            (area.right - reach, area.bottom - reach),
-            &self.glints,
-        )?;
-        for (ring, weight) in [(1.0, 0.85), (2.0, 0.10)] {
+        let gain = if dark { 0.75 } else { 0.95 } * strength;
+        let (cx, cy) = (
+            (area.left + area.right) * 0.5,
+            (area.top + area.bottom) * 0.5,
+        );
+        let (kx, ky, ux, uy) = match pointer {
+            Some((px, py)) => {
+                let (vx, vy) = (px - cx, py - cy);
+                let len = (vx * vx + vy * vy).sqrt();
+                let (ux, uy) = if len > 1.0 {
+                    (-vx / len, -vy / len)
+                } else {
+                    (0.70711, 0.70711)
+                };
+                (cx - ux * (width * 0.5), cy - uy * (height * 0.5), ux, uy)
+            }
+            None => (area.left, area.top, 0.70711, 0.70711),
+        };
+        let (bx, by) = (2.0 * cx - kx, 2.0 * cy - ky);
+        let lit = self.linear((kx, ky), (kx + ux * reach, ky + uy * reach), &self.glints)?;
+        let back = self.linear((bx, by), (bx - ux * reach, by - uy * reach), &self.glints)?;
+        for (ring, weight) in [(1.0, 0.85), (2.0, 0.14)] {
             let shape = inset(ring);
             unsafe {
-                lit.SetOpacity((weight * 0.42 * gain).min(1.0));
+                lit.SetOpacity((weight * 0.48 * gain).min(1.0));
                 self.context.DrawRoundedRectangle(&shape, &lit, 1.0, None);
-                back.SetOpacity((weight * 0.20 * gain).min(1.0));
+                back.SetOpacity((weight * 0.22 * gain).min(1.0));
                 self.context.DrawRoundedRectangle(&shape, &back, 1.0, None);
             }
         }
@@ -3440,7 +3536,7 @@ impl<'a> Painter<'a> {
             r: 1.0,
             g: 1.0,
             b: 1.0,
-            a: 0.24 * strength,
+            a: (if dark { 0.24 } else { 0.44 } * strength).min(0.65),
         };
         unsafe {
             self.context
@@ -3754,7 +3850,7 @@ fn system_color(index: SYS_COLOR_INDEX) -> D2D1_COLOR_F {
     )
 }
 
-fn theme() -> Theme {
+fn theme(style: GlassStyle) -> Theme {
     let mut contrast = HIGHCONTRASTW {
         cbSize: size_of::<HIGHCONTRASTW>() as u32,
         ..Default::default()
@@ -3773,6 +3869,12 @@ fn theme() -> Theme {
         let text = system_color(COLOR_WINDOWTEXT);
         return Theme {
             glass: false,
+            dark: true,
+            liquid: false,
+            high_contrast: true,
+            blur: 0.0,
+            vibrance: 1.0,
+            rim_strength: 0.0,
             bar_top: window,
             bar_bottom: window,
             panel: window,
@@ -3788,20 +3890,91 @@ fn theme() -> Theme {
         };
     }
     let white = |a| color(1.0, 1.0, 1.0, a);
-    Theme {
-        glass: true,
-        bar_top: color(0.0, 0.0, 0.0, 0.88),
-        bar_bottom: color(0.10, 0.08, 0.07, 0.62),
-        panel: color(0.09, 0.07, 0.06, 0.42),
-        text: white(0.95),
-        field_text: white(0.96),
-        muted: white(0.55),
-        placeholder: white(0.50),
-        selection: white(0.12),
-        selected_text: white(1.0),
-        accent: color(0.04, 0.45, 0.96, 1.0),
-        chip: white(0.07),
-        tile: white(0.08),
+    match style {
+        GlassStyle::Standard => Theme {
+            glass: true,
+            dark: true,
+            liquid: false,
+            high_contrast: false,
+            blur: 16.0,
+            vibrance: 1.65,
+            rim_strength: 0.80,
+            bar_top: color(0.0, 0.0, 0.0, 0.88),
+            bar_bottom: color(0.10, 0.08, 0.07, 0.62),
+            panel: color(0.09, 0.07, 0.06, 0.42),
+            text: white(0.95),
+            field_text: white(0.96),
+            muted: white(0.55),
+            placeholder: white(0.50),
+            selection: white(0.12),
+            selected_text: white(1.0),
+            accent: color(0.04, 0.45, 0.96, 1.0),
+            chip: white(0.07),
+            tile: white(0.08),
+        },
+        GlassStyle::Liquid => Theme {
+            glass: true,
+            dark: true,
+            liquid: true,
+            high_contrast: false,
+            blur: 24.0,
+            vibrance: 2.0,
+            rim_strength: 1.18,
+            bar_top: color(0.05, 0.06, 0.09, 0.56),
+            bar_bottom: color(0.09, 0.10, 0.14, 0.34),
+            panel: color(0.06, 0.07, 0.10, 0.30),
+            text: white(0.97),
+            field_text: white(0.98),
+            muted: white(0.64),
+            placeholder: white(0.56),
+            selection: white(0.16),
+            selected_text: white(1.0),
+            accent: color(0.08, 0.52, 1.0, 1.0),
+            chip: white(0.10),
+            tile: white(0.11),
+        },
+        GlassStyle::Light => Theme {
+            glass: true,
+            dark: false,
+            liquid: false,
+            high_contrast: false,
+            blur: 22.0,
+            vibrance: 1.55,
+            rim_strength: 1.0,
+            bar_top: color(1.0, 1.0, 1.0, 0.72),
+            bar_bottom: color(0.95, 0.96, 0.98, 0.56),
+            panel: color(0.96, 0.97, 0.99, 0.68),
+            text: color(0.08, 0.09, 0.11, 0.96),
+            field_text: color(0.06, 0.07, 0.09, 0.98),
+            muted: color(0.24, 0.26, 0.30, 0.72),
+            placeholder: color(0.28, 0.30, 0.35, 0.58),
+            selection: color(0.04, 0.45, 0.96, 0.16),
+            selected_text: white(1.0),
+            accent: color(0.04, 0.45, 0.96, 1.0),
+            chip: color(0.0, 0.0, 0.0, 0.06),
+            tile: color(0.0, 0.0, 0.0, 0.07),
+        },
+        GlassStyle::Lite => Theme {
+            glass: false,
+            dark: true,
+            liquid: false,
+            high_contrast: false,
+            blur: 0.0,
+            vibrance: 1.0,
+            rim_strength: 0.42,
+            bar_top: color(0.12, 0.12, 0.14, 0.98),
+            bar_bottom: color(0.10, 0.10, 0.12, 0.98),
+            panel: color(0.10, 0.10, 0.12, 0.98),
+            text: white(0.95),
+            field_text: white(0.96),
+            muted: white(0.56),
+            placeholder: white(0.48),
+            selection: white(0.12),
+            selected_text: white(1.0),
+            accent: color(0.04, 0.45, 0.96, 1.0),
+            chip: white(0.08),
+            tile: white(0.09),
+        },
     }
 }
 

@@ -1,7 +1,7 @@
 use crate::broker::fixed_drives;
 use crate::i18n::{ALL_SETTINGS, Language, format_drive, format_update_available, strings};
 use crate::pipe::wide;
-use crate::settings::{self, HOTKEYS, Settings};
+use crate::settings::{self, ALL_GLASS_STYLES, HOTKEYS, Settings};
 use crate::update::{self, CheckOutcome, Release};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -66,6 +66,7 @@ enum Hit {
     Toggle(Switch),
     Hotkey,
     Language,
+    Appearance,
     UpdateAction,
     OpenReleases,
 }
@@ -722,7 +723,7 @@ impl Window {
         let lang = self.lang();
         let text = strings(lang);
         let mut y = CONTENT_TOP;
-        let bottom = self.group(painter, pal, x0, x1, y, &[ROW_H, ROW_H, ROW_H]);
+        let bottom = self.group(painter, pal, x0, x1, y, &[ROW_H, ROW_H, ROW_H, ROW_H]);
         let row = rect(x0, y, x1, y + ROW_H);
         painter.text(
             text.general_hotkey,
@@ -743,6 +744,17 @@ impl Window {
         let lang_label = self.settings.language.menu_label(lang);
         let area = self.popup(painter, pal, row, &lang_label);
         hits.push((Hit::Language, area));
+        y += ROW_H;
+        let row = rect(x0, y, x1, y + ROW_H);
+        painter.text(
+            text.general_appearance,
+            &self.fonts.body,
+            rect(x0 + 10.0, row.top, x1 - 210.0, row.bottom),
+            pal.text,
+        );
+        let style_label = self.settings.glass_style.label(lang);
+        let area = self.popup(painter, pal, row, style_label);
+        hits.push((Hit::Appearance, area));
         y += ROW_H;
         let row = rect(x0, y, x1, y + ROW_H);
         painter.text(
@@ -1346,6 +1358,7 @@ fn click(hwnd: HWND, x: i32, y: i32) {
         }
         Hit::Hotkey => choose_hotkey(hwnd),
         Hit::Language => choose_language(hwnd),
+        Hit::Appearance => choose_appearance(hwnd),
         Hit::UpdateAction => trigger_update_action(hwnd),
         Hit::OpenReleases => open_releases_page(),
     }
@@ -1403,6 +1416,68 @@ fn open_releases_page() {
             null(),
             SW_SHOWNORMAL,
         );
+    }
+}
+
+fn choose_appearance(hwnd: HWND) {
+    let Some((anchor, current, active, scale)) = with(|window| {
+        (
+            window.popup_anchor(Hit::Appearance),
+            window.settings.glass_style,
+            window.lang(),
+            unsafe { GetDpiForWindow(window.hwnd) } as f32 / 96.0,
+        )
+    }) else {
+        return;
+    };
+    let Some(anchor) = anchor else { return };
+    let menu = unsafe { CreatePopupMenu() };
+    if menu.is_null() {
+        return;
+    }
+    for (index, option) in ALL_GLASS_STYLES.iter().enumerate() {
+        let flags = if *option == current {
+            MF_CHECKED
+        } else {
+            MF_UNCHECKED
+        };
+        let label = option.label(active);
+        unsafe { AppendMenuW(menu, MF_STRING | flags, index + 1, wide(label).as_ptr()) };
+    }
+    let mut point = POINT {
+        x: (anchor.right * scale) as i32,
+        y: (anchor.bottom * scale) as i32,
+    };
+    unsafe { ClientToScreen(hwnd, &mut point) };
+    let chosen = unsafe {
+        TrackPopupMenuEx(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_TOPALIGN | TPM_NONOTIFY,
+            point.x,
+            point.y,
+            hwnd,
+            null(),
+        )
+    };
+    unsafe { DestroyMenu(menu) };
+    let Some(&picked) = (chosen as usize)
+        .checked_sub(1)
+        .and_then(|index| ALL_GLASS_STYLES.get(index))
+    else {
+        return;
+    };
+    if picked == current {
+        return;
+    }
+    let Some((mut settings, owner)) = with(|window| (window.settings.clone(), window.owner)) else {
+        return;
+    };
+    settings.glass_style = picked;
+    if commit(&settings, owner) {
+        with(|window| {
+            window.settings = settings;
+            window.invalidate();
+        });
     }
 }
 
