@@ -9,7 +9,6 @@ use crate::settings::{self, ALL_GLASS_STYLES, HOTKEYS, Settings};
 use crate::update::{self, Release};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -32,16 +31,20 @@ use windows_sys::Win32::Globalization::{
 };
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, ClientToScreen, EndPaint, InvalidateRect, PAINTSTRUCT,
+    BeginPaint, COLOR_BTNFACE, COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW,
+    COLOR_WINDOWTEXT, ClientToScreen, EndPaint, GetSysColor, InvalidateRect, PAINTSTRUCT,
+    SYS_COLOR_INDEX,
 };
 use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
+    GetKeyState, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_CONTROL, VK_DOWN, VK_END,
+    VK_ESCAPE, VK_HOME, VK_MENU, VK_NEXT, VK_PRIOR, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -160,6 +163,7 @@ struct Palette {
     border: D2D1_COLOR_F,
     accent: D2D1_COLOR_F,
     accent_hover: D2D1_COLOR_F,
+    accent_text: D2D1_COLOR_F,
     off: D2D1_COLOR_F,
     knob_shadow: D2D1_COLOR_F,
     control: D2D1_COLOR_F,
@@ -198,6 +202,7 @@ struct Window {
     fonts: Fonts,
     surface: Option<Surface>,
     dark: bool,
+    high_contrast: bool,
     page: usize,
     settings: Settings,
     startup: bool,
@@ -213,6 +218,8 @@ struct Window {
     update_rx: Receiver<UpdateEvent>,
     just_updated: bool,
     copied: Option<Instant>,
+    search_scroll: Cell<f32>,
+    search_max: Cell<f32>,
     notes_scroll: Cell<f32>,
     notes_max: Cell<f32>,
     notes_key: RefCell<String>,
@@ -345,7 +352,58 @@ fn inside(area: &D2D_RECT_F, x: f32, y: f32) -> bool {
     x >= area.left && x < area.right && y >= area.top && y < area.bottom
 }
 
-fn palette(dark: bool) -> Palette {
+fn system_color(index: SYS_COLOR_INDEX) -> D2D1_COLOR_F {
+    let value = unsafe { GetSysColor(index) };
+    D2D1_COLOR_F {
+        r: (value & 0xff) as f32 / 255.0,
+        g: ((value >> 8) & 0xff) as f32 / 255.0,
+        b: ((value >> 16) & 0xff) as f32 / 255.0,
+        a: 1.0,
+    }
+}
+
+fn system_high_contrast() -> bool {
+    let mut contrast = HIGHCONTRASTW {
+        cbSize: size_of::<HIGHCONTRASTW>() as u32,
+        ..Default::default()
+    };
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            contrast.cbSize,
+            (&mut contrast as *mut HIGHCONTRASTW).cast(),
+            0,
+        )
+    };
+    ok != 0 && contrast.dwFlags & HCF_HIGHCONTRASTON != 0
+}
+
+fn palette(dark: bool, high_contrast: bool) -> Palette {
+    if high_contrast {
+        let window = system_color(COLOR_WINDOW);
+        let text = system_color(COLOR_WINDOWTEXT);
+        let muted = system_color(COLOR_GRAYTEXT);
+        let highlight = system_color(COLOR_HIGHLIGHT);
+        let highlight_text = system_color(COLOR_HIGHLIGHTTEXT);
+        let face = system_color(COLOR_BTNFACE);
+        return Palette {
+            side: window,
+            content: window,
+            text,
+            text2: muted,
+            line: text,
+            group: face,
+            border: text,
+            accent: highlight,
+            accent_hover: highlight,
+            accent_text: highlight_text,
+            off: muted,
+            knob_shadow: black(0.35),
+            control: face,
+            control_hover: highlight,
+            hover: highlight,
+        };
+    }
     if dark {
         Palette {
             side: color(0x232326, 1.0),
@@ -357,6 +415,7 @@ fn palette(dark: bool) -> Palette {
             border: white(0.09),
             accent: color(0x0A84FF, 1.0),
             accent_hover: color(0x2997FF, 1.0),
+            accent_text: white(1.0),
             off: white(0.20),
             knob_shadow: black(0.22),
             control: white(0.11),
@@ -374,6 +433,7 @@ fn palette(dark: bool) -> Palette {
             border: black(0.085),
             accent: color(0x007AFF, 1.0),
             accent_hover: color(0x0066D6, 1.0),
+            accent_text: white(1.0),
             off: black(0.14),
             knob_shadow: black(0.16),
             control: black(0.06),
@@ -552,6 +612,7 @@ impl Window {
             fonts: Fonts::new(lang)?,
             surface: None,
             dark: system_dark(),
+            high_contrast: system_high_contrast(),
             page,
             settings,
             startup: settings::startup_enabled(),
@@ -567,6 +628,8 @@ impl Window {
             update_rx,
             just_updated: update::just_updated(),
             copied: None,
+            search_scroll: Cell::new(0.0),
+            search_max: Cell::new(0.0),
             notes_scroll: Cell::new(0.0),
             notes_max: Cell::new(0.0),
             notes_key: RefCell::new(String::new()),
@@ -627,7 +690,7 @@ impl Window {
                 self.factory.CreateHwndRenderTarget(
                     &D2D1_RENDER_TARGET_PROPERTIES::default(),
                     &D2D1_HWND_RENDER_TARGET_PROPERTIES {
-                        hwnd: WinHwnd(self.hwnd as *mut c_void),
+                        hwnd: WinHwnd(self.hwnd),
                         pixelSize: D2D_SIZE_U {
                             width: client.right as u32,
                             height: client.bottom as u32,
@@ -678,7 +741,7 @@ impl Window {
     }
 
     fn paint(&mut self) {
-        let pal = palette(self.dark);
+        let pal = palette(self.dark, self.high_contrast);
         let Some(surface) = self.surface() else {
             return;
         };
@@ -792,7 +855,7 @@ impl Window {
                     SIDE_W - if badge { 40.0 } else { 20.0 },
                     y + SIDE_ROW,
                 ),
-                if selected { white(1.0) } else { pal.text },
+                if selected { pal.accent_text } else { pal.text },
             );
             if badge {
                 painter.circle(
@@ -800,7 +863,7 @@ impl Window {
                     y + SIDE_ROW / 2.0,
                     4.0,
                     if selected {
-                        white(1.0)
+                        pal.accent_text
                     } else {
                         color(0xFF3B30, 1.0)
                     },
@@ -832,16 +895,29 @@ impl Window {
         y + total
     }
 
+    fn heading_height(&self, note: &str, width: f32) -> f32 {
+        let mut h = 20.0;
+        if !note.is_empty() {
+            h += self
+                .fonts
+                .height(note, &self.fonts.small, width - 20.0)
+                .ceil()
+                .max(16.0)
+                + 4.0;
+        }
+        h + 6.0
+    }
+
     fn heading(
         &self,
         painter: &Painter,
         pal: &Palette,
         title: &str,
         note: &str,
-        x0: f32,
-        x1: f32,
+        span: (f32, f32),
         y: f32,
     ) -> f32 {
+        let (x0, x1) = span;
         painter.text(
             title,
             &self.fonts.bold,
@@ -850,13 +926,18 @@ impl Window {
         );
         let mut y = y + 20.0;
         if !note.is_empty() {
+            let note_h = self
+                .fonts
+                .height(note, &self.fonts.small, x1 - x0 - 20.0)
+                .ceil()
+                .max(16.0);
             painter.text(
                 note,
                 &self.fonts.small,
-                rect(x0 + 10.0, y, x1 - 10.0, y + 30.0),
+                rect(x0 + 10.0, y, x1 - 10.0, y + note_h + 2.0),
                 pal.text2,
             );
-            y += 18.0;
+            y += note_h + 4.0;
         }
         y + 6.0
     }
@@ -874,13 +955,13 @@ impl Window {
         let mut y = CONTENT_TOP;
         let bottom = self.group(painter, pal, x0, x1, y, &[ROW_H, ROW_H, ROW_H, ROW_H]);
         let row = rect(x0, y, x1, y + ROW_H);
+        let area = self.popup(painter, pal, row, &self.settings.hotkey, Hit::Hotkey);
         painter.text(
             text.general_hotkey,
             &self.fonts.body,
-            rect(x0 + 10.0, row.top, x1 - 160.0, row.bottom),
+            rect(x0 + 10.0, row.top, area.left - 12.0, row.bottom),
             pal.text,
         );
-        let area = self.popup(painter, pal, row, &self.settings.hotkey, Hit::Hotkey);
         hits.push((Hit::Hotkey, area));
         y += ROW_H;
         let row = rect(x0, y, x1, y + ROW_H);
@@ -914,10 +995,20 @@ impl Window {
         );
         let area = self.toggle(painter, pal, row, Switch::Startup, self.startup);
         hits.push((Hit::Toggle(Switch::Startup), area));
+        let note_h = self
+            .fonts
+            .height(text.general_note, &self.fonts.small, x1 - x0 - 20.0)
+            .ceil()
+            .max(16.0);
         painter.text(
             text.general_note,
             &self.fonts.small,
-            rect(x0 + 10.0, bottom + 8.0, x1 - 10.0, bottom + 46.0),
+            rect(
+                x0 + 10.0,
+                bottom + 8.0,
+                x1 - 10.0,
+                bottom + 8.0 + note_h + 2.0,
+            ),
             pal.text2,
         );
     }
@@ -932,14 +1023,70 @@ impl Window {
     ) {
         let lang = self.lang();
         let text = strings(lang);
+        let ok_color = if self.dark { 0x30D158 } else { 0x248A3D };
+        let warn_color = if self.dark { 0xFF9F0A } else { 0xC96A00 };
+        let err_color = if self.dark { 0xFF453A } else { 0xD70015 };
+        let (status, dot, note) = match self.service {
+            Some(true) => (text.service_running, ok_color, ""),
+            _ if settings::is_portable() && crate::pipe::process_elevated().unwrap_or(false) => {
+                (text.service_portable_active, ok_color, "")
+            }
+            _ if settings::is_portable() => (
+                text.service_portable,
+                warn_color,
+                text.service_portable_note,
+            ),
+            Some(false) => (text.service_stopped, warn_color, text.service_stopped_note),
+            None => (text.service_missing, err_color, text.service_missing_note),
+        };
+        let width = x1 - x0;
+        let drives_h = if self.drives.is_empty() {
+            ROW_H
+        } else {
+            ICON_ROW_H * self.drives.len() as f32
+        };
+        let service_note_h = if note.is_empty() {
+            0.0
+        } else {
+            8.0 + self
+                .fonts
+                .height(note, &self.fonts.small, width - 20.0)
+                .ceil()
+                .max(16.0)
+                + 2.0
+        };
+        let start_y = CONTENT_TOP - 4.0;
+        let total_h = self.heading_height(text.search_drives_note, width)
+            + drives_h
+            + 18.0
+            + self.heading_height(text.search_web_note, width)
+            + ICON_ROW_H
+            + 18.0
+            + self.heading_height("", width)
+            + ROW_H
+            + service_note_h;
+        let view_top = TOOL_H + 2.0;
+        let view_bottom = HEIGHT - 12.0;
+        let visible_h = view_bottom - start_y;
+        let max = (total_h - visible_h).max(0.0);
+        self.search_max.set(max);
+        let scroll = self.search_scroll.get().clamp(0.0, max);
+        self.search_scroll.set(scroll);
+        let push_visible = |hits: &mut Vec<(Hit, D2D_RECT_F)>, hit: Hit, area: D2D_RECT_F| {
+            let top = area.top.max(view_top);
+            let bottom = area.bottom.min(view_bottom);
+            if bottom > top {
+                hits.push((hit, rect(area.left, top, area.right, bottom)));
+            }
+        };
+        painter.clip(rect(x0 - 4.0, view_top, WIDTH - 2.0, view_bottom + 4.0));
         let mut y = self.heading(
             painter,
             pal,
             text.search_drives_title,
             text.search_drives_note,
-            x0,
-            x1,
-            CONTENT_TOP - 6.0,
+            (x0, x1),
+            start_y - scroll,
         );
         if self.drives.is_empty() {
             let bottom = self.group(painter, pal, x0, x1, y, &[ROW_H]);
@@ -971,7 +1118,7 @@ impl Window {
                 let switch = Switch::Drive(*letter);
                 let on = !self.settings.excluded.contains(*letter);
                 let area = self.toggle(painter, pal, row, switch, on);
-                hits.push((Hit::Toggle(switch), area));
+                push_visible(hits, Hit::Toggle(switch), area);
                 y += ICON_ROW_H;
             }
             y = bottom;
@@ -981,8 +1128,7 @@ impl Window {
             pal,
             text.search_web_title,
             text.search_web_note,
-            x0,
-            x1,
+            (x0, x1),
             y + 18.0,
         );
         let bottom = self.group(painter, pal, x0, x1, y, &[ICON_ROW_H]);
@@ -1006,34 +1152,22 @@ impl Window {
             Switch::WebSuggestions,
             self.settings.web_suggestions,
         );
-        hits.push((Hit::Toggle(Switch::WebSuggestions), area));
+        push_visible(hits, Hit::Toggle(Switch::WebSuggestions), area);
         y = bottom;
         y = self.heading(
             painter,
             pal,
             text.search_service_title,
             "",
-            x0,
-            x1,
+            (x0, x1),
             y + 18.0,
         );
-        let (status, dot, note) = match self.service {
-            Some(true) => (text.service_running, 0x34C759, ""),
-            _ if settings::is_portable() && crate::pipe::process_elevated().unwrap_or(false) => {
-                (text.service_portable_active, 0x34C759, "")
-            }
-            _ if settings::is_portable() => {
-                (text.service_portable, 0xFF9500, text.service_portable_note)
-            }
-            Some(false) => (text.service_stopped, 0xFF9500, text.service_stopped_note),
-            None => (text.service_missing, 0xFF3B30, text.service_missing_note),
-        };
         let bottom = self.group(painter, pal, x0, x1, y, &[ROW_H]);
-        let width = self.fonts.width(status, &self.fonts.value);
+        let status_w = self.fonts.width(status, &self.fonts.value);
         let pill_h = 22.0;
         let pill_y = (y + bottom - pill_h) / 2.0;
         let pill_right = x1 - 12.0;
-        let pill_left = pill_right - width - 26.0;
+        let pill_left = pill_right - status_w - 32.0;
         painter.text(
             text.search_service_status,
             &self.fonts.body,
@@ -1043,21 +1177,43 @@ impl Window {
         painter.round(
             rect(pill_left, pill_y, pill_right, pill_y + pill_h),
             pill_h / 2.0,
-            color(dot, if self.dark { 0.18 } else { 0.13 }),
+            color(dot, if self.dark { 0.20 } else { 0.13 }),
         );
         painter.circle(pill_left + 11.0, (y + bottom) / 2.0, 3.8, color(dot, 1.0));
         painter.text(
             status,
             &self.fonts.value,
-            rect(pill_left + 18.0, y, pill_right - 10.0, bottom),
+            rect(pill_left + 20.0, y, pill_right - 10.0, bottom),
             color(dot, 1.0),
         );
         if !note.is_empty() {
+            let note_h = self
+                .fonts
+                .height(note, &self.fonts.small, width - 20.0)
+                .ceil()
+                .max(16.0);
             painter.text(
                 note,
                 &self.fonts.small,
-                rect(x0 + 10.0, bottom + 8.0, x1 - 10.0, bottom + 40.0),
+                rect(
+                    x0 + 10.0,
+                    bottom + 8.0,
+                    x1 - 10.0,
+                    bottom + 8.0 + note_h + 2.0,
+                ),
                 pal.text2,
+            );
+        }
+        painter.unclip();
+        if max > 0.0 {
+            let track_top = view_top + 6.0;
+            let track_h = view_bottom - 6.0 - track_top;
+            let thumb_h = (track_h * visible_h / total_h).max(24.0);
+            let thumb_top = track_top + (track_h - thumb_h) * (scroll / max);
+            painter.round(
+                rect(WIDTH - 10.0, thumb_top, WIDTH - 7.0, thumb_top + thumb_h),
+                1.5,
+                pal.off,
             );
         }
     }
@@ -1405,7 +1561,7 @@ impl Window {
             pal.control
         };
         let btn_fg = if btn_primary {
-            white(1.0)
+            pal.accent_text
         } else if btn_enabled {
             pal.text
         } else {
@@ -1573,15 +1729,76 @@ impl Window {
     }
 
     fn wheel(&mut self, delta: f32) {
-        let max = self.notes_max.get();
-        if self.page != PAGE_UPDATES || max <= 0.0 {
+        let (slot, max) = match self.page {
+            1 => (&self.search_scroll, self.search_max.get()),
+            PAGE_UPDATES => (&self.notes_scroll, self.notes_max.get()),
+            _ => return,
+        };
+        if max <= 0.0 {
             return;
         }
-        let current = self.notes_scroll.get();
+        let current = slot.get();
         let next = (current - delta / 120.0 * WHEEL_STEP).clamp(0.0, max);
         if (next - current).abs() > f32::EPSILON {
-            self.notes_scroll.set(next);
+            slot.set(next);
             self.invalidate();
+        }
+    }
+
+    fn select_page(&mut self, page: usize) {
+        let page = page.min(PAGE_ICONS.len().saturating_sub(1));
+        self.page = page;
+        if page == 1 {
+            self.service = crate::service::running();
+            self.search_scroll.set(0.0);
+        }
+        self.invalidate();
+    }
+
+    fn handle_key(&mut self, key: u16) -> bool {
+        let control = unsafe { GetKeyState(VK_CONTROL as i32) } < 0
+            && unsafe { GetKeyState(VK_MENU as i32) } >= 0;
+        let shift = unsafe { GetKeyState(VK_SHIFT as i32) } < 0;
+        match key {
+            VK_TAB if control => {
+                let count = PAGE_ICONS.len();
+                let next = if shift {
+                    (self.page + count - 1) % count
+                } else {
+                    (self.page + 1) % count
+                };
+                self.select_page(next);
+                true
+            }
+            0x31..=0x34 if control => {
+                self.select_page((key - 0x31) as usize);
+                true
+            }
+            VK_UP => {
+                self.wheel(120.0);
+                true
+            }
+            VK_DOWN => {
+                self.wheel(-120.0);
+                true
+            }
+            VK_PRIOR => {
+                self.wheel(120.0 * 4.0);
+                true
+            }
+            VK_NEXT => {
+                self.wheel(-120.0 * 4.0);
+                true
+            }
+            VK_HOME => {
+                self.wheel(120.0 * 100.0);
+                true
+            }
+            VK_END => {
+                self.wheel(-120.0 * 100.0);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -1938,13 +2155,7 @@ fn click(hwnd: HWND, x: i32, y: i32) {
     };
     match hit {
         Hit::Page(page) => {
-            with(|window| {
-                window.page = page;
-                if page == 1 {
-                    window.service = crate::service::running();
-                }
-                window.invalidate();
-            });
+            with(|window| window.select_page(page));
         }
         Hit::Toggle(Switch::Startup) => {
             let Some((enabled, lang)) = with(|window| (!window.startup, window.lang())) else {
@@ -2464,7 +2675,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
                     SWP_NOZORDER | SWP_NOACTIVATE,
                 )
             };
-            with(|window| window.surface = None);
+            with(|window| {
+                window.surface = None;
+                window.invalidate();
+            });
             0
         }
         WM_SIZE => {
@@ -2477,11 +2691,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
             });
             0
         }
-        WM_SETTINGCHANGE => {
+        WM_SETTINGCHANGE | WM_THEMECHANGED => {
             with(|window| {
                 let dark = system_dark();
-                if dark != window.dark {
+                let high_contrast = system_high_contrast();
+                if dark != window.dark || high_contrast != window.high_contrast {
                     window.dark = dark;
+                    window.high_contrast = high_contrast;
                     window.frame();
                     window.invalidate();
                 }
@@ -2491,6 +2707,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
         WM_KEYDOWN if w == VK_ESCAPE as usize => {
             unsafe { DestroyWindow(hwnd) };
             0
+        }
+        WM_KEYDOWN => {
+            let handled = with(|window| window.handle_key(w as u16)).unwrap_or(false);
+            if handled {
+                0
+            } else {
+                unsafe { DefWindowProcW(hwnd, message, w, l) }
+            }
         }
         WM_COMMAND if (w & 0xffff) as i32 == IDCANCEL => {
             unsafe { DestroyWindow(hwnd) };
@@ -2542,6 +2766,28 @@ mod tests {
         a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
     }
 
+    fn write_bmp(path: &std::path::Path, width: i32, height: i32, bgra: &[u8]) {
+        let mut out = Vec::with_capacity(54 + bgra.len());
+        let file_size = (54 + bgra.len()) as u32;
+        out.extend_from_slice(b"BM");
+        out.extend_from_slice(&file_size.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&54u32.to_le_bytes());
+        out.extend_from_slice(&40u32.to_le_bytes());
+        out.extend_from_slice(&width.to_le_bytes());
+        out.extend_from_slice(&(-height).to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&32u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(bgra.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0i32.to_le_bytes());
+        out.extend_from_slice(&0i32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(bgra);
+        std::fs::write(path, out).unwrap();
+    }
+
     #[test]
     fn settings_pages_stay_inside_the_window_in_every_language_and_state() {
         use windows::Win32::Foundation::RECT as WinRect;
@@ -2551,43 +2797,12 @@ mod tests {
             DIB_RGB_COLORS, DeleteDC, DeleteObject, SelectObject,
         };
 
-        let dpi = 144.0f32;
-        let scale = dpi / 96.0;
-        let px_w = (WIDTH * scale).round() as i32;
-        let px_h = (HEIGHT * scale).round() as i32;
-        let props = D2D1_RENDER_TARGET_PROPERTIES {
-            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
-            pixelFormat: D2D1_PIXEL_FORMAT {
-                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-            },
-            dpiX: dpi,
-            dpiY: dpi,
-            usage: D2D1_RENDER_TARGET_USAGE_NONE,
-            minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
-        };
-        let hdc = unsafe { CreateCompatibleDC(null_mut()) };
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: px_w,
-                biHeight: -px_h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits: *mut c_void = null_mut();
-        let hbm = unsafe { CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0) };
-        let old = unsafe { SelectObject(hdc, hbm) };
-        let sub = WinRect {
-            left: 0,
-            top: 0,
-            right: px_w,
-            bottom: px_h,
-        };
+        let snapshot_dir = std::env::var("GONAVO_UI_SNAPSHOT_DIR")
+            .ok()
+            .map(std::path::PathBuf::from);
+        if let Some(dir) = &snapshot_dir {
+            std::fs::create_dir_all(dir).unwrap();
+        }
 
         let long_notes = format!(
             "### English\n\nA long summary that wraps across several lines of the notes card so the layout has to handle more than one line of text.\n\n{}",
@@ -2597,119 +2812,360 @@ mod tests {
                 ))
                 .collect::<String>()
         );
-        let cases = [
-            (PAGE_ABOUT, UpdateState::Idle, false, false),
-            (PAGE_ABOUT, UpdateState::Idle, false, true),
-            (PAGE_UPDATES, UpdateState::Idle, false, false),
-            (PAGE_UPDATES, UpdateState::UpToDate, true, false),
-            (PAGE_UPDATES, UpdateState::UpToDate, false, false),
-            (
-                PAGE_UPDATES,
-                UpdateState::Available(sample_release(&long_notes)),
-                false,
-                false,
-            ),
-            (
-                PAGE_UPDATES,
-                UpdateState::Available(sample_release("")),
-                false,
-                false,
-            ),
-            (PAGE_UPDATES, UpdateState::Checking, false, false),
-            (PAGE_UPDATES, UpdateState::CheckFailed, false, false),
-            (
-                PAGE_UPDATES,
-                UpdateState::InstallFailed(sample_release(&long_notes)),
-                false,
-                false,
-            ),
-            (
-                PAGE_ABOUT,
-                UpdateState::Available(sample_release(&long_notes)),
-                false,
-                false,
-            ),
+        let two_drives = vec![('C', "Windows".to_owned()), ('D', "Projects".to_owned())];
+        let six_drives = vec![
+            ('C', "Windows".to_owned()),
+            ('D', "Projects".to_owned()),
+            ('E', "Media Archive".to_owned()),
+            ('F', "Backup 2026".to_owned()),
+            ('G', "Games".to_owned()),
+            ('H', String::new()),
         ];
 
-        for language in ALL_SETTINGS {
-            let settings = Settings {
-                language,
-                ..Settings::default()
+        for dpi in [96.0f32, 120.0, 144.0, 192.0] {
+            let scale = dpi / 96.0;
+            let px_w = (WIDTH * scale).round() as i32;
+            let px_h = (HEIGHT * scale).round() as i32;
+            let props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: dpi,
+                dpiY: dpi,
+                usage: D2D1_RENDER_TARGET_USAGE_NONE,
+                minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
             };
-            let mut window = Window::new(null_mut(), PAGE_ABOUT, settings).unwrap();
-            window.update_checked = Some(update::now());
-            let dc_target = unsafe { window.factory.CreateDCRenderTarget(&props) }.unwrap();
-            unsafe { dc_target.BindDC(WinHdc(hdc), &sub) }.unwrap();
-            let target: ID2D1RenderTarget = windows::core::Interface::cast(&dc_target).unwrap();
-            let brush = unsafe { target.CreateSolidColorBrush(&white(1.0), None) }.unwrap();
-            for (page, state, just_updated, copied) in &cases {
-                window.page = *page;
-                window.update_state = state.clone();
-                window.just_updated = *just_updated;
-                window.copied = copied.then(Instant::now);
-                window.notes_key.replace(String::new());
-                let pal = palette(window.dark);
-                let painter = Painter {
-                    target: &target,
-                    brush: &brush,
-                    fonts: &window.fonts,
-                };
-                let mut hits = Vec::new();
-                unsafe {
-                    target.BeginDraw();
-                    target.Clear(Some(&pal.content));
-                }
-                window.draw(&painter, &pal, None, None, &mut hits);
-                unsafe { target.EndDraw(None, None) }.unwrap();
+            let hdc = unsafe { CreateCompatibleDC(null_mut()) };
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: px_w,
+                    biHeight: -px_h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut std::ffi::c_void = null_mut();
+            let hbm =
+                unsafe { CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0) };
+            let old = unsafe { SelectObject(hdc, hbm) };
+            let sub = WinRect {
+                left: 0,
+                top: 0,
+                right: px_w,
+                bottom: px_h,
+            };
 
-                for (_, area) in &hits {
-                    assert!(
-                        area.left >= 0.0
-                            && area.top >= 0.0
-                            && area.right <= WIDTH
-                            && area.bottom <= HEIGHT
-                            && area.right > area.left
-                            && area.bottom > area.top
-                    );
-                }
-                let find = |wanted: Hit| {
-                    hits.iter()
-                        .find(|(hit, _)| *hit == wanted)
-                        .map(|(_, area)| *area)
+            let languages: &[crate::i18n::LanguageSetting] = if dpi == 144.0 {
+                &ALL_SETTINGS
+            } else {
+                &[
+                    crate::i18n::LanguageSetting::Fixed(Language::Vi),
+                    crate::i18n::LanguageSetting::Fixed(Language::Ru),
+                ]
+            };
+
+            for &language in languages {
+                let settings = Settings {
+                    language,
+                    hotkey: "Ctrl+Shift+Space".to_owned(),
+                    ..Settings::default()
                 };
-                assert_eq!(
-                    hits.iter()
-                        .filter(|(hit, _)| matches!(hit, Hit::Page(_)))
-                        .count(),
-                    PAGE_ICONS.len()
-                );
-                if *page == PAGE_ABOUT {
-                    let copy = find(Hit::CopyEmail).unwrap();
-                    let email = find(Hit::OpenEmail).unwrap();
-                    assert!(find(Hit::OpenAuthor).is_some());
-                    assert!(!overlaps(&copy, &email));
-                    continue;
+                let mut window = Window::new(null_mut(), 0, settings).unwrap();
+                window.update_checked = Some(update::now());
+                let dc_target = unsafe { window.factory.CreateDCRenderTarget(&props) }.unwrap();
+                unsafe { dc_target.BindDC(WinHdc(hdc), &sub) }.unwrap();
+                let target: ID2D1RenderTarget = windows::core::Interface::cast(&dc_target).unwrap();
+                let brush = unsafe { target.CreateSolidColorBrush(&white(1.0), None) }.unwrap();
+                let lang = window.lang();
+                let text = strings(lang);
+                let x0 = SIDE_W + 14.0;
+                let x1 = WIDTH - 20.0;
+
+                let render = |window: &Window, dark: bool, hc: bool| -> Vec<(Hit, D2D_RECT_F)> {
+                    let pal = palette(dark, hc);
+                    let painter = Painter {
+                        target: &target,
+                        brush: &brush,
+                        fonts: &window.fonts,
+                    };
+                    let mut hits = Vec::new();
+                    unsafe {
+                        target.BeginDraw();
+                        target.Clear(Some(&pal.content));
+                    }
+                    window.draw(&painter, &pal, None, None, &mut hits);
+                    unsafe { target.EndDraw(None, None) }.unwrap();
+                    for (_, area) in &hits {
+                        assert!(
+                            area.left >= 0.0
+                                && area.top >= 0.0
+                                && area.right <= WIDTH
+                                && area.bottom <= HEIGHT
+                                && area.right > area.left
+                                && area.bottom > area.top,
+                            "hit out of bounds for {lang:?} page {} dpi {dpi}: {area:?}",
+                            window.page
+                        );
+                    }
+                    assert_eq!(
+                        hits.iter()
+                            .filter(|(hit, _)| matches!(hit, Hit::Page(_)))
+                            .count(),
+                        PAGE_ICONS.len()
+                    );
+                    hits
+                };
+
+                let dump = |name: &str| {
+                    if let Some(dir) = &snapshot_dir {
+                        let slice = unsafe {
+                            std::slice::from_raw_parts(
+                                bits as *const u8,
+                                (px_w * px_h * 4) as usize,
+                            )
+                        };
+                        write_bmp(&dir.join(name), px_w, px_h, slice);
+                    }
+                };
+
+                window.page = 0;
+                for (dark, hc) in [(false, false), (true, false), (true, true)] {
+                    window.dark = dark;
+                    window.high_contrast = hc;
+                    let hits = render(&window, dark, hc);
+                    let find = |wanted: Hit| {
+                        hits.iter()
+                            .find(|(hit, _)| *hit == wanted)
+                            .map(|(_, area)| *area)
+                    };
+                    let hotkey = find(Hit::Hotkey).unwrap();
+                    let lang_hit = find(Hit::Language).unwrap();
+                    let style_hit = find(Hit::Appearance).unwrap();
+                    assert!(find(Hit::Toggle(Switch::Startup)).is_some());
+                    assert!(
+                        window.fonts.width(text.general_hotkey, &window.fonts.body)
+                            <= hotkey.left - (x0 + 10.0) - 8.0,
+                        "general_hotkey overflows in {lang:?}"
+                    );
+                    assert!(
+                        window
+                            .fonts
+                            .width(text.general_language, &window.fonts.body)
+                            <= lang_hit.left - (x0 + 10.0) - 8.0,
+                        "general_language overflows in {lang:?}"
+                    );
+                    assert!(
+                        window
+                            .fonts
+                            .width(text.general_appearance, &window.fonts.body)
+                            <= style_hit.left - (x0 + 10.0) - 8.0,
+                        "general_appearance overflows in {lang:?}"
+                    );
+                    if dpi == 144.0 && !hc {
+                        if language == crate::i18n::LanguageSetting::Fixed(Language::Vi) {
+                            dump(if dark {
+                                "settings_vi_dark_general.bmp"
+                            } else {
+                                "settings_vi_light_general.bmp"
+                            });
+                        } else if dark
+                            && language == crate::i18n::LanguageSetting::Fixed(Language::Ru)
+                        {
+                            dump("settings_ru_dark_general.bmp");
+                        }
+                    }
                 }
-                assert!(find(Hit::OpenReleases).is_some());
-                assert!(find(Hit::Toggle(Switch::UpdateCheck)).is_some());
-                let long = state
-                    .release()
-                    .is_some_and(|release| !release.notes.is_empty());
-                if long {
-                    assert!(window.notes_max.get() > 0.0);
-                    window.wheel(-120.0 * 100.0);
-                    assert_eq!(window.notes_scroll.get(), window.notes_max.get());
-                    window.wheel(120.0 * 100.0);
-                    assert_eq!(window.notes_scroll.get(), 0.0);
+
+                window.page = 1;
+                window.high_contrast = false;
+                for (drive_list, service) in [
+                    (Vec::new(), Some(true)),
+                    (two_drives.clone(), Some(false)),
+                    (six_drives.clone(), None),
+                ] {
+                    window.drives = drive_list;
+                    window.service = service;
+                    window.search_scroll.set(0.0);
+                    window.dark = true;
+                    let hits = render(&window, true, false);
+                    let status_label = match service {
+                        Some(true) => text.service_running,
+                        Some(false) => text.service_stopped,
+                        None => text.service_missing,
+                    };
+                    let status_pill_w =
+                        window.fonts.width(status_label, &window.fonts.value) + 32.0;
+                    let status_label_w = window
+                        .fonts
+                        .width(text.search_service_status, &window.fonts.body);
+                    assert!(
+                        x0 + 12.0 + status_label_w <= x1 - 12.0 - status_pill_w - 8.0,
+                        "service status row overflows in {lang:?} ({status_label})"
+                    );
+                    if window.drives.len() == 6 {
+                        assert!(
+                            window.search_max.get() > 0.0,
+                            "6-drive search page should scroll in {lang:?}"
+                        );
+                        if dpi == 144.0
+                            && language == crate::i18n::LanguageSetting::Fixed(Language::Vi)
+                        {
+                            dump("settings_vi_dark_search6_top.bmp");
+                        }
+                        window.wheel(-120.0 * 100.0);
+                        assert_eq!(window.search_scroll.get(), window.search_max.get());
+                        let scrolled_hits = render(&window, true, false);
+                        assert!(
+                            scrolled_hits
+                                .iter()
+                                .any(|(hit, _)| *hit == Hit::Toggle(Switch::WebSuggestions)),
+                            "scrolled 6-drive search page should expose WebSuggestions toggle"
+                        );
+                        if dpi == 144.0
+                            && language == crate::i18n::LanguageSetting::Fixed(Language::Vi)
+                        {
+                            dump("settings_vi_dark_search6_bottom.bmp");
+                        }
+                        window.wheel(120.0 * 100.0);
+                        assert_eq!(window.search_scroll.get(), 0.0);
+                    } else if window.drives.len() == 2 {
+                        assert!(
+                            hits.iter()
+                                .any(|(hit, _)| *hit == Hit::Toggle(Switch::Drive('C')))
+                        );
+                        if dpi == 144.0
+                            && language == crate::i18n::LanguageSetting::Fixed(Language::Ru)
+                        {
+                            dump("settings_ru_dark_search2.bmp");
+                        }
+                    }
+                }
+
+                let cases = [
+                    (PAGE_ABOUT, UpdateState::Idle, false, false),
+                    (PAGE_ABOUT, UpdateState::Idle, false, true),
+                    (PAGE_UPDATES, UpdateState::Idle, false, false),
+                    (PAGE_UPDATES, UpdateState::UpToDate, true, false),
+                    (PAGE_UPDATES, UpdateState::UpToDate, false, false),
+                    (
+                        PAGE_UPDATES,
+                        UpdateState::Available(sample_release(&long_notes)),
+                        false,
+                        false,
+                    ),
+                    (
+                        PAGE_UPDATES,
+                        UpdateState::Available(sample_release("")),
+                        false,
+                        false,
+                    ),
+                    (PAGE_UPDATES, UpdateState::Checking, false, false),
+                    (PAGE_UPDATES, UpdateState::CheckFailed, false, false),
+                    (
+                        PAGE_UPDATES,
+                        UpdateState::InstallFailed(sample_release(&long_notes)),
+                        false,
+                        false,
+                    ),
+                    (
+                        PAGE_ABOUT,
+                        UpdateState::Available(sample_release(&long_notes)),
+                        false,
+                        false,
+                    ),
+                ];
+
+                for (page, state, just_updated, copied) in &cases {
+                    window.page = *page;
+                    window.update_state = state.clone();
+                    window.just_updated = *just_updated;
+                    window.copied = copied.then(Instant::now);
+                    window.notes_key.replace(String::new());
+                    window.dark = false;
+                    let hits = render(&window, false, false);
+                    let find = |wanted: Hit| {
+                        hits.iter()
+                            .find(|(hit, _)| *hit == wanted)
+                            .map(|(_, area)| *area)
+                    };
+                    if *page == PAGE_ABOUT {
+                        let copy = find(Hit::CopyEmail).unwrap();
+                        let email = find(Hit::OpenEmail).unwrap();
+                        assert!(find(Hit::OpenAuthor).is_some());
+                        assert!(!overlaps(&copy, &email));
+                        if dpi == 144.0 && !*copied && matches!(state, UpdateState::Idle) {
+                            if language == crate::i18n::LanguageSetting::Fixed(Language::Vi) {
+                                dump("settings_vi_light_about.bmp");
+                            } else if language == crate::i18n::LanguageSetting::Fixed(Language::Ja)
+                            {
+                                window.dark = true;
+                                render(&window, true, false);
+                                dump("settings_ja_dark_about.bmp");
+                            }
+                        }
+                        continue;
+                    }
+                    let releases = find(Hit::OpenReleases).unwrap();
+                    assert!(find(Hit::Toggle(Switch::UpdateCheck)).is_some());
+                    let whats_new = format_whats_new(lang, update::CURRENT_VERSION);
+                    assert!(
+                        window.fonts.width(&whats_new, &window.fonts.bold)
+                            <= releases.left - (x0 + 10.0) - 4.0,
+                        "whats_new collides with OpenReleases in {lang:?}"
+                    );
+                    if dpi == 144.0 && *just_updated {
+                        if language == crate::i18n::LanguageSetting::Fixed(Language::Vi) {
+                            dump("settings_vi_light_updates.bmp");
+                            window.dark = true;
+                            render(&window, true, false);
+                            dump("settings_vi_dark_updates.bmp");
+                        } else if language == crate::i18n::LanguageSetting::Fixed(Language::De) {
+                            dump("settings_de_light_updates.bmp");
+                        }
+                    }
+                    let long = state
+                        .release()
+                        .is_some_and(|release| !release.notes.is_empty());
+                    if long {
+                        assert!(window.notes_max.get() > 0.0);
+                        window.wheel(-120.0 * 100.0);
+                        assert_eq!(window.notes_scroll.get(), window.notes_max.get());
+                        window.wheel(120.0 * 100.0);
+                        assert_eq!(window.notes_scroll.get(), 0.0);
+                    }
                 }
             }
-        }
 
-        unsafe {
-            SelectObject(hdc, old);
-            DeleteObject(hbm);
-            DeleteDC(hdc);
+            unsafe {
+                SelectObject(hdc, old);
+                DeleteObject(hbm);
+                DeleteDC(hdc);
+            }
         }
+    }
+
+    #[test]
+    fn settings_page_selection_and_scroll_clamp_cleanly() {
+        let mut window = Window::new(null_mut(), 0, Settings::default()).unwrap();
+        window.select_page(2);
+        assert_eq!(window.page, 2);
+        window.select_page(99);
+        assert_eq!(window.page, PAGE_ICONS.len() - 1);
+        window.select_page(1);
+        assert_eq!(window.page, 1);
+        window.search_max.set(120.0);
+        window.wheel(-120.0);
+        assert_eq!(window.search_scroll.get(), WHEEL_STEP);
+        window.wheel(-120.0 * 10.0);
+        assert_eq!(window.search_scroll.get(), 120.0);
+        window.select_page(1);
+        assert_eq!(window.search_scroll.get(), 0.0);
     }
 
     #[test]

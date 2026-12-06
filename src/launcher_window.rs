@@ -158,6 +158,7 @@ const ACTION_GLYPH: usize = 2;
 const WEB_GLYPH: usize = 4;
 const CALC_GLYPH: usize = 5;
 const GEAR_GLYPH: usize = 6;
+const BOOKMARK_GLYPH: usize = 7;
 const CHIPS: [Category; 5] = [
     Category::Document,
     Category::Folder,
@@ -309,7 +310,7 @@ enum Update {
     Recent(Vec<Candidate>),
     Results(Work, Duration, io::Result<Vec<Candidate>>),
     Web(u64, String, Vec<String>),
-    UpdateStatus,
+    ReleaseStatus,
 }
 
 enum Icon {
@@ -656,7 +657,7 @@ fn run_window(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
         let update_sender = updates.clone();
         thread::spawn(move || {
             update::watch(|| {
-                let sent = update_sender.send(Update::UpdateStatus).is_ok();
+                let sent = update_sender.send(Update::ReleaseStatus).is_ok();
                 if sent {
                     unsafe { PostMessageW(handle as HWND, WORK_DONE, 0, 0) };
                 }
@@ -903,7 +904,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
             }
             CLIPBOARD_TIMER => {
                 let held = [
-                    VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN, 0x31, 0x32, 0x33,
+                    VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN, 0x31, 0x32, 0x33, 0x34,
                 ]
                 .iter()
                 .any(|&key| unsafe { GetAsyncKeyState(key as i32) } < 0);
@@ -1940,7 +1941,7 @@ impl Ui {
                         self.arrange(self.unavailable.get());
                     }
                 }
-                Update::UpdateStatus => self.sync_update(),
+                Update::ReleaseStatus => self.sync_update(),
                 _ => {}
             }
         }
@@ -2784,7 +2785,7 @@ impl Ui {
                 x,
                 y,
                 right_align: false,
-                dark: None,
+                dark: Some(self.theme.get().dark),
                 initial_hover: at.is_none(),
             },
         );
@@ -3218,16 +3219,9 @@ impl Ui {
         let fonts = self.fonts.borrow();
         let lang = self.lang.get();
         let theme = painter.theme;
-        let mut areas = Vec::with_capacity(CHIPS.len());
-        let mut x = 20.0;
-        for (index, category) in CHIPS.iter().enumerate() {
+        let areas = chip_rects(&fonts, lang)?;
+        for (index, (category, &area)) in CHIPS.iter().zip(&areas).enumerate() {
             let label = utf16(category.chip(lang));
-            let measure = fonts.layout(&label, &fonts.chip, 1000.0, CHIP_HALF * 2.0)?;
-            let width = text_width(&measure)? + 24.0;
-            let area = rect(x, CHIP_CENTER - CHIP_HALF, width, CHIP_HALF * 2.0);
-            if area.right > WIDTH - PAD {
-                break;
-            }
             let on = self.chip.get() == Some(index);
             let mut fill = theme.accent;
             fill.a = 0.85;
@@ -3235,11 +3229,10 @@ impl Ui {
             if !on && theme.rim_strength > 0.0 {
                 painter.rim(area, CHIP_HALF, theme.rim_strength * 0.7, None)?;
             }
+            let width = area.right - area.left;
             let layout = fonts.layout(&label, &fonts.chip, width, CHIP_HALF * 2.0)?;
             let color = if on { theme.selected_text } else { theme.text };
             painter.text(&layout, area.left, area.top, color)?;
-            areas.push(area);
-            x = area.right + 8.0;
         }
         self.chip_rects.replace(areas);
         Ok(())
@@ -3344,8 +3337,7 @@ impl Ui {
         key: &str,
         item: &Candidate,
         area: D2D_RECT_F,
-        selected: bool,
-        active: bool,
+        (selected, active): (bool, bool),
     ) -> windows::core::Result<()> {
         let fonts = self.fonts.borrow();
         let lang = self.lang.get();
@@ -3353,19 +3345,23 @@ impl Ui {
         let top = area.top;
         let middle = top + ROW / 2.0;
         let icon = rect(area.left + 18.0, middle - ICON / 2.0, ICON, ICON);
-        if key == "glyph:web" || key == "glyph:calc" {
+        if key == "glyph:web" || key == "glyph:bookmark" || key == "glyph:calc" {
             let fill = if theme.glass {
-                D2D1_COLOR_F {
-                    a: 0.28,
-                    ..theme.accent
+                if key == "glyph:bookmark" {
+                    color(0.96, 0.62, 0.08, 0.28)
+                } else {
+                    D2D1_COLOR_F {
+                        a: 0.28,
+                        ..theme.accent
+                    }
                 }
             } else {
                 theme.tile
             };
-            let glyph = if key == "glyph:calc" {
-                CALC_GLYPH
-            } else {
-                WEB_GLYPH
+            let glyph = match key {
+                "glyph:calc" => CALC_GLYPH,
+                "glyph:bookmark" => BOOKMARK_GLYPH,
+                _ => WEB_GLYPH,
             };
             painter.round(icon, ICON * 0.225, fill)?;
             painter.glyph(
@@ -3574,8 +3570,7 @@ impl Ui {
                     key,
                     &items[item],
                     area,
-                    pointed && *index == selected,
-                    *index == selected,
+                    (pointed && *index == selected, *index == selected),
                 )?,
                 Slot::Cell(item) => self.draw_cell(painter, &mut icons, key, &items[item], area)?,
                 _ => {}
@@ -3822,6 +3817,19 @@ impl<'a> Painter<'a> {
                 self.path(&at(&[(-4.5, 0.5), (4.5, 0.5)]), false, color)?;
                 self.path(&at(&[(-4.5, 5.0), (4.5, 5.0)]), false, color)?;
             }
+            7 => {
+                self.path(
+                    &at(&[
+                        (-6.5, -9.5),
+                        (6.5, -9.5),
+                        (6.5, 9.5),
+                        (0.0, 4.5),
+                        (-6.5, 9.5),
+                    ]),
+                    true,
+                    color,
+                )?;
+            }
             6 => {
                 let target: &ID2D1RenderTarget = self.context;
                 let brush = self.color(color);
@@ -3969,11 +3977,19 @@ impl<'a> Painter<'a> {
                 let (ux, uy) = if len > 1.0 {
                     (-vx / len, -vy / len)
                 } else {
-                    (0.70711, 0.70711)
+                    (
+                        std::f32::consts::FRAC_1_SQRT_2,
+                        std::f32::consts::FRAC_1_SQRT_2,
+                    )
                 };
                 (cx - ux * (width * 0.5), cy - uy * (height * 0.5), ux, uy)
             }
-            None => (area.left, area.top, 0.70711, 0.70711),
+            None => (
+                area.left,
+                area.top,
+                std::f32::consts::FRAC_1_SQRT_2,
+                std::f32::consts::FRAC_1_SQRT_2,
+            ),
         };
         let (bx, by) = (2.0 * cx - kx, 2.0 * cy - ky);
         let lit = self.linear((kx, ky), (kx + ux * reach, ky + uy * reach), &self.glints)?;
@@ -4231,7 +4247,8 @@ fn icon_source(item: &Candidate) -> (String, Source) {
             Some(path) => (format!("file:{path}"), Source::Path(OsString::from(path))),
             None => (format!("glyph:{target}"), Source::Path(OsString::new())),
         },
-        Kind::Web | Kind::Bookmark => ("glyph:web".to_owned(), Source::Path(OsString::new())),
+        Kind::Web => ("glyph:web".to_owned(), Source::Path(OsString::new())),
+        Kind::Bookmark => ("glyph:bookmark".to_owned(), Source::Path(OsString::new())),
         Kind::Calc => ("glyph:calc".to_owned(), Source::Path(OsString::new())),
         Kind::Application => (
             format!("app:{target}"),
@@ -4258,6 +4275,37 @@ fn icon_source(item: &Candidate) -> (String, Source) {
             (key, Source::Path(item.target.clone()))
         }
     }
+}
+
+fn chip_rects(fonts: &Fonts, lang: Language) -> windows::core::Result<Vec<D2D_RECT_F>> {
+    let mut text_widths = Vec::with_capacity(CHIPS.len());
+    for category in CHIPS {
+        let label = utf16(category.chip(lang));
+        let measure = fonts.layout(&label, &fonts.chip, 1000.0, CHIP_HALF * 2.0)?;
+        text_widths.push(text_width(&measure)?);
+    }
+    let available = WIDTH - 20.0 - PAD;
+    let total_text: f32 = text_widths.iter().sum();
+    let count = CHIPS.len() as f32;
+    let gaps = (CHIPS.len().saturating_sub(1)) as f32;
+    let (mut pad, mut gap) = (24.0f32, 8.0f32);
+    if total_text + pad * count + gap * gaps > available {
+        let slack = (available - total_text).max(0.0);
+        gap = (slack * 0.18 / gaps.max(1.0)).clamp(4.0, 8.0);
+        pad = ((slack - gap * gaps) / count).clamp(10.0, 24.0);
+    }
+    let mut areas = Vec::with_capacity(CHIPS.len());
+    let mut x = 20.0;
+    for tw in text_widths {
+        let width = tw + pad;
+        let area = rect(x, CHIP_CENTER - CHIP_HALF, width, CHIP_HALF * 2.0);
+        if area.right > WIDTH - PAD {
+            break;
+        }
+        areas.push(area);
+        x = area.right + gap;
+    }
+    Ok(areas)
 }
 
 fn point(l: LPARAM) -> (i32, i32) {
@@ -4905,5 +4953,500 @@ mod tests {
         assert!(super::can_run_as_admin(&file_exe, Some(&exe)));
         assert!(!super::can_run_as_admin(&folder, Some(&dir)));
         assert!(!super::can_run_as_admin(&file_exe, None));
+    }
+
+    fn write_bmp(path: &std::path::Path, width: i32, height: i32, bgra: &[u8]) {
+        let mut out = Vec::with_capacity(54 + bgra.len());
+        let file_size = (54 + bgra.len()) as u32;
+        out.extend_from_slice(b"BM");
+        out.extend_from_slice(&file_size.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&54u32.to_le_bytes());
+        out.extend_from_slice(&40u32.to_le_bytes());
+        out.extend_from_slice(&width.to_le_bytes());
+        out.extend_from_slice(&(-height).to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&32u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(bgra.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0i32.to_le_bytes());
+        out.extend_from_slice(&0i32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(bgra);
+        std::fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn filter_chips_all_fit_without_dropping_in_every_language() {
+        let languages = [
+            super::Language::En,
+            super::Language::Vi,
+            super::Language::ZhCn,
+            super::Language::Ja,
+            super::Language::Ru,
+            super::Language::Ko,
+            super::Language::Es,
+            super::Language::Fr,
+            super::Language::De,
+        ];
+        for lang in languages {
+            let fonts = super::Fonts::new(lang).unwrap();
+            let areas = super::chip_rects(&fonts, lang).unwrap();
+            assert_eq!(
+                areas.len(),
+                super::CHIPS.len(),
+                "some filter chips were dropped in {lang:?}"
+            );
+            for (index, (category, area)) in super::CHIPS.iter().zip(&areas).enumerate() {
+                assert!(
+                    area.left >= 20.0 && area.right <= super::WIDTH - super::PAD,
+                    "chip {index} out of bounds in {lang:?}: {area:?}"
+                );
+                let label = super::utf16(category.chip(lang));
+                let measure = fonts
+                    .layout(&label, &fonts.chip, 1000.0, super::CHIP_HALF * 2.0)
+                    .unwrap();
+                let text_w = super::text_width(&measure).unwrap();
+                assert!(
+                    area.right - area.left >= text_w + 8.0,
+                    "chip {index} too narrow for label in {lang:?}"
+                );
+                if index > 0 {
+                    assert!(
+                        areas[index - 1].right < area.left,
+                        "chip {index} overlaps previous chip in {lang:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn launcher_ui_renders_every_theme_and_layout_cleanly() {
+        use windows::Win32::Foundation::HMODULE;
+        use windows::Win32::Graphics::Direct2D::{
+            D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ,
+            D2D1_BITMAP_OPTIONS_TARGET, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+            D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_MAP_OPTIONS_READ, D2D1CreateFactory,
+            ID2D1Factory1,
+        };
+        use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
+        };
+        use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+        use windows::core::Interface;
+
+        let snapshot_dir = std::env::var("GONAVO_UI_SNAPSHOT_DIR")
+            .ok()
+            .map(std::path::PathBuf::from);
+        if let Some(dir) = &snapshot_dir {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+
+        let mut d3d: Option<ID3D11Device> = None;
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut d3d),
+                None,
+                None,
+            )
+            .unwrap();
+        }
+        let dxgi: IDXGIDevice = d3d.unwrap().cast().unwrap();
+        let factory: ID2D1Factory1 =
+            unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }.unwrap();
+        let device = unsafe { factory.CreateDevice(&dxgi) }.unwrap();
+        let dc = unsafe { device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE) }.unwrap();
+
+        let dpi = 144.0f32;
+        let scale = dpi / 96.0;
+        let px_w = (super::WIDTH * scale).round() as u32;
+        let px_h = (super::HEIGHT * scale).round() as u32;
+        let pixel_format = super::D2D1_PIXEL_FORMAT {
+            format: super::DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: super::D2D1_ALPHA_MODE_PREMULTIPLIED,
+        };
+        let target_props = super::D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: pixel_format,
+            dpiX: dpi,
+            dpiY: dpi,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+            ..Default::default()
+        };
+        let stage_props = super::D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: pixel_format,
+            dpiX: dpi,
+            dpiY: dpi,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+            ..Default::default()
+        };
+        let size = super::D2D_SIZE_U {
+            width: px_w,
+            height: px_h,
+        };
+        let target = unsafe { dc.CreateBitmap(size, None, 0, &target_props) }.unwrap();
+        let stage = unsafe { dc.CreateBitmap(size, None, 0, &stage_props) }.unwrap();
+        unsafe {
+            dc.SetTarget(&target);
+            dc.SetDpi(dpi, dpi);
+        }
+
+        let styles = [
+            ("standard", super::GlassStyle::Standard),
+            ("liquid", super::GlassStyle::Liquid),
+            ("light", super::GlassStyle::Light),
+            ("lite", super::GlassStyle::Lite),
+        ];
+
+        for (style_name, style) in styles {
+            let theme = super::theme(style);
+            for (lang_name, lang) in [
+                ("vi", super::Language::Vi),
+                ("en", super::Language::En),
+                ("ru", super::Language::Ru),
+                ("de", super::Language::De),
+            ] {
+                if style_name != "standard" && lang_name != "vi" {
+                    continue;
+                }
+                let fonts = super::Fonts::new(lang).unwrap();
+                let text = super::strings(lang);
+                let items = [
+                    super::Candidate {
+                        name: "Báo cáo tổng kết quý 4 năm 2026.docx".to_owned(),
+                        detail: r"D:\Projects\Documents".to_owned(),
+                        kind: super::Kind::File,
+                        target: std::ffi::OsString::from(
+                            r"D:\Projects\Documents\Báo cáo tổng kết quý 4 năm 2026.docx",
+                        ),
+                        shell_item: None,
+                        keywords: "",
+                    },
+                    super::Candidate {
+                        name: "Cổng thông tin sinh viên UTH".to_owned(),
+                        detail: "portal.ut.edu.vn/dashboard".to_owned(),
+                        kind: super::Kind::Bookmark,
+                        target: std::ffi::OsString::from("https://portal.ut.edu.vn/dashboard"),
+                        shell_item: None,
+                        keywords: "",
+                    },
+                    super::web::site_candidate("yt sơn tùng", lang).unwrap(),
+                    super::calc::candidate("200 * 15%", lang).unwrap(),
+                    super::Candidate {
+                        name: "Visual Studio Code".to_owned(),
+                        detail: String::new(),
+                        kind: super::Kind::Application,
+                        target: std::ffi::OsString::from("Code.exe"),
+                        shell_item: None,
+                        keywords: "",
+                    },
+                ];
+
+                let render_frame = |name: &str, mode_view: bool| {
+                    unsafe {
+                        dc.BeginDraw();
+                        dc.Clear(Some(&if theme.dark {
+                            super::color(0.11, 0.14, 0.22, 1.0)
+                        } else {
+                            super::color(0.84, 0.89, 0.96, 1.0)
+                        }));
+                        dc.SetTextAntialiasMode(super::D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                    }
+                    let painter = super::Painter::new(&dc, theme).unwrap();
+                    let bar = super::rect(0.0, 0.0, super::WIDTH, super::BAR);
+                    let fill = painter
+                        .gradient(
+                            (0.0, 0.0),
+                            (0.0, super::BAR),
+                            &[(0.0, theme.bar_top), (1.0, theme.bar_bottom)],
+                        )
+                        .unwrap();
+                    painter.round_with(bar, super::BAR / 2.0, &fill);
+                    if theme.rim_strength > 0.0 {
+                        painter
+                            .rim(bar, super::BAR / 2.0, theme.rim_strength, None)
+                            .unwrap();
+                    }
+                    let field_text = if mode_view {
+                        text.placeholder
+                    } else {
+                        "bao cao"
+                    };
+                    let field_layout = fonts
+                        .layout(
+                            &super::utf16(field_text),
+                            &fonts.field,
+                            super::WIDTH - super::FIELD_X * 2.0 - 36.0,
+                            super::BAR,
+                        )
+                        .unwrap();
+                    painter
+                        .text(
+                            &field_layout,
+                            super::FIELD_X,
+                            0.0,
+                            if mode_view {
+                                theme.placeholder
+                            } else {
+                                theme.field_text
+                            },
+                        )
+                        .unwrap();
+                    if mode_view {
+                        painter
+                            .glyph(
+                                super::GEAR_GLYPH,
+                                super::WIDTH - 38.0,
+                                super::BAR / 2.0,
+                                theme.muted,
+                            )
+                            .unwrap();
+                    }
+                    let panel_bottom = if mode_view {
+                        super::PANEL_TOP + 220.0
+                    } else {
+                        super::HEIGHT - 2.0
+                    };
+                    let sheet = super::rect(
+                        0.0,
+                        super::PANEL_TOP,
+                        super::WIDTH,
+                        panel_bottom - super::PANEL_TOP,
+                    );
+                    painter
+                        .round(sheet, super::PANEL_RADIUS, theme.panel)
+                        .unwrap();
+                    if theme.rim_strength > 0.0 {
+                        painter
+                            .rim(sheet, super::PANEL_RADIUS, theme.rim_strength, None)
+                            .unwrap();
+                    }
+                    if mode_view {
+                        let modes = [
+                            text.mode_apps,
+                            text.mode_files,
+                            text.mode_actions,
+                            text.mode_clipboard,
+                        ];
+                        for (index, label) in modes.iter().enumerate() {
+                            let y = super::PANEL_TOP + 12.0 + index as f32 * super::MODE_ROW;
+                            let area = super::rect(
+                                super::PAD,
+                                y,
+                                super::WIDTH - super::PAD * 2.0,
+                                super::MODE_ROW,
+                            );
+                            if index == 0 {
+                                painter.round(area, 14.0, theme.selection).unwrap();
+                            }
+                            let mid = (area.top + area.bottom) / 2.0;
+                            painter
+                                .glyph(index, area.left + 24.0, mid, theme.text)
+                                .unwrap();
+                            let title = fonts
+                                .layout(
+                                    &super::utf16(label),
+                                    &fonts.title,
+                                    area.right - 110.0 - (area.left + 58.0),
+                                    super::MODE_ROW,
+                                )
+                                .unwrap();
+                            painter
+                                .text(&title, area.left + 58.0, area.top, theme.text)
+                                .unwrap();
+                            let (modifier, key) = super::MODE_SHORTCUTS[index];
+                            let right =
+                                painter.keycap(&fonts, key, area.right - 16.0, mid).unwrap();
+                            let _ = painter.keycap(&fonts, modifier, right - 4.0, mid).unwrap();
+                        }
+                    } else {
+                        let chip_areas = super::chip_rects(&fonts, lang).unwrap();
+                        for (idx, (category, &area)) in
+                            super::CHIPS.iter().zip(&chip_areas).enumerate()
+                        {
+                            let on = idx == 0;
+                            let mut chip_fill = theme.accent;
+                            chip_fill.a = 0.85;
+                            painter
+                                .round(
+                                    area,
+                                    super::CHIP_HALF,
+                                    if on { chip_fill } else { theme.chip },
+                                )
+                                .unwrap();
+                            let label = super::utf16(category.chip(lang));
+                            let layout = fonts
+                                .layout(
+                                    &label,
+                                    &fonts.chip,
+                                    area.right - area.left,
+                                    super::CHIP_HALF * 2.0,
+                                )
+                                .unwrap();
+                            painter
+                                .text(
+                                    &layout,
+                                    area.left,
+                                    area.top,
+                                    if on { theme.selected_text } else { theme.text },
+                                )
+                                .unwrap();
+                        }
+                        let mut y = super::PANEL_TOP + 54.0;
+                        for (idx, item) in items.iter().enumerate() {
+                            let area = super::rect(
+                                super::PAD,
+                                y,
+                                super::WIDTH - super::PAD * 2.0,
+                                super::ROW,
+                            );
+                            let active = idx == 0;
+                            if active {
+                                painter.round(area, 22.0, theme.selection).unwrap();
+                            }
+                            let mid = area.top + super::ROW / 2.0;
+                            let icon = super::rect(
+                                area.left + 18.0,
+                                mid - super::ICON / 2.0,
+                                super::ICON,
+                                super::ICON,
+                            );
+                            let fill = if item.kind == super::Kind::Bookmark && theme.glass {
+                                super::color(0.96, 0.62, 0.08, 0.28)
+                            } else if item.kind.is_link() || item.kind == super::Kind::Calc {
+                                if theme.glass {
+                                    super::D2D1_COLOR_F {
+                                        a: 0.28,
+                                        ..theme.accent
+                                    }
+                                } else {
+                                    theme.tile
+                                }
+                            } else {
+                                theme.tile
+                            };
+                            painter.round(icon, super::ICON * 0.225, fill).unwrap();
+                            if item.kind.is_link() || item.kind == super::Kind::Calc {
+                                let glyph = match item.kind {
+                                    super::Kind::Calc => super::CALC_GLYPH,
+                                    super::Kind::Bookmark => super::BOOKMARK_GLYPH,
+                                    _ => super::WEB_GLYPH,
+                                };
+                                painter
+                                    .glyph(
+                                        glyph,
+                                        (icon.left + icon.right) / 2.0,
+                                        (icon.top + icon.bottom) / 2.0,
+                                        theme.text,
+                                    )
+                                    .unwrap();
+                            }
+                            let x = area.left + 68.0;
+                            let right_pad = match (item.kind.is_link(), active) {
+                                (true, true) => 56.0,
+                                (true, false) | (false, true) => 36.0,
+                                (false, false) => 14.0,
+                            };
+                            let width = area.right - right_pad - x;
+                            let title = fonts
+                                .layout(&super::utf16(&item.name), &fonts.title, width, 22.0)
+                                .unwrap();
+                            let title_color = if active && theme.high_contrast {
+                                theme.selected_text
+                            } else {
+                                theme.text
+                            };
+                            let category = super::Category::of(item);
+                            let place = if item.kind == super::Kind::Application {
+                                String::new()
+                            } else if item.kind.is_link() || item.kind == super::Kind::Calc {
+                                item.detail.clone()
+                            } else {
+                                std::path::Path::new(&item.detail)
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| item.detail.clone())
+                            };
+                            let subtitle = match (category.noun(lang), place.is_empty()) {
+                                ("", _) => place,
+                                (noun, true) => noun.to_owned(),
+                                (noun, false) => format!("{noun} · {place}"),
+                            };
+                            let title_top = if subtitle.is_empty() {
+                                area.top + (super::ROW - 22.0) / 2.0
+                            } else {
+                                area.top + 11.0
+                            };
+                            painter.text(&title, x, title_top, title_color).unwrap();
+                            if !subtitle.is_empty() {
+                                let sub = fonts
+                                    .layout(&super::utf16(&subtitle), &fonts.subtitle, width, 20.0)
+                                    .unwrap();
+                                painter.text(&sub, x, area.top + 33.0, theme.muted).unwrap();
+                            }
+                            if item.kind.is_link() {
+                                let arrow = fonts
+                                    .layout(
+                                        &super::utf16("\u{2197}"),
+                                        &fonts.title,
+                                        24.0,
+                                        super::ROW,
+                                    )
+                                    .unwrap();
+                                unsafe {
+                                    arrow
+                                        .SetTextAlignment(super::DWRITE_TEXT_ALIGNMENT_TRAILING)
+                                        .unwrap();
+                                }
+                                let arrow_x = if active {
+                                    area.right - 64.0
+                                } else {
+                                    area.right - 38.0
+                                };
+                                painter
+                                    .text(&arrow, arrow_x, area.top, theme.muted)
+                                    .unwrap();
+                            }
+                            if active {
+                                let _ = painter
+                                    .keycap(&fonts, "\u{21B5}", area.right - 16.0, mid)
+                                    .unwrap();
+                            }
+                            y += super::ROW;
+                        }
+                    }
+                    unsafe { dc.EndDraw(None, None) }.unwrap();
+                    unsafe { stage.CopyFromBitmap(None, &target, None) }.unwrap();
+                    let mapped = unsafe { stage.Map(D2D1_MAP_OPTIONS_READ) }.unwrap();
+                    let mut bgra = Vec::with_capacity((px_w * px_h * 4) as usize);
+                    for row in 0..px_h {
+                        let ptr = unsafe { mapped.bits.add((row * mapped.pitch) as usize) };
+                        let slice = unsafe { std::slice::from_raw_parts(ptr, (px_w * 4) as usize) };
+                        bgra.extend_from_slice(slice);
+                    }
+                    unsafe { stage.Unmap() }.unwrap();
+                    assert!(bgra.iter().any(|&b| b != 0));
+                    if let Some(dir) = &snapshot_dir {
+                        write_bmp(&dir.join(name), px_w as i32, px_h as i32, &bgra);
+                    }
+                };
+
+                render_frame(
+                    &format!("launcher_{style_name}_{lang_name}_search.bmp"),
+                    false,
+                );
+                if style_name == "standard" && lang_name == "vi" {
+                    render_frame("launcher_standard_vi_modes.bmp", true);
+                }
+            }
+        }
     }
 }

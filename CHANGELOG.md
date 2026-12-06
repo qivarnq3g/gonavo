@@ -2,6 +2,98 @@
 
 Each version starts with a short summary, followed by a list of changes, written in every interface language: Vietnamese, English, Simplified Chinese, Japanese, Russian, Korean, Spanish, French and German. Gonavo shows the section that matches its interface language in Settings > Updates, and the release workflow publishes the same section on GitHub Releases.
 
+## v0.2.23
+
+### Tiếng Việt
+
+Bản cập nhật này tinh chỉnh giao diện và độ ổn định trên cả trình khởi chạy lẫn cửa sổ Cài đặt, giúp dùng thoải mái hơn trên mọi ngôn ngữ, hiệu ứng kính và máy nhiều ổ đĩa.
+
+- Dấu trang trình duyệt có biểu tượng ruy-băng riêng màu hổ phách để phân biệt ngay với kết quả tìm kiếm trên web, và cả 5 nút lọc kết quả luôn hiển thị đầy đủ trên mọi ngôn ngữ.
+- Menu chuột phải của trình khởi chạy đổi màu theo đúng hiệu ứng kính đang chọn (như Kính sáng hay kính tối). Cửa sổ Cài đặt và menu cũng hỗ trợ chế độ Tương phản cao của Windows.
+- Trang Tìm kiếm trong Cài đặt hỗ trợ cuộn dọc khi máy có nhiều ổ đĩa, tránh tràn hay đè chữ ở các dòng ghi chú dài, đồng thời làm rõ hơn thẻ trạng thái dịch vụ.
+- Cửa sổ Cài đặt hỗ trợ chuyển nhanh giữa 4 trang bằng `Ctrl+1` đến `Ctrl+4` hoặc `Ctrl+Tab`, cuộn bằng phím mũi tên hay `PageUp` / `PageDown`, và vẽ lại ngay khi kéo sang màn hình có độ phóng đại khác.
+- Sửa phím tắt `Ctrl+4` mở Bộ nhớ tạm để không bị trượt lệnh khi giữ phím `4` lâu hơn phím `Ctrl`.
+
+### English
+
+This update refines the look and stability of both the launcher and Gonavo Settings, making everyday use smoother across languages, glass styles, multi-drive setups and display scales.
+
+- Browser bookmarks now have their own amber ribbon icon to stand apart from web searches, and all five filter chips stay visible in every language.
+- The launcher's right-click menu matches the active glass appearance (such as Light Glass or dark glass), and both Gonavo Settings and popup menus support Windows High Contrast mode.
+- The Search page in Gonavo Settings scrolls when your PC has many drives, keeps wrapped notes from overlapping cards, and improves spacing and contrast on the service status badge.
+- Gonavo Settings supports keyboard navigation (`Ctrl+1` through `Ctrl+4` or `Ctrl+Tab` to switch pages, arrow keys and `PageUp` / `PageDown` to scroll) and repaints immediately when moved across monitors with different scaling.
+- Fixed `Ctrl+4` (Clipboard) so holding `4` slightly longer than `Ctrl` no longer misses opening Windows clipboard history.
+
+### 简体中文
+
+本次更新优化了启动器与 Gonavo 设置的界面细节与稳定性，让不同语言、外观效果、多硬盘和不同缩放屏幕下的使用体验都更顺畅。
+
+- 浏览器书签现已拥有独立的琥珀色书签图标，便于与网页搜索一眼区分；全部 5 个结果筛选标签在每种界面语言下都会完整显示。
+- 启动器的右键菜单会自动匹配当前选择的外观效果（如浅色玻璃或深色玻璃），Gonavo 设置和弹出菜单也已支持 Windows 高对比度模式。
+- Gonavo 设置中的“搜索”页面在硬盘较多时支持垂直滚动，修复长说明文字换行重叠的问题，并优化了索引服务状态标签的间距与对比度。
+- Gonavo 设置支持键盘操作（使用 `Ctrl+1` 到 `Ctrl+4` 或 `Ctrl+Tab` 切换页面，使用方向键和 `PageUp` / `PageDown` 滚动），拖到不同缩放比例的显示器时会立即重绘。
+- 修复了按 `Ctrl+4` 打开剪贴板时，若数字键 `4` 松开稍慢于 `Ctrl` 可能无法触发剪贴板历史的问题。
+
+### 日本語
+
+ランチャーと Gonavo 設定の見た目と安定性を磨き上げ、すべての言語、外観スタイル、複数ドライブ環境、異なる拡大率のモニターで快適に使えるようにしました。
+
+- ブラウザーのブックマークに専用のアンバー色のリボン アイコンを付け、Web 検索とひと目で区別できるようになりました。5 つのフィルター チップもすべての言語で欠けずに表示されます。
+- ランチャーの右クリック メニューが選択中の外観（ライトグラスやダーク系）に合うようになり、Gonavo 設定とメニューの両方が Windows のハイ コントラストに対応しました。
+- Gonavo 設定の「検索」ページはドライブが多いときに縦スクロールできるようになり、複数行の注記の重なりを防ぎ、サービス状態バッジの余白とコントラストを改善しました。
+- Gonavo 設定でキーボード操作（`Ctrl+1` から `Ctrl+4` または `Ctrl+Tab` でページ切替、矢印キーや `PageUp` / `PageDown` でスクロール）が使えるようになり、拡大率の異なるモニターへ移動した際もすぐに再描画します。
+- `Ctrl+4` でクリップボードを開く際、`Ctrl` より `4` キーを少し長く押したままでも失敗しないよう修正しました。
+
+### Русский
+
+Это обновление улучшает внешний вид и стабильность панели запуска и Настроек Gonavo, делая работу удобнее на всех языках, со всеми стилями стекла, несколькими дисками и разным масштабом экрана.
+
+- Закладки браузеров получили собственный янтарный значок ленты, чтобы сразу отличаться от веб-поиска, а все пять фильтров результатов теперь помещаются на любом языке.
+- Контекстное меню панели запуска подстраивается под выбранное оформление (например, Светлое стекло или тёмные темы), а Настройки Gonavo и всплывающие меню поддерживают высокую контрастность Windows.
+- Страница «Поиск» в Настройках Gonavo прокручивается, если на компьютере много дисков, корректно размещает многострочные пояснения без наложений и улучшает отступы и контрастность значка состояния службы.
+- В Настройках Gonavo появилась навигация с клавиатуры (`Ctrl+1` .. `Ctrl+4` или `Ctrl+Tab` для смены страниц, стрелки и `PageUp` / `PageDown` для прокрутки), а при переносе на экран с другим масштабом окно перерисовывается сразу.
+- Исправлена комбинация `Ctrl+4` для открытия Буфера обмена: удержание клавиши `4` чуть дольше `Ctrl` больше не мешает открытию истории буфера.
+
+### 한국어
+
+이번 업데이트는 런처와 Gonavo 설정의 화면 완성도와 안정성을 다듬어, 모든 언어와 화면 스타일, 다중 드라이브 및 다양한 배율 모니터에서 더 쾌적하게 사용할 수 있게 합니다.
+
+- 브라우저 북마크에 전용 호박색 리본 아이콘이 생겨 웹 검색과 한눈에 구분되며, 5개의 필터 칩이 모든 언어에서 잘리지 않고 표시됩니다.
+- 런처의 오른쪽 클릭 메뉴가 현재 선택한 화면 스타일(라이트 글래스 또는 어두운 스타일)에 맞춰 바뀌며, Gonavo 설정과 팝업 메뉴도 Windows 고대비 모드를 지원합니다.
+- Gonavo 설정의 검색 페이지는 드라이브가 많을 때 세로 스크롤을 지원하고, 여러 줄 안내 문구가 겹치지 않게 조정했으며, 색인 서비스 상태 배지의 간격과 대비를 개선했습니다.
+- Gonavo 설정에서 키보드 이동(`Ctrl+1` ~ `Ctrl+4` 또는 `Ctrl+Tab`으로 페이지 전환, 화살표 및 `PageUp` / `PageDown`으로 스크롤)을 지원하며, 배율이 다른 모니터로 옮길 때 즉시 다시 그립니다.
+- `Ctrl+4`로 클립보드를 열 때 숫자 `4` 키를 `Ctrl`보다 약간 더 오래 눌러도 놓치지 않도록 수정했습니다.
+
+### Español
+
+Esta actualización pule el aspecto y la estabilidad tanto del lanzador como de Configuración de Gonavo, mejorando el uso diario en todos los idiomas, estilos de cristal, equipos con varias unidades y distintas escalas de pantalla.
+
+- Los marcadores del navegador ahora tienen su propio icono de cinta ámbar para distinguirse de las búsquedas web, y los cinco filtros de resultados permanecen siempre visibles en todos los idiomas.
+- El menú contextual del lanzador se adapta a la apariencia elegida (como Cristal claro o estilos oscuros), y tanto Configuración de Gonavo como los menús emergentes son compatibles con el modo de contraste alto de Windows.
+- La página Búsqueda de Configuración de Gonavo permite desplazarse cuando hay muchas unidades, evita que las notas largas se superpongan y mejora el espaciado y el contraste de la etiqueta de estado del servicio.
+- Configuración de Gonavo admite navegación con teclado (`Ctrl+1` a `Ctrl+4` o `Ctrl+Tab` para cambiar de página, flechas y `PageUp` / `PageDown` para desplazarse) y se vuelve a dibujar al instante al moverla entre monitores con distinta escala.
+- Se corrigió `Ctrl+4` (Portapapeles) para que mantener pulsado `4` un poco más que `Ctrl` ya no impida abrir el historial del portapapeles.
+
+### Français
+
+Cette mise à jour peaufine l’interface et la stabilité du lanceur comme des Paramètres Gonavo, pour un usage plus fluide dans toutes les langues, avec chaque apparence, plusieurs disques et différents réglages de mise à l’échelle.
+
+- Les favoris du navigateur disposent désormais de leur propre icône ruban ambrée afin de se distinguer des recherches web, et les cinq filtres de résultats restent visibles dans toutes les langues.
+- Le menu contextuel du lanceur suit l’apparence active (comme Verre clair ou les styles sombres), et les Paramètres Gonavo ainsi que les menus prennent en charge le mode Contraste élevé de Windows.
+- La page Recherche des Paramètres Gonavo défile lorsque votre PC comporte de nombreux disques, évite le chevauchement des notes sur plusieurs lignes et améliore l’espacement ainsi que le contraste du badge d’état du service.
+- Les Paramètres Gonavo prennent en charge la navigation au clavier (`Ctrl+1` à `Ctrl+4` ou `Ctrl+Tab` pour changer de page, flèches et `PageUp` / `PageDown` pour défiler) et se redessinent aussitôt lors d’un passage vers un écran à une autre mise à l’échelle.
+- Correction de `Ctrl+4` (Presse-papiers) afin que maintenir la touche `4` un peu plus longtemps que `Ctrl` n’empêche plus d’ouvrir l’historique du presse-papiers.
+
+### Deutsch
+
+Dieses Update verfeinert Optik und Stabilität sowohl im Launcher als auch in den Gonavo Einstellungen, für eine flüssigere Bedienung in allen Sprachen, Glasstilen, auf Rechnern mit vielen Laufwerken und bei unterschiedlichen Bildschirm-Skalierungen.
+
+- Browser-Lesezeichen haben jetzt ein eigenes bernsteinfarbenes Lesezeichen-Symbol, um sich klar von Websuchen abzuheben, und alle fünf Filter-Chips bleiben in jeder Sprache vollständig sichtbar.
+- Das Kontextmenü des Launchers passt sich dem gewählten Erscheinungsbild an (etwa Helles Glas oder dunkle Stile), und sowohl die Gonavo Einstellungen als auch Menüs unterstützen den Windows-Modus für hohen Kontrast.
+- Die Seite Suche in den Gonavo Einstellungen lässt sich bei vielen Laufwerken vertikal scrollen, verhindert Überlappungen mehrzeiliger Hinweise und verbessert Abstand und Kontrast der Dienststatus-Anzeige.
+- Die Gonavo Einstellungen lassen sich per Tastatur bedienen (`Ctrl+1` bis `Ctrl+4` oder `Ctrl+Tab` zum Seitenwechsel, Pfeiltasten sowie `PageUp` / `PageDown` zum Scrollen) und werden beim Verschieben auf Monitore mit anderer Skalierung sofort neu gezeichnet.
+- `Ctrl+4` (Zwischenablage) wurde korrigiert, sodass ein etwas längeres Halten von `4` nach `Ctrl` das Öffnen des Zwischenablageverlaufs nicht mehr verhindert.
+
 ## v0.2.22
 
 ### Tiếng Việt

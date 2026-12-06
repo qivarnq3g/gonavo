@@ -239,12 +239,13 @@ pub fn file_noise(folded: &str) -> u8 {
     if folded.starts_with("appcrash_") || has_hash_suffix(folded) {
         return 2;
     }
-    if let Some((_, ext)) = folded.rsplit_once('.') {
-        match ext {
-            "dmp" | "tmp" | "rlib" | "rmeta" | "o" | "obj" | "pdb" | "ilk" | "exp" | "d"
-            | "rcgu" | "pf" | "etl" | "mui" | "cat" => return 1,
-            _ => {}
-        }
+    if let Some((
+        _,
+        "dmp" | "tmp" | "rlib" | "rmeta" | "o" | "obj" | "pdb" | "ilk" | "exp" | "d" | "rcgu"
+        | "pf" | "etl" | "mui" | "cat",
+    )) = folded.rsplit_once('.')
+    {
+        return 1;
     }
     0
 }

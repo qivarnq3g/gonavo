@@ -51,7 +51,7 @@ impl Learned {
             None => self.entries.push((query, target, 1)),
         }
         if self.entries.len() > LEARNED_LIMIT {
-            self.entries.sort_by(|a, b| b.2.cmp(&a.2));
+            self.entries.sort_by_key(|entry| std::cmp::Reverse(entry.2));
             self.entries.truncate(LEARNED_LIMIT);
         }
     }

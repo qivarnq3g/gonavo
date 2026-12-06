@@ -525,30 +525,24 @@ pub fn ranked_with<'a>(
             };
             let (quality, fuzzy_rank) = if normalized.is_empty() {
                 (1u8, 0i32)
-            } else if name == normalized {
-                (0, 0)
-            } else if item.kind == Kind::Action
-                && !normalized_alnum.is_empty()
-                && compact_alnum(&name) == normalized_alnum
+            } else if name == normalized
+                || (item.kind == Kind::Action
+                    && !normalized_alnum.is_empty()
+                    && compact_alnum(&name) == normalized_alnum)
+                || (item.kind == Kind::File && name_stem(&name) == normalized)
             {
                 (0, 0)
-            } else if item.kind == Kind::File && name_stem(&name) == normalized {
-                (0, 0)
-            } else if !app_initials.is_empty() && app_initials == normalized {
-                (1, 0)
-            } else if name.starts_with(&normalized) {
-                (1, 0)
-            } else if item.kind == Kind::Action
-                && action_keyword_exact_or_prefix(item.keywords, &normalized)
+            } else if (!app_initials.is_empty() && app_initials == normalized)
+                || name.starts_with(&normalized)
+                || (item.kind == Kind::Action
+                    && action_keyword_exact_or_prefix(item.keywords, &normalized))
             {
                 (1, 0)
-            } else if !app_initials.is_empty() && app_initials.starts_with(&normalized) {
-                (2, 0)
-            } else if matches!(item.kind, Kind::Application | Kind::Action)
-                && word_starts_with(&name, &normalized)
+            } else if (!app_initials.is_empty() && app_initials.starts_with(&normalized))
+                || (matches!(item.kind, Kind::Application | Kind::Action)
+                    && word_starts_with(&name, &normalized))
+                || (!app_initials.is_empty() && app_initials.contains(&normalized))
             {
-                (2, 0)
-            } else if !app_initials.is_empty() && app_initials.contains(&normalized) {
                 (2, 0)
             } else if name.contains(&normalized) {
                 (3, 0)

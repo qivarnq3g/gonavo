@@ -74,7 +74,6 @@ pub fn score_subsequence(needle: &[u8], hay: &[u8]) -> Option<i32> {
 
 fn score_dp(needle: &[u8], hay: &[u8]) -> i32 {
     const NEG: i32 = i32::MIN / 4;
-    let m = needle.len();
     let n = hay.len();
     let mut prev_buf = [NEG; MAX_DP_HAY];
     let mut curr_buf = [NEG; MAX_DP_HAY];
@@ -88,8 +87,7 @@ fn score_dp(needle: &[u8], hay: &[u8]) -> i32 {
         }
     }
 
-    for i in 1..m {
-        let want = needle[i];
+    for (i, &want) in needle.iter().enumerate().skip(1) {
         let mut best_gap = NEG;
         curr_match[0] = NEG;
         for j in 1..n {
@@ -189,8 +187,7 @@ pub fn match_positions(needle: &[char], hay: &[char]) -> Option<Vec<usize>> {
         }
     }
 
-    for i in 1..m {
-        let want = needle[i];
+    for (i, &want) in needle.iter().enumerate().skip(1) {
         let mut best_gap = NEG;
         let mut best_gap_pos = 0usize;
         let prev_row = (i - 1) * n;

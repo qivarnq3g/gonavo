@@ -22,11 +22,13 @@ use windows_numerics::Vector2;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MonitorFromPoint, PAINTSTRUCT,
+    BeginPaint, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, EndPaint,
+    GetMonitorInfoW, GetSysColor, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromPoint, PAINTSTRUCT, SYS_COLOR_INDEX,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -117,6 +119,7 @@ struct State {
     text_l: f32,
     scale: f32,
     dark: bool,
+    high_contrast: bool,
     hover: Option<usize>,
     tracking: bool,
     opened: Instant,
@@ -229,7 +232,33 @@ fn measure_width(factory: &IDWriteFactory, format: &IDWriteTextFormat, text: &st
     }
 }
 
-pub fn show(owner: HWND, entries: Vec<Entry>, options: Options) -> usize {
+fn system_color(index: SYS_COLOR_INDEX) -> D2D1_COLOR_F {
+    let value = unsafe { GetSysColor(index) };
+    rgba(
+        (value & 0xff) as f32 / 255.0,
+        ((value >> 8) & 0xff) as f32 / 255.0,
+        ((value >> 16) & 0xff) as f32 / 255.0,
+        1.0,
+    )
+}
+
+fn system_high_contrast() -> bool {
+    let mut contrast = HIGHCONTRASTW {
+        cbSize: size_of::<HIGHCONTRASTW>() as u32,
+        ..Default::default()
+    };
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            contrast.cbSize,
+            (&mut contrast as *mut HIGHCONTRASTW).cast(),
+            0,
+        )
+    };
+    ok != 0 && contrast.dwFlags & HCF_HIGHCONTRASTON != 0
+}
+
+pub(crate) fn show(owner: HWND, entries: Vec<Entry>, options: Options) -> usize {
     if entries.is_empty() {
         return 0;
     }
@@ -384,24 +413,29 @@ pub fn show(owner: HWND, entries: Vec<Entry>, options: Options) -> usize {
         return 0;
     };
     let dark = options.dark.unwrap_or_else(system_dark);
+    let high_contrast = system_high_contrast();
     let tint = if dark {
         rgba(0.15, 0.15, 0.17, 0.84)
     } else {
         rgba(0.95, 0.95, 0.96, 0.86)
     };
-    let _ = scene.set_frost(18.0, 1.5);
-    let _ = scene.set_glass(
-        0,
-        Some(Shape {
-            left: margin_px as f32,
-            top: margin_px as f32,
-            width: card_w_px as f32,
-            height: card_h_px as f32,
-            radius: RADIUS * scale,
-        }),
-    );
-    let _ = scene.set_tint(0, tint);
-    let _ = scene.set_opacity(0, 1.0);
+    if !high_contrast {
+        let _ = scene.set_frost(18.0, 1.5);
+        let _ = scene.set_glass(
+            0,
+            Some(Shape {
+                left: margin_px as f32,
+                top: margin_px as f32,
+                width: card_w_px as f32,
+                height: card_h_px as f32,
+                radius: RADIUS * scale,
+            }),
+        );
+        let _ = scene.set_tint(0, tint);
+        let _ = scene.set_opacity(0, 1.0);
+    } else {
+        let _ = scene.set_glass(0, None);
+    }
 
     let initial_hover = options
         .initial_hover
@@ -418,6 +452,7 @@ pub fn show(owner: HWND, entries: Vec<Entry>, options: Options) -> usize {
         text_l,
         scale,
         dark,
+        high_contrast,
         hover: initial_hover,
         tracking: false,
         opened: Instant::now(),
@@ -478,6 +513,7 @@ fn paint_active() {
 
 fn draw_menu(dc: &ID2D1DeviceContext, state: &State) {
     let dark = state.dark;
+    let hc = state.high_contrast;
     let x0 = MARGIN;
     let y0 = MARGIN;
     let x1 = x0 + state.card_w;
@@ -487,52 +523,76 @@ fn draw_menu(dc: &ID2D1DeviceContext, state: &State) {
         return;
     };
 
-    let shadow_layers: [(f32, f32, f32); 4] = if dark {
-        [
-            (1.0, 1.5, 0.14),
-            (2.5, 2.5, 0.08),
-            (4.5, 3.5, 0.045),
-            (7.0, 4.5, 0.02),
-        ]
-    } else {
-        [
-            (1.0, 1.0, 0.085),
-            (2.5, 2.0, 0.05),
-            (4.5, 3.0, 0.025),
-            (7.0, 4.0, 0.012),
-        ]
-    };
-    for (spread, dy, alpha) in shadow_layers {
-        unsafe { brush.SetColor(&rgba(0.0, 0.0, 0.0, alpha)) };
-        let rr = D2D1_ROUNDED_RECT {
-            rect: rect(x0 - spread, y0 - spread + dy, x1 + spread, y1 + spread + dy),
-            radiusX: RADIUS + spread * 0.65,
-            radiusY: RADIUS + spread * 0.65,
+    if hc {
+        let card = D2D1_ROUNDED_RECT {
+            rect: rect(x0, y0, x1, y1),
+            radiusX: RADIUS,
+            radiusY: RADIUS,
         };
-        unsafe { dc.DrawRoundedRectangle(&rr, &brush, 2.0, None) };
+        unsafe {
+            brush.SetColor(&system_color(COLOR_WINDOW));
+            dc.FillRoundedRectangle(&card, &brush);
+        }
+    } else {
+        let shadow_layers: [(f32, f32, f32); 4] = if dark {
+            [
+                (1.0, 1.5, 0.14),
+                (2.5, 2.5, 0.08),
+                (4.5, 3.5, 0.045),
+                (7.0, 4.5, 0.02),
+            ]
+        } else {
+            [
+                (1.0, 1.0, 0.085),
+                (2.5, 2.0, 0.05),
+                (4.5, 3.0, 0.025),
+                (7.0, 4.0, 0.012),
+            ]
+        };
+        for (spread, dy, alpha) in shadow_layers {
+            unsafe { brush.SetColor(&rgba(0.0, 0.0, 0.0, alpha)) };
+            let rr = D2D1_ROUNDED_RECT {
+                rect: rect(x0 - spread, y0 - spread + dy, x1 + spread, y1 + spread + dy),
+                radiusX: RADIUS + spread * 0.65,
+                radiusY: RADIUS + spread * 0.65,
+            };
+            unsafe { dc.DrawRoundedRectangle(&rr, &brush, 2.0, None) };
+        }
     }
 
-    let text_color = if dark {
+    let text_color = if hc {
+        system_color(COLOR_WINDOWTEXT)
+    } else if dark {
         rgba(1.0, 1.0, 1.0, 0.92)
     } else {
         rgba(0.0, 0.0, 0.0, 0.88)
     };
-    let shortcut_color = if dark {
+    let shortcut_color = if hc {
+        system_color(COLOR_WINDOWTEXT)
+    } else if dark {
         rgba(1.0, 1.0, 1.0, 0.48)
     } else {
         rgba(0.0, 0.0, 0.0, 0.45)
     };
-    let sep_color = if dark {
+    let sep_color = if hc {
+        system_color(COLOR_WINDOWTEXT)
+    } else if dark {
         rgba(1.0, 1.0, 1.0, 0.12)
     } else {
         rgba(0.0, 0.0, 0.0, 0.10)
     };
-    let hover_color = if dark {
+    let hover_color = if hc {
+        system_color(COLOR_HIGHLIGHT)
+    } else if dark {
         rgba(0.04, 0.52, 1.0, 1.0)
     } else {
         rgba(0.0, 0.48, 1.0, 1.0)
     };
-    let white = rgba(1.0, 1.0, 1.0, 1.0);
+    let active_text = if hc {
+        system_color(COLOR_HIGHLIGHTTEXT)
+    } else {
+        rgba(1.0, 1.0, 1.0, 1.0)
+    };
 
     for (index, row) in state.rows.iter().enumerate() {
         let top = y0 + row.top;
@@ -569,7 +629,7 @@ fn draw_menu(dc: &ID2D1DeviceContext, state: &State) {
                 dc.FillRoundedRectangle(&pill, &brush);
             }
         }
-        let fg = if hot { white } else { text_color };
+        let fg = if hot { active_text } else { text_color };
         unsafe { brush.SetColor(&fg) };
         if row.entry.checked {
             let cy = (top + bottom) / 2.0;
@@ -633,12 +693,14 @@ fn draw_menu(dc: &ID2D1DeviceContext, state: &State) {
         }
     }
 
-    let border_color = if dark {
+    let border_color = if hc {
+        system_color(COLOR_WINDOWTEXT)
+    } else if dark {
         rgba(1.0, 1.0, 1.0, 0.16)
     } else {
         rgba(0.0, 0.0, 0.0, 0.12)
     };
-    let stroke = 1.0 / state.scale;
+    let stroke = if hc { 1.5 } else { 1.0 / state.scale };
     let half = stroke * 0.5;
     let border = D2D1_ROUNDED_RECT {
         rect: rect(x0 + half, y0 + half, x1 - half, y1 - half),

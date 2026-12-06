@@ -46,7 +46,7 @@ fn synthetic_catalog(total_files: u64) -> Catalog {
         let id = 100 + i;
         let bucket = (i % 10) as usize;
         let parent = match i % 12 {
-            0 | 1 | 2 => 22,
+            0..=2 => 22,
             3 | 4 => 23,
             5 | 6 => 24,
             7 => 25,
