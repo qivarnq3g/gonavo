@@ -73,6 +73,7 @@ pub struct Settings {
     pub hotkey: String,
     pub excluded: String,
     pub web_suggestions: bool,
+    pub update_check: bool,
     pub language: LanguageSetting,
     pub glass_style: GlassStyle,
 }
@@ -83,6 +84,7 @@ impl Default for Settings {
             hotkey: DEFAULT_HOTKEY.to_owned(),
             excluded: String::new(),
             web_suggestions: true,
+            update_check: true,
             language: LanguageSetting::Auto,
             glass_style: GlassStyle::Liquid,
         }
@@ -118,6 +120,9 @@ impl Settings {
                 "web_suggestions" => {
                     settings.web_suggestions = value != "0" && !value.eq_ignore_ascii_case("false");
                 }
+                "update_check" => {
+                    settings.update_check = value != "0" && !value.eq_ignore_ascii_case("false");
+                }
                 "language" => {
                     settings.language = LanguageSetting::parse(value);
                 }
@@ -136,10 +141,11 @@ impl Settings {
 
     pub fn render(&self) -> String {
         format!(
-            "hotkey={}\nexcluded={}\nweb_suggestions={}\nlanguage={}\nglass_style={}\n",
+            "hotkey={}\nexcluded={}\nweb_suggestions={}\nupdate_check={}\nlanguage={}\nglass_style={}\n",
             self.hotkey,
             self.excluded,
             if self.web_suggestions { 1 } else { 0 },
+            if self.update_check { 1 } else { 0 },
             self.language.code(),
             self.glass_style.code()
         )
@@ -254,6 +260,7 @@ mod tests {
         assert_eq!(settings.hotkey, "Alt+Space");
         assert!(settings.searches(std::path::Path::new(r"C:\Windows")));
         assert!(settings.web_suggestions);
+        assert!(settings.update_check);
         assert_eq!(settings.glass_style, GlassStyle::Liquid);
     }
 
@@ -263,6 +270,7 @@ mod tests {
             hotkey: "Ctrl+Space".to_owned(),
             excluded: "EF".to_owned(),
             web_suggestions: false,
+            update_check: false,
             language: LanguageSetting::Fixed(Language::Ja),
             glass_style: GlassStyle::Liquid,
         };
@@ -273,6 +281,8 @@ mod tests {
         assert!(!parsed.searches(std::path::Path::new(r"e:\data")));
         assert!(parsed.searches(std::path::Path::new(r"D:\data")));
         assert!(!parsed.web_suggestions);
+        assert!(parsed.update_check);
+        assert!(!Settings::parse("update_check=false\n").update_check);
         assert_eq!(parsed.language, LanguageSetting::Fixed(Language::Ru));
         assert_eq!(parsed.glass_style, GlassStyle::Light);
         assert_eq!(

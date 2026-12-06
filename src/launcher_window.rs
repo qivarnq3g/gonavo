@@ -6,14 +6,14 @@ use crate::fuzzy;
 use crate::glass::{Scene, Shape};
 use crate::i18n::{
     Language, format_content_action, format_hotkey_busy_keep, format_hotkey_busy_start,
-    format_tray_update, strings,
+    format_tray_update, format_update_available, format_update_notice, strings,
 };
 use crate::icons::{self, Image, Request, Source};
 use crate::launcher::{self, Candidate, Hotkey, Kind};
 use crate::pipe::wide;
 use crate::settings::{GlassStyle, Settings};
 use crate::settings_window;
-use crate::update::{self, CheckOutcome, Release};
+use crate::update::{self, Release};
 use crate::usage::{self, Learned, Usage};
 use crate::web;
 use std::cell::{Cell, RefCell};
@@ -82,9 +82,10 @@ use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::Ime::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::Shell::{
-    ILCreateFromPathW, ILFree, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
-    NOTIFYICONDATAW, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, SHOpenFolderAndSelectItems,
-    Shell_NotifyIconW, ShellExecuteExW, ShellExecuteW,
+    ILCreateFromPathW, ILFree, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_LARGE_ICON,
+    NIIF_USER, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW,
+    SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, SHOpenFolderAndSelectItems, Shell_NotifyIconW,
+    ShellExecuteExW, ShellExecuteW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -298,7 +299,7 @@ enum Update {
     Recent(Vec<Candidate>),
     Results(Work, Duration, io::Result<Vec<Candidate>>),
     Web(u64, String, Vec<String>),
-    AvailableUpdate(Release),
+    UpdateStatus,
 }
 
 enum Icon {
@@ -420,7 +421,6 @@ struct Ui {
     web_query: RefCell<String>,
     web_suggestions: RefCell<Vec<String>>,
     web_cache: RefCell<HashMap<String, Vec<String>>>,
-    available_update: RefCell<Option<Release>>,
     unavailable: Cell<bool>,
     menu_open: Cell<bool>,
     trace: RefCell<Option<File>>,
@@ -561,7 +561,6 @@ fn run_window(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
         web_query: RefCell::new(String::new()),
         web_suggestions: RefCell::new(Vec::new()),
         web_cache: RefCell::new(HashMap::new()),
-        available_update: RefCell::new(None),
         unavailable: Cell::new(false),
         menu_open: Cell::new(false),
         trace: RefCell::new(trace),
@@ -639,13 +638,15 @@ fn run_window(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
     if ui.trace.borrow().is_none() {
         let update_sender = updates.clone();
         thread::spawn(move || {
-            thread::sleep(Duration::from_secs(4));
-            if let Ok(CheckOutcome::Available(release)) = update::check()
-                && update_sender.send(Update::AvailableUpdate(release)).is_ok()
-            {
-                unsafe { PostMessageW(handle as HWND, WORK_DONE, 0, 0) };
-            }
+            update::watch(|| {
+                let sent = update_sender.send(Update::UpdateStatus).is_ok();
+                if sent {
+                    unsafe { PostMessageW(handle as HWND, WORK_DONE, 0, 0) };
+                }
+                sent
+            })
         });
+        ui.sync_update();
     }
     thread::spawn(move || {
         if updates
@@ -854,9 +855,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
         SHOW_LAUNCHER => ui.show(true),
         OPEN_SETTINGS => settings_window::open(hwnd),
         settings_window::APPLY => ui.apply_settings(),
+        settings_window::UPDATE_CHANGED => ui.sync_update(),
         TRAY_EVENT => match (l & 0xffff) as u32 {
             WM_LBUTTONUP => ui.show(true),
             WM_RBUTTONUP | WM_CONTEXTMENU => ui.tray_menu(),
+            NIN_BALLOONUSERCLICK => settings_window::open_updates(hwnd),
             _ => {}
         },
         _ if message == ui.taskbar_created && message != 0 => ui.add_tray(),
@@ -1228,7 +1231,11 @@ impl Ui {
             hIcon: crate::logo::hicon(unsafe { GetSystemMetrics(SM_CXSMICON) } as u32),
             ..Default::default()
         };
-        let tip = format!("Gonavo ({})", self.hotkey.borrow().label);
+        let mut tip = format!("Gonavo ({})", self.hotkey.borrow().label);
+        if let Some(release) = update::status().release {
+            tip.push('\n');
+            tip.push_str(&format_update_available(self.lang.get(), &release.version));
+        }
         for (slot, unit) in data.szTip.iter_mut().zip(tip.encode_utf16().take(127)) {
             *slot = unit;
         }
@@ -1242,6 +1249,56 @@ impl Ui {
             Shell_NotifyIconW(NIM_ADD, &data);
             DestroyIcon(data.hIcon);
         }
+    }
+
+    fn refresh_tray(&self) {
+        let data = self.tray_data();
+        unsafe {
+            Shell_NotifyIconW(NIM_MODIFY, &data);
+            DestroyIcon(data.hIcon);
+        }
+    }
+
+    fn notify_update(&self, release: &Release) -> bool {
+        let lang = self.lang.get();
+        let size = unsafe { GetSystemMetrics(SM_CXICON) } as u32;
+        let mut data = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.hwnd.get(),
+            uID: 1,
+            uFlags: NIF_INFO,
+            dwInfoFlags: NIIF_USER | NIIF_LARGE_ICON,
+            hBalloonIcon: crate::logo::hicon(size),
+            ..Default::default()
+        };
+        let title = strings(lang).update_notice_title;
+        for (slot, unit) in data
+            .szInfoTitle
+            .iter_mut()
+            .zip(title.encode_utf16().take(63))
+        {
+            *slot = unit;
+        }
+        let body = format_update_notice(lang, &release.version);
+        for (slot, unit) in data.szInfo.iter_mut().zip(body.encode_utf16().take(255)) {
+            *slot = unit;
+        }
+        let shown = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) } != 0;
+        if !data.hBalloonIcon.is_null() {
+            unsafe { DestroyIcon(data.hBalloonIcon) };
+        }
+        shown
+    }
+
+    fn sync_update(&self) {
+        let status = update::status();
+        self.refresh_tray();
+        if let Some(release) = status.pending_notice()
+            && self.notify_update(release)
+        {
+            update::mark_notified(&release.version);
+        }
+        settings_window::refresh_update();
     }
 
     fn remove_tray(&self) {
@@ -1268,7 +1325,7 @@ impl Ui {
         let hwnd = self.hwnd.get();
         let lang = self.lang.get();
         let text = strings(lang);
-        let update_release = self.available_update.borrow().clone();
+        let update_release = update::status().release;
         let mut entries = vec![crate::menu::Entry::item(
             MENU_OPEN,
             &format!("{}\t{}", text.tray_open, self.hotkey.borrow().label),
@@ -1297,7 +1354,7 @@ impl Ui {
         );
         match chosen {
             MENU_OPEN => self.show(true),
-            MENU_UPDATE => settings_window::open_updates(hwnd, update_release),
+            MENU_UPDATE => settings_window::open_updates(hwnd),
             MENU_SETTINGS => settings_window::open(hwnd),
             MENU_EXIT => unsafe {
                 DestroyWindow(hwnd);
@@ -1343,6 +1400,7 @@ impl Ui {
             }
             self.actions.replace(crate::actions::candidates(next_lang));
             self.web_cache.borrow_mut().clear();
+            self.refresh_tray();
         }
         if let Some(wanted) = wanted
             && (wanted.label != self.hotkey.borrow().label || !self.registered.get())
@@ -1797,9 +1855,7 @@ impl Ui {
                         self.arrange(self.unavailable.get());
                     }
                 }
-                Update::AvailableUpdate(release) => {
-                    self.available_update.replace(Some(release));
-                }
+                Update::UpdateStatus => self.sync_update(),
                 _ => {}
             }
         }

@@ -12,17 +12,18 @@ English
    If you want background file search automatically at every login without UAC prompts,
    use the standard Gonavo-Setup-*-x64.exe installer instead.
 
-Tieng Viet
+Tiếng Việt
 ----------
-1. Bam dup vao Gonavo.exe de chay ngay (bam Alt+Space de mo o tim kiem, Ctrl+, de mo Cai dat).
-2. Moi cai dat va lich su su dung duoc luu trong thu muc "data" ngay canh Gonavo.exe
-   nho tep danh dau "gonavo.portable", khong luu gi vao he thong.
-3. Tim ung dung, Thao tac he thong, May tinh, Bo nho tam va Tim web hoat dong ngay
-   khong can quyen quan tri.
-4. De tim tep tin NTFS tuc thi o ban Portable (khong can cai dat dich vu):
-   bam chuot phai vao Gonavo.exe -> "Run as administrator".
-   Neu muon tim tep tu dong moi khi mo may ma khong can hoi quyen UAC, hay dung ban
-   cai dat chuan Gonavo-Setup-*-x64.exe.
+1. Bấm đúp vào Gonavo.exe để chạy ngay (nhấn Alt+Space để mở ô tìm kiếm, Ctrl+, để mở Cài đặt).
+2. Mọi cài đặt và lịch sử sử dụng được lưu trong thư mục "data" ngay cạnh Gonavo.exe
+   nhờ tệp đánh dấu "gonavo.portable", không ghi gì vào %APPDATA%.
+3. Tìm ứng dụng, Thao tác hệ thống, Máy tính, Bộ nhớ tạm và Tìm web hoạt động ngay
+   không cần quyền quản trị.
+4. Để tìm tệp NTFS tức thì ở bản Portable (không cần cài đặt dịch vụ):
+   bấm chuột phải vào Gonavo.exe -> "Run as administrator".
+   Nếu muốn tìm tệp tự động mỗi khi đăng nhập mà không cần hỏi quyền UAC, hãy dùng bản
+   cài đặt chuẩn Gonavo-Setup-*-x64.exe.
 
+Author: Hoàng Việt Quang (qivarnq3g) - https://github.com/qivarnq3g
 Website: https://github.com/qivarnq3g/gonavo
 Feedback: https://www.facebook.com/qivarn | qivarnq3g@gmail.com

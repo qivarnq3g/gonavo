@@ -239,9 +239,17 @@ pub struct Strings {
     pub update_downloading: &'static str,
     pub update_launched: &'static str,
     pub update_failed: &'static str,
+    pub update_install_failed: &'static str,
+    pub update_last_checked: &'static str,
+    pub update_checked_today: &'static str,
+    pub update_checked_yesterday: &'static str,
+    pub update_auto: &'static str,
+    pub update_notice_title: &'static str,
+    pub update_notice: &'static str,
     pub update_btn_check: &'static str,
     pub update_btn_install: &'static str,
     pub update_btn_releases: &'static str,
+    pub about_author: &'static str,
     pub about_feedback: &'static str,
     pub about_email: &'static str,
     pub group_system: &'static str,
@@ -291,6 +299,27 @@ pub fn format_update_available(lang: Language, version: &str) -> String {
 
 pub fn format_tray_update(lang: Language, version: &str) -> String {
     strings(lang).tray_update.replace("{0}", version)
+}
+
+pub fn format_update_notice(lang: Language, version: &str) -> String {
+    strings(lang).update_notice.replace("{0}", version)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CheckedDay {
+    Today,
+    Yesterday,
+    Earlier,
+}
+
+pub fn format_update_last_checked(lang: Language, day: CheckedDay, when: &str) -> String {
+    let text = strings(lang);
+    let template = match day {
+        CheckedDay::Today => text.update_checked_today,
+        CheckedDay::Yesterday => text.update_checked_yesterday,
+        CheckedDay::Earlier => text.update_last_checked,
+    };
+    template.replace("{0}", when)
 }
 
 pub fn format_drive(lang: Language, letter: char, label: &str) -> String {
@@ -398,10 +427,18 @@ static EN: Strings = Strings {
     update_available: "Version v{0} is available.",
     update_downloading: "Downloading update…",
     update_launched: "Installer started. Approve UAC to finish updating.",
-    update_failed: "Could not check or install update.",
+    update_failed: "Could not reach GitHub. Check your connection and try again.",
+    update_install_failed: "The update was not installed. Click Update Now to try again.",
+    update_last_checked: "Last checked: {0}",
+    update_checked_today: "Last checked: today at {0}",
+    update_checked_yesterday: "Last checked: yesterday at {0}",
+    update_auto: "Check for updates automatically",
+    update_notice_title: "Gonavo update available",
+    update_notice: "Version v{0} is ready. Click here to review and install it.",
     update_btn_check: "Check for Updates",
     update_btn_install: "Update Now",
     update_btn_releases: "GitHub Releases",
+    about_author: "Author",
     about_feedback: "Send Feedback (Facebook)",
     about_email: "Email",
     group_system: "System",
@@ -508,10 +545,18 @@ static VI: Strings = Strings {
     update_available: "Đã có phiên bản mới v{0}.",
     update_downloading: "Đang tải bản cập nhật…",
     update_launched: "Đã mở trình cài đặt. Xác nhận UAC để hoàn tất.",
-    update_failed: "Không kiểm tra hoặc cài được bản cập nhật.",
+    update_failed: "Không kết nối được GitHub. Hãy kiểm tra mạng rồi thử lại.",
+    update_install_failed: "Chưa cài được bản cập nhật. Bấm Cập nhật ngay để thử lại.",
+    update_last_checked: "Kiểm tra lần cuối: {0}",
+    update_checked_today: "Kiểm tra lần cuối: hôm nay lúc {0}",
+    update_checked_yesterday: "Kiểm tra lần cuối: hôm qua lúc {0}",
+    update_auto: "Tự động kiểm tra cập nhật",
+    update_notice_title: "Gonavo có bản cập nhật",
+    update_notice: "Phiên bản v{0} đã sẵn sàng. Bấm vào đây để xem và cài đặt.",
     update_btn_check: "Kiểm tra cập nhật",
     update_btn_install: "Cập nhật ngay",
     update_btn_releases: "Trang GitHub Releases",
+    about_author: "Tác giả",
     about_feedback: "Gửi góp ý (Facebook)",
     about_email: "Gửi email",
     group_system: "Hệ thống",
@@ -618,10 +663,18 @@ static ZH_CN: Strings = Strings {
     update_available: "发现新版本 v{0}。",
     update_downloading: "正在下载更新…",
     update_launched: "已启动安装程序，请确认 UAC 以完成更新。",
-    update_failed: "检查或安装更新失败。",
+    update_failed: "无法连接 GitHub。请检查网络后重试。",
+    update_install_failed: "更新未安装。请点击“立即更新”重试。",
+    update_last_checked: "上次检查：{0}",
+    update_checked_today: "上次检查：今天 {0}",
+    update_checked_yesterday: "上次检查：昨天 {0}",
+    update_auto: "自动检查更新",
+    update_notice_title: "Gonavo 有可用更新",
+    update_notice: "新版本 v{0} 已就绪。点击此处查看并安装。",
     update_btn_check: "检查更新",
     update_btn_install: "立即更新",
     update_btn_releases: "GitHub 发布页",
+    about_author: "作者",
     about_feedback: "发送反馈 (Facebook)",
     about_email: "电子邮件",
     group_system: "系统",
@@ -728,10 +781,18 @@ static JA: Strings = Strings {
     update_available: "新バージョン v{0} が利用可能です。",
     update_downloading: "アップデートをダウンロード中…",
     update_launched: "インストーラーを起動しました。UAC を許可して完了してください。",
-    update_failed: "アップデートの確認またはインストールに失敗しました。",
+    update_failed: "GitHub に接続できません。ネットワークを確認して再試行してください。",
+    update_install_failed: "アップデートはインストールされませんでした。「今すぐ更新」をクリックして再試行してください。",
+    update_last_checked: "最終確認: {0}",
+    update_checked_today: "最終確認: 今日 {0}",
+    update_checked_yesterday: "最終確認: 昨日 {0}",
+    update_auto: "アップデートを自動的に確認",
+    update_notice_title: "Gonavo のアップデートがあります",
+    update_notice: "バージョン v{0} の準備ができました。ここをクリックして内容を確認し、インストールしてください。",
     update_btn_check: "アップデートを確認",
     update_btn_install: "今すぐ更新",
     update_btn_releases: "GitHub Releases",
+    about_author: "作者",
     about_feedback: "フィードバックを送る (Facebook)",
     about_email: "メール",
     group_system: "システム",
@@ -838,10 +899,18 @@ static RU: Strings = Strings {
     update_available: "Доступна версия v{0}.",
     update_downloading: "Загрузка обновления…",
     update_launched: "Установщик запущен. Подтвердите UAC для завершения.",
-    update_failed: "Не удалось проверить или установить обновление.",
+    update_failed: "Не удалось связаться с GitHub. Проверьте подключение и повторите попытку.",
+    update_install_failed: "Обновление не установлено. Нажмите «Обновить сейчас», чтобы повторить.",
+    update_last_checked: "Последняя проверка: {0}",
+    update_checked_today: "Последняя проверка: сегодня в {0}",
+    update_checked_yesterday: "Последняя проверка: вчера в {0}",
+    update_auto: "Проверять обновления автоматически",
+    update_notice_title: "Доступно обновление Gonavo",
+    update_notice: "Версия v{0} готова. Нажмите здесь, чтобы посмотреть и установить её.",
     update_btn_check: "Проверить обновления",
     update_btn_install: "Обновить сейчас",
     update_btn_releases: "Релизы GitHub",
+    about_author: "Автор",
     about_feedback: "Обратная связь (Facebook)",
     about_email: "Эл. почта",
     group_system: "Система",
@@ -948,10 +1017,18 @@ static KO: Strings = Strings {
     update_available: "새 버전 v{0}을(를) 사용할 수 있습니다.",
     update_downloading: "업데이트 다운로드 중…",
     update_launched: "설치 프로그램을 시작했습니다. UAC를 승인하여 완료하세요.",
-    update_failed: "업데이트 확인 또는 설치에 실패했습니다.",
+    update_failed: "GitHub에 연결할 수 없습니다. 네트워크를 확인한 후 다시 시도하세요.",
+    update_install_failed: "업데이트가 설치되지 않았습니다. 지금 업데이트를 눌러 다시 시도하세요.",
+    update_last_checked: "마지막 확인: {0}",
+    update_checked_today: "마지막 확인: 오늘 {0}",
+    update_checked_yesterday: "마지막 확인: 어제 {0}",
+    update_auto: "자동으로 업데이트 확인",
+    update_notice_title: "Gonavo 업데이트 사용 가능",
+    update_notice: "버전 v{0}이(가) 준비되었습니다. 여기를 눌러 확인하고 설치하세요.",
     update_btn_check: "업데이트 확인",
     update_btn_install: "지금 업데이트",
     update_btn_releases: "GitHub 릴리스",
+    about_author: "제작자",
     about_feedback: "피드백 보내기 (Facebook)",
     about_email: "이메일",
     group_system: "시스템",
@@ -1058,10 +1135,18 @@ static ES: Strings = Strings {
     update_available: "Versión v{0} disponible.",
     update_downloading: "Descargando actualización…",
     update_launched: "Instalador iniciado. Acepta el aviso UAC para finalizar.",
-    update_failed: "No se pudo comprobar o instalar la actualización.",
+    update_failed: "No se pudo conectar con GitHub. Comprueba la conexión e inténtalo de nuevo.",
+    update_install_failed: "La actualización no se instaló. Haz clic en Actualizar ahora para reintentarlo.",
+    update_last_checked: "Última comprobación: {0}",
+    update_checked_today: "Última comprobación: hoy, {0}",
+    update_checked_yesterday: "Última comprobación: ayer, {0}",
+    update_auto: "Buscar actualizaciones automáticamente",
+    update_notice_title: "Actualización de Gonavo disponible",
+    update_notice: "La versión v{0} está lista. Haz clic aquí para revisarla e instalarla.",
     update_btn_check: "Buscar actualizaciones",
     update_btn_install: "Actualizar ahora",
     update_btn_releases: "GitHub Releases",
+    about_author: "Autor",
     about_feedback: "Enviar comentarios (Facebook)",
     about_email: "Correo electrónico",
     group_system: "Sistema",
@@ -1168,10 +1253,18 @@ static FR: Strings = Strings {
     update_available: "Version v{0} disponible.",
     update_downloading: "Téléchargement de la mise à jour…",
     update_launched: "Installateur lancé. Validez UAC pour terminer.",
-    update_failed: "Échec de la vérification ou de l’installation.",
+    update_failed: "Impossible de joindre GitHub. Vérifiez la connexion puis réessayez.",
+    update_install_failed: "La mise à jour n’a pas été installée. Cliquez sur Mettre à jour pour réessayer.",
+    update_last_checked: "Dernière vérification : {0}",
+    update_checked_today: "Dernière vérification : aujourd’hui à {0}",
+    update_checked_yesterday: "Dernière vérification : hier à {0}",
+    update_auto: "Rechercher les mises à jour automatiquement",
+    update_notice_title: "Mise à jour de Gonavo disponible",
+    update_notice: "La version v{0} est prête. Cliquez ici pour la consulter et l’installer.",
     update_btn_check: "Vérifier les mises à jour",
     update_btn_install: "Mettre à jour",
     update_btn_releases: "GitHub Releases",
+    about_author: "Auteur",
     about_feedback: "Envoyer un avis (Facebook)",
     about_email: "E-mail",
     group_system: "Système",
@@ -1278,10 +1371,18 @@ static DE: Strings = Strings {
     update_available: "Version v{0} ist verfügbar.",
     update_downloading: "Update wird heruntergeladen…",
     update_launched: "Installer gestartet. Bestätigen Sie UAC zum Abschließen.",
-    update_failed: "Update konnte nicht geprüft oder installiert werden.",
+    update_failed: "GitHub ist nicht erreichbar. Prüfen Sie die Verbindung und versuchen Sie es erneut.",
+    update_install_failed: "Das Update wurde nicht installiert. Klicken Sie auf „Jetzt aktualisieren“, um es erneut zu versuchen.",
+    update_last_checked: "Zuletzt geprüft: {0}",
+    update_checked_today: "Zuletzt geprüft: heute um {0}",
+    update_checked_yesterday: "Zuletzt geprüft: gestern um {0}",
+    update_auto: "Automatisch nach Updates suchen",
+    update_notice_title: "Gonavo-Update verfügbar",
+    update_notice: "Version v{0} ist bereit. Klicken Sie hier, um sie anzusehen und zu installieren.",
     update_btn_check: "Nach Updates suchen",
     update_btn_install: "Jetzt aktualisieren",
     update_btn_releases: "GitHub Releases",
+    about_author: "Autor",
     about_feedback: "Feedback senden (Facebook)",
     about_email: "E-Mail",
     group_system: "System",
@@ -2080,6 +2181,36 @@ mod tests {
         assert_eq!(Language::from_primary_lang_id(0x11), Language::Ja);
         assert_eq!(Language::from_primary_lang_id(0x19), Language::Ru);
         assert_eq!(Language::from_primary_lang_id(0x09), Language::En);
+    }
+
+    #[test]
+    fn update_templates_keep_one_placeholder_in_every_language() {
+        for setting in ALL_SETTINGS {
+            if let LanguageSetting::Fixed(lang) = setting {
+                let text = strings(lang);
+                for template in [
+                    text.update_available,
+                    text.update_last_checked,
+                    text.update_checked_today,
+                    text.update_checked_yesterday,
+                    text.update_notice,
+                ] {
+                    assert_eq!(template.matches("{0}").count(), 1, "{lang:?}: {template}");
+                }
+            }
+        }
+        assert_eq!(
+            format_update_last_checked(Language::Vi, CheckedDay::Today, "10:00"),
+            "Kiểm tra lần cuối: hôm nay lúc 10:00"
+        );
+        assert_eq!(
+            format_update_last_checked(Language::En, CheckedDay::Yesterday, "9:15 PM"),
+            "Last checked: yesterday at 9:15 PM"
+        );
+        assert_eq!(
+            format_update_last_checked(Language::En, CheckedDay::Earlier, "12/1/2026 8:00 AM"),
+            "Last checked: 12/1/2026 8:00 AM"
+        );
     }
 
     #[test]

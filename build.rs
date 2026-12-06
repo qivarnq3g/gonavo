@@ -164,11 +164,11 @@ fn rc_text(version: &str, version_csv: &str, description: &str, original: &str) 
            BEGIN\n\
              BLOCK \"040904B0\"\n\
              BEGIN\n\
-               VALUE \"CompanyName\", \"qivarnq3g\"\n\
+               VALUE \"CompanyName\", \"Hoàng Việt Quang (qivarnq3g)\"\n\
                VALUE \"FileDescription\", \"{description}\"\n\
                VALUE \"FileVersion\", \"{version}\"\n\
                VALUE \"InternalName\", \"gonavo\"\n\
-               VALUE \"LegalCopyright\", \"Copyright (c) 2026 qivarnq3g\"\n\
+               VALUE \"LegalCopyright\", \"Copyright (c) 2026 Hoàng Việt Quang (qivarnq3g)\"\n\
                VALUE \"OriginalFilename\", \"{original}\"\n\
                VALUE \"ProductName\", \"Gonavo\"\n\
                VALUE \"ProductVersion\", \"{version}\"\n\
@@ -185,7 +185,12 @@ fn rc_text(version: &str, version_csv: &str, description: &str, original: &str) 
 fn compile_resource(rc_exe: &Path, out_dir: &Path, bin: &str, content: &str) {
     let rc_path = out_dir.join(format!("{bin}.rc"));
     let res_path = out_dir.join(format!("{bin}.res"));
-    fs::write(&rc_path, content).expect("write rc file");
+    let mut utf16 = Vec::with_capacity(2 + content.len() * 2);
+    utf16.extend_from_slice(&[0xFF, 0xFE]);
+    for unit in content.encode_utf16() {
+        utf16.extend_from_slice(&unit.to_le_bytes());
+    }
+    fs::write(&rc_path, utf16).expect("write rc file");
     let status = Command::new(rc_exe)
         .current_dir(out_dir)
         .arg("/nologo")

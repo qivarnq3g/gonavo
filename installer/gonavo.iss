@@ -1,8 +1,8 @@
-#ifndef MyAppVersion
-  #define MyAppVersion "0.2.18"
+﻿#ifndef MyAppVersion
+  #define MyAppVersion "0.2.19"
 #endif
 #ifndef MyAppTag
-  #define MyAppTag "v0.2.18"
+  #define MyAppTag "v0.2.19"
 #endif
 
 [Setup]
@@ -10,7 +10,8 @@ AppId={{8F3B9A2C-4E1D-4C6A-9B7E-2D5F1A8C3E90}
 AppName=Gonavo
 AppVersion={#MyAppVersion}
 AppVerName=Gonavo {#MyAppVersion}
-AppPublisher=qivarnq3g
+AppPublisher=Hoàng Việt Quang
+AppCopyright=Copyright (C) 2026 Hoàng Việt Quang (qivarnq3g)
 AppPublisherURL=https://github.com/qivarnq3g/gonavo
 AppSupportURL=https://github.com/qivarnq3g/gonavo/issues
 AppUpdatesURL=https://github.com/qivarnq3g/gonavo/releases

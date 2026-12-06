@@ -26,7 +26,7 @@ Gonavo reads the NTFS Master File Table (MFT) and tracks changes live through th
   - Direct URL (`https://...`, `www....`) and absolute local path (`D:\Projects\...`) opening.
   - Windows Actions mode (power/session controls, Settings pages, system tools) and optional Google web search suggestions.
   - Right-click context menu (and `Shift+F10`) with shortcut hints, Open file location, Copy path, Run as administrator, Pin to Quick Access, and Properties.
-- **Built-in GitHub updater:** Checks GitHub Releases directly from Settings (About -> Updates) or `gonavo update`, downloads the verified release archive, and runs the installer with UAC.
+- **Built-in GitHub updater:** Checks GitHub Releases once a day in the background, remembers a newer release across restarts, and announces each new version once with a Windows notification and a tray menu item. Settings (About -> Updates) shows the result and the last check time, and `gonavo update` works from the command line. The download is checked against the release's `SHA256SUMS.txt` before the installer starts; the installer asks for UAC itself and reopens Gonavo without administrator rights. The portable edition replaces its own `Gonavo.exe`.
 - **Multi-language interface (9 languages + Auto):** Automatically follows Windows UI language or lets you switch live in Settings between English, Vietnamese (Tiếng Việt), Simplified Chinese (简体中文), Japanese (日本語), Russian (Русский), Korean (한국어), Spanish (Español), French (Français), and German (Deutsch).
 
 ## Installation
@@ -189,13 +189,14 @@ Built binaries are written to `target\release\gonavo.exe` and `target\release\go
 
 ## Feedback & Contact
 
+- **Author:** [Hoàng Việt Quang (@qivarnq3g)](https://github.com/qivarnq3g)
 - **GitHub Issues:** Report bugs or request features at [github.com/qivarnq3g/gonavo/issues](https://github.com/qivarnq3g/gonavo/issues).
 - **Facebook:** If you do not use GitHub, you can send feedback directly via [facebook.com/qivarn](https://www.facebook.com/qivarn).
 - **Email:** [qivarnq3g@gmail.com](mailto:qivarnq3g@gmail.com)
 
 ## Privacy Policy
 
-Gonavo runs locally on your PC and does not collect, store, or transmit telemetry, analytics, or personal user data. Optional Google web search suggestions can be toggled off at any time in `Settings -> Search`, and update checks only query the public GitHub Releases API when requested or at startup.
+Gonavo runs locally on your PC and does not collect, store, or transmit telemetry, analytics, or personal user data. Optional Google web search suggestions can be toggled off at any time in `Settings -> Search`. Update checks query only the public GitHub Releases API: once a day in the background (a failed attempt is retried later the same day) and whenever you click Check for Updates; turn off `Check for updates automatically` in `Settings -> About` to stop the background check. The time of the last check and the newest release found are stored in `update.ini` next to `settings.ini`.
 
 ## Code Signing Policy
 
@@ -206,4 +207,4 @@ Free code signing provided by [SignPath.io](https://signpath.io/), certificate b
 Licensed under the [GNU General Public License v3.0](LICENSE) (`GPL-3.0-only`).
 
 - **Allowed:** You may freely use, study, modify, and share Gonavo under the terms of GPL-3.0.
-- **Copyleft & attribution:** Any distributed modifications or derivative works must remain open source under GPL-3.0 and preserve the copyright notice (`Copyright (c) 2026 qivarnq3g`).
+- **Copyleft & attribution:** Any distributed modifications or derivative works must remain open source under GPL-3.0 and preserve the copyright notice (`Copyright (c) 2026 Hoàng Việt Quang (qivarnq3g)`).

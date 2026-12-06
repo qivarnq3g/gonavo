@@ -1,8 +1,11 @@
 use crate::broker::fixed_drives;
-use crate::i18n::{ALL_SETTINGS, Language, format_drive, format_update_available, strings};
+use crate::i18n::{
+    ALL_SETTINGS, CheckedDay, Language, format_drive, format_update_available,
+    format_update_last_checked, strings,
+};
 use crate::pipe::wide;
 use crate::settings::{self, ALL_GLASS_STYLES, HOTKEYS, Settings};
-use crate::update::{self, CheckOutcome, Release};
+use crate::update::{self, Release};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -20,7 +23,12 @@ use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::core::{BOOL, PCWSTR};
 use windows_numerics::Vector2;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{
+    FILETIME, HWND, LPARAM, LRESULT, POINT, RECT, SYSTEMTIME, WPARAM,
+};
+use windows_sys::Win32::Globalization::{
+    DATE_SHORTDATE, GetDateFormatEx, GetTimeFormatEx, TIME_NOSECONDS,
+};
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, EndPaint, InvalidateRect, PAINTSTRUCT,
@@ -28,6 +36,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
+use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -37,12 +46,13 @@ use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub const APPLY: u32 = WM_APP + 4;
+pub const UPDATE_CHANGED: u32 = WM_APP + 8;
 const UPDATE_DONE: u32 = WM_APP + 7;
 const CLASS: &str = "GonavoSettingsWindow";
 const STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
 const ANIMATION_TIMER: usize = 1;
 const WIDTH: f32 = 700.0;
-const HEIGHT: f32 = 470.0;
+const HEIGHT: f32 = 500.0;
 const SIDE_W: f32 = 231.0;
 const SIDE_ROW: f32 = 32.0;
 const SIDE_TOP: f32 = 74.0;
@@ -55,6 +65,8 @@ const TOGGLE_MS: f32 = 160.0;
 const PAGE_ICONS: [(u16, u32); 3] = [(0xE713, 0x6366F1), (0xE721, 0x0A84FF), (0xE946, 0x32ADE6)];
 const FAMILIES: [&str; 4] = ["SF Pro Text", "Inter", "Segoe UI Variable Text", "Segoe UI"];
 const ICON_FAMILIES: [&str; 2] = ["Segoe Fluent Icons", "Segoe MDL2 Assets"];
+const AUTHOR_NAME: &str = "Hoàng Việt Quang (@qivarnq3g)";
+const AUTHOR_URL: &str = "https://github.com/qivarnq3g";
 const FEEDBACK_URL: &str = "https://www.facebook.com/qivarn";
 const EMAIL_ADDRESS: &str = "qivarnq3g@gmail.com";
 const EMAIL_URL: &str = "mailto:qivarnq3g@gmail.com?subject=Gonavo%20Feedback";
@@ -64,6 +76,7 @@ enum Switch {
     Startup,
     Drive(char),
     WebSuggestions,
+    UpdateCheck,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -75,6 +88,7 @@ enum Hit {
     Appearance,
     UpdateAction,
     OpenReleases,
+    OpenAuthor,
     OpenFeedback,
     OpenEmail,
 }
@@ -87,12 +101,31 @@ enum UpdateState {
     Available(Release),
     Downloading(Release),
     Launched,
-    Failed,
+    CheckFailed,
+    InstallFailed(Release),
+}
+
+impl UpdateState {
+    fn settled(status: &update::Status) -> Self {
+        match &status.release {
+            Some(release) if update::installing() => Self::Downloading(release.clone()),
+            Some(release) => Self::Available(release.clone()),
+            None if status.checked.is_some() => Self::UpToDate,
+            None => Self::Idle,
+        }
+    }
+
+    fn follows_status(&self) -> bool {
+        matches!(
+            self,
+            Self::Idle | Self::UpToDate | Self::Available(_) | Self::CheckFailed
+        )
+    }
 }
 
 enum UpdateEvent {
-    Checked(Result<CheckOutcome, ()>),
-    Installed(Result<(), ()>),
+    Checked(bool),
+    Installed(bool),
 }
 
 #[derive(Clone, Copy)]
@@ -151,6 +184,7 @@ struct Window {
     tracking: bool,
     toggles: HashMap<Switch, Instant>,
     update_state: UpdateState,
+    update_checked: Option<u64>,
     update_tx: Sender<UpdateEvent>,
     update_rx: Receiver<UpdateEvent>,
 }
@@ -170,22 +204,23 @@ pub fn current() -> HWND {
 }
 
 pub fn open(owner: HWND) {
-    open_page(owner, 0, None);
+    open_page(owner, 0);
 }
 
-pub fn open_updates(owner: HWND, release: Option<Release>) {
-    open_page(owner, 2, release);
+pub fn open_updates(owner: HWND) {
+    open_page(owner, 2);
 }
 
-fn open_page(owner: HWND, page: usize, release: Option<Release>) {
+pub fn refresh_update() {
+    with(|window| window.sync_update());
+}
+
+fn open_page(owner: HWND, page: usize) {
     let existing = current();
     if !existing.is_null() {
         with(|window| {
             window.page = page.min(2);
-            if let Some(rel) = release.clone() {
-                window.update_state = UpdateState::Available(rel);
-            }
-            window.invalidate();
+            window.sync_update();
         });
         unsafe {
             ShowWindow(existing, SW_RESTORE);
@@ -195,7 +230,7 @@ fn open_page(owner: HWND, page: usize, release: Option<Release>) {
     }
     let settings = Settings::load();
     let lang = settings.resolved_language();
-    let Ok(window) = Window::new(owner, page.min(2), settings, release) else {
+    let Ok(window) = Window::new(owner, page.min(2), settings) else {
         crate::launcher_window::alert(strings(lang).settings_open_error);
         return;
     };
@@ -451,12 +486,7 @@ impl Fonts {
 }
 
 impl Window {
-    fn new(
-        owner: HWND,
-        page: usize,
-        settings: Settings,
-        release: Option<Release>,
-    ) -> windows::core::Result<Self> {
+    fn new(owner: HWND, page: usize, settings: Settings) -> windows::core::Result<Self> {
         let factory: ID2D1Factory =
             unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }?;
         let lang = settings.resolved_language();
@@ -469,10 +499,7 @@ impl Window {
             })
             .collect();
         let (update_tx, update_rx) = mpsc::channel();
-        let update_state = match release {
-            Some(rel) => UpdateState::Available(rel),
-            None => UpdateState::Idle,
-        };
+        let status = update::status();
         Ok(Self {
             hwnd: null_mut(),
             owner,
@@ -489,7 +516,8 @@ impl Window {
             hovered: None,
             tracking: false,
             toggles: HashMap::new(),
-            update_state,
+            update_state: UpdateState::settled(&status),
+            update_checked: status.checked,
             update_tx,
             update_rx,
         })
@@ -966,34 +994,36 @@ impl Window {
         let lang = self.lang();
         let text = strings(lang);
         let middle = (x0 + x1) / 2.0;
-        let top = 52.0;
+        let top = 38.0;
         if let Some(logo) = logo {
             painter.bitmap(logo, rect(middle - 36.0, top, middle + 36.0, top + 72.0));
         }
         painter.text(
             "Gonavo",
             &self.fonts.hero,
-            rect(x0, top + 78.0, x1, top + 108.0),
+            rect(x0, top + 76.0, x1, top + 106.0),
             pal.text,
         );
         let version = format!("{} {}", text.version_prefix, env!("CARGO_PKG_VERSION"));
         let vw = self.fonts.width(&version, &self.fonts.centered) + 20.0;
         let vpill = rect(
             middle - vw / 2.0,
-            top + 109.0,
+            top + 107.0,
             middle + vw / 2.0,
-            top + 129.0,
+            top + 127.0,
         );
         painter.round(vpill, 10.0, pal.control);
         painter.text(&version, &self.fonts.centered, vpill, pal.text2);
         painter.text(
             text.about_desc,
             &self.fonts.centered_small,
-            rect(middle - 180.0, top + 137.0, middle + 180.0, top + 173.0),
+            rect(middle - 180.0, top + 134.0, middle + 180.0, top + 168.0),
             pal.text2,
         );
-        let card_top = top + 180.0;
-        let card_bottom = self.group(painter, pal, x0, x1, card_top, &[54.0, 40.0, 40.0, 40.0]);
+        let card_top = top + 174.0;
+        let first_row = 64.0;
+        let row_h = 38.0;
+        let updates_bottom = self.group(painter, pal, x0, x1, card_top, &[first_row, row_h, row_h]);
         let status_text = match &self.update_state {
             UpdateState::Idle => text.update_idle.to_owned(),
             UpdateState::Checking => text.update_checking.to_owned(),
@@ -1001,10 +1031,19 @@ impl Window {
             UpdateState::Available(release) => format_update_available(lang, &release.version),
             UpdateState::Downloading(_) => text.update_downloading.to_owned(),
             UpdateState::Launched => text.update_launched.to_owned(),
-            UpdateState::Failed => text.update_failed.to_owned(),
+            UpdateState::CheckFailed => text.update_failed.to_owned(),
+            UpdateState::InstallFailed(_) => text.update_install_failed.to_owned(),
+        };
+        let checked_text = match self.update_state {
+            UpdateState::UpToDate | UpdateState::Available(_) => self
+                .update_checked
+                .and_then(|unix| last_checked(lang, unix)),
+            _ => None,
         };
         let (btn_label, btn_primary, btn_enabled) = match &self.update_state {
-            UpdateState::Available(_) => (text.update_btn_install, true, true),
+            UpdateState::Available(_) | UpdateState::InstallFailed(_) => {
+                (text.update_btn_install, true, true)
+            }
             UpdateState::Checking | UpdateState::Downloading(_) => {
                 (text.update_btn_check, false, false)
             }
@@ -1013,21 +1052,26 @@ impl Window {
         let btn_w = (self.fonts.width(btn_label, &self.fonts.body) + 26.0).clamp(112.0, 170.0);
         let btn_rect = rect(
             x1 - 12.0 - btn_w,
-            card_top + 13.0,
+            card_top + 18.0,
             x1 - 12.0,
-            card_top + 41.0,
+            card_top + 46.0,
         );
         painter.text(
             text.update_section,
             &self.fonts.bold,
             rect(
                 x0 + 12.0,
-                card_top + 7.0,
+                card_top + 8.0,
                 btn_rect.left - 12.0,
-                card_top + 25.0,
+                card_top + 26.0,
             ),
             pal.text,
         );
+        let status_bottom = if checked_text.is_some() {
+            card_top + 42.0
+        } else {
+            card_top + first_row - 4.0
+        };
         painter.text(
             &status_text,
             &self.fonts.small,
@@ -1035,10 +1079,23 @@ impl Window {
                 x0 + 12.0,
                 card_top + 27.0,
                 btn_rect.left - 12.0,
-                card_top + 51.0,
+                status_bottom,
             ),
             pal.text2,
         );
+        if let Some(checked_text) = &checked_text {
+            painter.text(
+                checked_text,
+                &self.fonts.small,
+                rect(
+                    x0 + 12.0,
+                    card_top + 42.0,
+                    btn_rect.left - 12.0,
+                    card_top + first_row - 4.0,
+                ),
+                pal.text2,
+            );
+        }
         let btn_hover = btn_enabled && self.hovered == Some(Hit::UpdateAction);
         let btn_fill = if btn_primary {
             if btn_hover {
@@ -1066,7 +1123,22 @@ impl Window {
         if btn_enabled {
             hits.push((Hit::UpdateAction, btn_rect));
         }
-        let row2 = rect(x0, card_top + 54.0, x1, card_top + 94.0);
+        let auto_row = rect(x0, card_top + first_row, x1, card_top + first_row + row_h);
+        painter.text(
+            text.update_auto,
+            &self.fonts.body,
+            rect(x0 + 12.0, auto_row.top, x1 - 60.0, auto_row.bottom),
+            pal.text,
+        );
+        let area = self.toggle(
+            painter,
+            pal,
+            auto_row,
+            Switch::UpdateCheck,
+            self.settings.update_check,
+        );
+        hits.push((Hit::Toggle(Switch::UpdateCheck), area));
+        let row2 = rect(x0, auto_row.bottom, x1, updates_bottom);
         if self.hovered == Some(Hit::OpenReleases) {
             painter.round(
                 rect(
@@ -1096,7 +1168,47 @@ impl Window {
             },
         );
         hits.push((Hit::OpenReleases, row2));
-        let row3 = rect(x0, card_top + 94.0, x1, card_top + 134.0);
+        let contact_top = updates_bottom + 12.0;
+        let card_bottom = self.group(painter, pal, x0, x1, contact_top, &[row_h, row_h, row_h]);
+        let author_row = rect(x0, contact_top, x1, contact_top + row_h);
+        if self.hovered == Some(Hit::OpenAuthor) {
+            painter.round(
+                rect(
+                    author_row.left + 4.0,
+                    author_row.top + 3.0,
+                    author_row.right - 4.0,
+                    author_row.bottom - 3.0,
+                ),
+                8.0,
+                pal.hover,
+            );
+        }
+        let author_value = format!("{AUTHOR_NAME} \u{2197}");
+        let author_w = self.fonts.width(&author_value, &self.fonts.value);
+        let author_left = (x1 - 12.0 - author_w - 6.0).max(x0 + 110.0);
+        painter.text(
+            text.about_author,
+            &self.fonts.body,
+            rect(
+                x0 + 12.0,
+                author_row.top,
+                author_left - 10.0,
+                author_row.bottom,
+            ),
+            pal.accent,
+        );
+        painter.text(
+            &author_value,
+            &self.fonts.value,
+            rect(author_left, author_row.top, x1 - 12.0, author_row.bottom),
+            if self.hovered == Some(Hit::OpenAuthor) {
+                pal.accent
+            } else {
+                pal.text2
+            },
+        );
+        hits.push((Hit::OpenAuthor, author_row));
+        let row3 = rect(x0, author_row.bottom, x1, author_row.bottom + row_h);
         if self.hovered == Some(Hit::OpenFeedback) {
             painter.round(
                 rect(
@@ -1126,7 +1238,7 @@ impl Window {
             },
         );
         hits.push((Hit::OpenFeedback, row3));
-        let row4 = rect(x0, card_top + 134.0, x1, card_bottom);
+        let row4 = rect(x0, row3.bottom, x1, card_bottom);
         if self.hovered == Some(Hit::OpenEmail) {
             painter.round(
                 rect(
@@ -1268,24 +1380,28 @@ impl Window {
     }
 
     fn receive_updates(&mut self) {
-        for event in self.update_rx.try_iter() {
-            match event {
-                UpdateEvent::Checked(Ok(CheckOutcome::UpToDate { .. })) => {
-                    self.update_state = UpdateState::UpToDate;
+        let events: Vec<UpdateEvent> = self.update_rx.try_iter().collect();
+        for event in events {
+            self.update_state = match (event, &self.update_state) {
+                (UpdateEvent::Checked(true), _) => UpdateState::settled(&update::status()),
+                (UpdateEvent::Checked(false), _) => UpdateState::CheckFailed,
+                (UpdateEvent::Installed(true), _) => UpdateState::Launched,
+                (UpdateEvent::Installed(false), UpdateState::Downloading(release)) => {
+                    UpdateState::InstallFailed(release.clone())
                 }
-                UpdateEvent::Checked(Ok(CheckOutcome::Available(release))) => {
-                    self.update_state = UpdateState::Available(release);
-                }
-                UpdateEvent::Checked(Err(())) => {
-                    self.update_state = UpdateState::Failed;
-                }
-                UpdateEvent::Installed(Ok(())) => {
-                    self.update_state = UpdateState::Launched;
-                }
-                UpdateEvent::Installed(Err(())) => {
-                    self.update_state = UpdateState::Failed;
-                }
-            }
+                (UpdateEvent::Installed(false), state) => state.clone(),
+            };
+        }
+        self.sync_update();
+    }
+
+    fn sync_update(&mut self) {
+        let status = update::status();
+        self.update_checked = status.checked;
+        let finished =
+            matches!(self.update_state, UpdateState::Downloading(_)) && !update::installing();
+        if finished || self.update_state.follows_status() {
+            self.update_state = UpdateState::settled(&status);
         }
         self.invalidate();
     }
@@ -1554,32 +1670,132 @@ fn click(hwnd: HWND, x: i32, y: i32) {
                 });
             }
         }
+        Hit::Toggle(Switch::UpdateCheck) => {
+            let Some((mut settings, owner)) =
+                with(|window| (window.settings.clone(), window.owner))
+            else {
+                return;
+            };
+            settings.update_check = !settings.update_check;
+            if commit(&settings, owner) {
+                with(|window| {
+                    window.settings = settings;
+                    window.animate(Switch::UpdateCheck);
+                });
+            }
+        }
         Hit::Hotkey => choose_hotkey(hwnd),
         Hit::Language => choose_language(hwnd),
         Hit::Appearance => choose_appearance(hwnd),
-        Hit::UpdateAction => trigger_update_action(hwnd),
+        Hit::UpdateAction => trigger_update_action(),
         Hit::OpenReleases => open_releases_page(),
+        Hit::OpenAuthor => open_url(AUTHOR_URL),
         Hit::OpenFeedback => open_url(FEEDBACK_URL),
         Hit::OpenEmail => open_url(EMAIL_URL),
     }
 }
 
-fn trigger_update_action(hwnd: HWND) {
-    let Some((state, tx)) = with(|window| (window.update_state.clone(), window.update_tx.clone()))
-    else {
+fn local_system_time(unix: u64) -> Option<SYSTEMTIME> {
+    let ticks = unix.checked_add(11_644_473_600)?.checked_mul(10_000_000)?;
+    let file_time = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    if unsafe { FileTimeToSystemTime(&file_time, &mut utc) } == 0
+        || unsafe { SystemTimeToTzSpecificLocalTime(null(), &utc, &mut local) } == 0
+    {
+        return None;
+    }
+    Some(local)
+}
+
+fn format_local(time: &SYSTEMTIME, date: bool) -> Option<String> {
+    let mut buffer = [0u16; 80];
+    let len = unsafe {
+        if date {
+            GetDateFormatEx(
+                null(),
+                DATE_SHORTDATE,
+                time,
+                null(),
+                buffer.as_mut_ptr(),
+                buffer.len() as i32,
+                null(),
+            )
+        } else {
+            GetTimeFormatEx(
+                null(),
+                TIME_NOSECONDS,
+                time,
+                null(),
+                buffer.as_mut_ptr(),
+                buffer.len() as i32,
+            )
+        }
+    };
+    (len > 1).then(|| String::from_utf16_lossy(&buffer[..len as usize - 1]))
+}
+
+fn day_number(time: &SYSTEMTIME) -> i64 {
+    let month = i64::from(time.wMonth);
+    let year = i64::from(time.wYear) - i64::from(month <= 2);
+    let era = year.div_euclid(400);
+    let year_of_era = year - era * 400;
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + i64::from(time.wDay) - 1;
+    era * 146_097 + year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year
+}
+
+fn checked_day(checked: &SYSTEMTIME, today: &SYSTEMTIME) -> CheckedDay {
+    match day_number(today) - day_number(checked) {
+        0 => CheckedDay::Today,
+        1 => CheckedDay::Yesterday,
+        _ => CheckedDay::Earlier,
+    }
+}
+
+fn last_checked(lang: Language, unix: u64) -> Option<String> {
+    let checked = local_system_time(unix)?;
+    let today = local_system_time(update::now())?;
+    let time = format_local(&checked, false)?;
+    let day = checked_day(&checked, &today);
+    let when = if day == CheckedDay::Earlier {
+        format!("{} {time}", format_local(&checked, true)?)
+    } else {
+        time
+    };
+    Some(format_update_last_checked(lang, day, &when))
+}
+
+fn post_update_done() {
+    let class = wide(CLASS);
+    let hwnd = unsafe { FindWindowW(class.as_ptr(), null()) };
+    if !hwnd.is_null() {
+        unsafe { PostMessageW(hwnd, UPDATE_DONE, 0, 0) };
+    }
+}
+
+fn trigger_update_action() {
+    let Some((state, tx, owner)) = with(|window| {
+        (
+            window.update_state.clone(),
+            window.update_tx.clone(),
+            window.owner as usize,
+        )
+    }) else {
         return;
     };
-    let handle = hwnd as usize;
     match state {
-        UpdateState::Available(release) => {
+        UpdateState::Available(release) | UpdateState::InstallFailed(release) => {
             with(|window| {
                 window.update_state = UpdateState::Downloading(release.clone());
                 window.invalidate();
             });
             thread::spawn(move || {
-                let result = update::install_release(&release).map_err(|_| ());
-                let _ = tx.send(UpdateEvent::Installed(result));
-                unsafe { PostMessageW(handle as HWND, UPDATE_DONE, 0, 0) };
+                let installed = update::install_release(&release).is_ok();
+                let _ = tx.send(UpdateEvent::Installed(installed));
+                post_update_done();
             });
         }
         UpdateState::Checking | UpdateState::Downloading(_) => {}
@@ -1589,9 +1805,14 @@ fn trigger_update_action(hwnd: HWND) {
                 window.invalidate();
             });
             thread::spawn(move || {
-                let result = update::check().map_err(|_| ());
-                let _ = tx.send(UpdateEvent::Checked(result));
-                unsafe { PostMessageW(handle as HWND, UPDATE_DONE, 0, 0) };
+                let checked = update::check()
+                    .map(|outcome| update::record(&outcome, true))
+                    .is_ok();
+                let _ = tx.send(UpdateEvent::Checked(checked));
+                post_update_done();
+                if checked {
+                    unsafe { PostMessageW(owner as HWND, UPDATE_CHANGED, 0, 0) };
+                }
             });
         }
     }
@@ -1599,9 +1820,9 @@ fn trigger_update_action(hwnd: HWND) {
 
 fn open_releases_page() {
     let url = with(|window| match &window.update_state {
-        UpdateState::Available(release) | UpdateState::Downloading(release) => {
-            release.html_url.clone()
-        }
+        UpdateState::Available(release)
+        | UpdateState::Downloading(release)
+        | UpdateState::InstallFailed(release) => release.html_url.clone(),
         _ => update::RELEASES_URL.to_owned(),
     })
     .unwrap_or_else(|| update::RELEASES_URL.to_owned());
@@ -1928,5 +2149,153 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
             0
         }
         _ => unsafe { DefWindowProcW(hwnd, message, w, l) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn date(year: u16, month: u16, day: u16) -> SYSTEMTIME {
+        SYSTEMTIME {
+            wYear: year,
+            wMonth: month,
+            wDay: day,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn about_page_hit_bounds_stay_inside_window_across_languages() {
+        use windows::Win32::Foundation::RECT as WinRect;
+        use windows::Win32::Graphics::Gdi::HDC as WinHdc;
+        use windows_sys::Win32::Graphics::Gdi::{
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
+            DIB_RGB_COLORS, DeleteDC, DeleteObject, SelectObject,
+        };
+
+        let dpi = 144.0f32;
+        let scale = dpi / 96.0;
+        let px_w = (WIDTH * scale).round() as i32;
+        let px_h = (HEIGHT * scale).round() as i32;
+        let props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: dpi,
+            dpiY: dpi,
+            usage: D2D1_RENDER_TARGET_USAGE_NONE,
+            minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+        };
+        let hdc = unsafe { CreateCompatibleDC(null_mut()) };
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: px_w,
+                biHeight: -px_h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut c_void = null_mut();
+        let hbm = unsafe { CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0) };
+        let old = unsafe { SelectObject(hdc, hbm) };
+        let sub = WinRect {
+            left: 0,
+            top: 0,
+            right: px_w,
+            bottom: px_h,
+        };
+
+        for language in ALL_SETTINGS {
+            let settings = Settings {
+                language,
+                ..Settings::default()
+            };
+            let mut window = Window::new(null_mut(), 2, settings).unwrap();
+            window.update_checked = Some(update::now());
+            let dc_target = unsafe { window.factory.CreateDCRenderTarget(&props) }.unwrap();
+            unsafe { dc_target.BindDC(WinHdc(hdc), &sub) }.unwrap();
+            let target: ID2D1RenderTarget = windows::core::Interface::cast(&dc_target).unwrap();
+            let brush = unsafe { target.CreateSolidColorBrush(&white(1.0), None) }.unwrap();
+            let pal = palette(window.dark);
+            let painter = Painter {
+                target: &target,
+                brush: &brush,
+                fonts: &window.fonts,
+            };
+            let mut hits = Vec::new();
+            unsafe {
+                target.BeginDraw();
+                target.Clear(Some(&pal.content));
+            }
+            window.about(&painter, &pal, None, SIDE_W + 14.0, WIDTH - 20.0, &mut hits);
+            unsafe { target.EndDraw(None, None) }.unwrap();
+
+            assert!(hits.iter().any(|(hit, _)| *hit == Hit::OpenAuthor));
+            for (_, area) in &hits {
+                assert!(
+                    area.left >= 0.0
+                        && area.top >= 0.0
+                        && area.right <= WIDTH
+                        && area.bottom <= HEIGHT
+                        && area.right > area.left
+                        && area.bottom > area.top
+                );
+            }
+        }
+
+        unsafe {
+            SelectObject(hdc, old);
+            DeleteObject(hbm);
+            DeleteDC(hdc);
+        }
+    }
+
+    #[test]
+    fn names_today_and_yesterday_across_month_and_year_ends() {
+        let day = |a: SYSTEMTIME, b: SYSTEMTIME| checked_day(&a, &b);
+        assert_eq!(day(date(2026, 12, 6), date(2026, 12, 6)), CheckedDay::Today);
+        assert_eq!(
+            day(date(2026, 12, 5), date(2026, 12, 6)),
+            CheckedDay::Yesterday
+        );
+        assert_eq!(
+            day(date(2026, 11, 30), date(2026, 12, 1)),
+            CheckedDay::Yesterday
+        );
+        assert_eq!(
+            day(date(2024, 2, 29), date(2024, 3, 1)),
+            CheckedDay::Yesterday
+        );
+        assert_eq!(
+            day(date(2026, 12, 31), date(2027, 1, 1)),
+            CheckedDay::Yesterday
+        );
+        assert_eq!(
+            day(date(2026, 12, 4), date(2026, 12, 6)),
+            CheckedDay::Earlier
+        );
+        assert_eq!(
+            day(date(2026, 12, 7), date(2026, 12, 6)),
+            CheckedDay::Earlier
+        );
+        assert_eq!(
+            day_number(&date(2000, 3, 1)) - day_number(&date(2000, 2, 28)),
+            2
+        );
+        assert_eq!(
+            day_number(&date(2100, 3, 1)) - day_number(&date(2100, 2, 28)),
+            1
+        );
+        assert_eq!(
+            day_number(&date(2027, 1, 1)) - day_number(&date(2026, 1, 1)),
+            365
+        );
     }
 }

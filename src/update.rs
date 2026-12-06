@@ -6,13 +6,19 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::Networking::WinHttp::{
     INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_ADDREQ_FLAG_ADD,
-    WINHTTP_ADDREQ_FLAG_REPLACE, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER,
-    WINHTTP_QUERY_STATUS_CODE, WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect,
-    WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders,
-    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetTimeouts,
+    WINHTTP_ADDREQ_FLAG_REPLACE, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_CONTENT_LENGTH,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_FLAG_NUMBER64, WINHTTP_QUERY_STATUS_CODE,
+    WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
+    WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+    WinHttpSendRequest, WinHttpSetTimeouts,
 };
+use windows_sys::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
@@ -22,6 +28,16 @@ pub const RELEASES_URL: &str = "https://github.com/qivarnq3g/gonavo/releases/lat
 const LATEST_API_URL: &str = "https://api.github.com/repos/qivarnq3g/gonavo/releases/latest";
 const MAX_API_BYTES: usize = 512 * 1024;
 const MAX_ASSET_BYTES: usize = 32 * 1024 * 1024;
+const MAX_SUMS_BYTES: usize = 64 * 1024;
+const CHECK_INTERVAL: u64 = 24 * 60 * 60;
+const FIRST_RETRY: u64 = 2 * 60;
+const POLL_INTERVAL: u64 = 10 * 60;
+const START_DELAY: Duration = Duration::from_secs(15);
+const STATUS_FILE: &str = "update.ini";
+const DOWNLOAD_PREFIX: &str = "gonavo-update-";
+
+static STATUS: Mutex<Option<Status>> = Mutex::new(None);
+static INSTALLING: AtomicBool = AtomicBool::new(false);
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,6 +47,7 @@ pub struct Release {
     pub html_url: String,
     pub asset_url: Option<String>,
     pub asset_name: Option<String>,
+    pub checksums_url: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -188,10 +205,33 @@ fn fetch_bytes(url: &str, max_bytes: usize, accept: Option<&str>) -> io::Result<
         return Err(io::Error::other(format!("HTTP {status}")));
     }
 
+    let mut length = 0u64;
+    let mut length_size = std::mem::size_of::<u64>() as u32;
+    let expected = (unsafe {
+        WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER64,
+            null(),
+            (&mut length as *mut u64).cast(),
+            &mut length_size,
+            null_mut(),
+        )
+    } != 0)
+        .then_some(length);
+    if expected.is_some_and(|length| length > max_bytes as u64) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Response exceeds size limit",
+        ));
+    }
+
     let mut body = Vec::new();
     loop {
         let mut available = 0u32;
-        if unsafe { WinHttpQueryDataAvailable(request.0, &mut available) } == 0 || available == 0 {
+        if unsafe { WinHttpQueryDataAvailable(request.0, &mut available) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if available == 0 {
             break;
         }
         let remaining = max_bytes.saturating_sub(body.len());
@@ -213,12 +253,19 @@ fn fetch_bytes(url: &str, max_bytes: usize, accept: Option<&str>) -> io::Result<
                 &mut read,
             )
         } == 0
-            || read == 0
         {
-            body.truncate(start);
-            break;
+            return Err(io::Error::last_os_error());
         }
         body.truncate(start + read as usize);
+        if read == 0 {
+            break;
+        }
+    }
+    if expected.is_some_and(|length| length != body.len() as u64) {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "Download ended early",
+        ));
     }
 
     Ok(body)
@@ -243,7 +290,296 @@ pub fn check() -> io::Result<CheckOutcome> {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Status {
+    pub checked: Option<u64>,
+    pub release: Option<Release>,
+    pub notified: Option<String>,
+}
+
+impl Status {
+    pub fn parse(text: &str, current: &str) -> Self {
+        let mut checked = None;
+        let mut notified = None;
+        let mut tag = None;
+        let mut version = None;
+        let mut html_url = None;
+        let mut asset_url = None;
+        let mut asset_name = None;
+        let mut checksums_url = None;
+        for line in text.lines() {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let value = value.trim();
+            if value.is_empty() {
+                continue;
+            }
+            let trusted = || is_trusted_github_url(value).then(|| value.to_owned());
+            match key.trim() {
+                "checked" => checked = value.parse().ok(),
+                "notified" => notified = Some(value.to_owned()),
+                "tag" => tag = Some(value.to_owned()),
+                "version" => version = Some(value.to_owned()),
+                "html_url" => html_url = trusted(),
+                "asset_url" => asset_url = trusted(),
+                "asset_name" => asset_name = Some(value.to_owned()),
+                "checksums_url" => checksums_url = trusted(),
+                _ => {}
+            }
+        }
+        let release = match (tag, version, html_url) {
+            (Some(tag), Some(version), Some(html_url)) if is_newer(current, &version) => {
+                Some(Release {
+                    tag,
+                    version,
+                    html_url,
+                    asset_url,
+                    asset_name,
+                    checksums_url,
+                })
+            }
+            _ => None,
+        };
+        Self {
+            checked,
+            release,
+            notified,
+        }
+    }
+
+    pub fn render(&self) -> String {
+        let mut fields: Vec<(&str, Option<String>)> =
+            vec![("checked", self.checked.map(|checked| checked.to_string()))];
+        if let Some(release) = &self.release {
+            fields.extend([
+                ("tag", Some(release.tag.clone())),
+                ("version", Some(release.version.clone())),
+                ("html_url", Some(release.html_url.clone())),
+                ("asset_url", release.asset_url.clone()),
+                ("asset_name", release.asset_name.clone()),
+                ("checksums_url", release.checksums_url.clone()),
+            ]);
+        }
+        fields.push(("notified", self.notified.clone()));
+        fields
+            .into_iter()
+            .filter_map(|(key, value)| {
+                value
+                    .filter(|value| {
+                        !value.trim().is_empty() && !value.chars().any(char::is_control)
+                    })
+                    .map(|value| format!("{key}={value}\n"))
+            })
+            .collect()
+    }
+
+    pub fn record(&mut self, outcome: &CheckOutcome, now: u64, seen: bool) {
+        self.checked = Some(now);
+        self.release = match outcome {
+            CheckOutcome::Available(release) => Some(release.clone()),
+            CheckOutcome::UpToDate { .. } => None,
+        };
+        if seen && let Some(release) = &self.release {
+            self.notified = Some(release.version.clone());
+        }
+    }
+
+    pub fn pending_notice(&self) -> Option<&Release> {
+        self.release
+            .as_ref()
+            .filter(|release| self.notified.as_deref() != Some(release.version.as_str()))
+    }
+}
+
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
+}
+
+fn status_path() -> Option<PathBuf> {
+    crate::settings::data_dir().map(|dir| dir.join(STATUS_FILE))
+}
+
+fn load_status() -> Status {
+    status_path()
+        .and_then(|path| fs::read_to_string(path).ok())
+        .map(|text| Status::parse(&text, CURRENT_VERSION))
+        .unwrap_or_default()
+}
+
+fn save_status(status: &Status) -> io::Result<()> {
+    let path = status_path()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Missing data folder"))?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let staging = path.with_extension("ini.tmp");
+    fs::write(&staging, status.render())?;
+    fs::rename(&staging, &path)
+}
+
+fn change_status(change: impl FnOnce(&mut Status)) -> Status {
+    let mut guard = STATUS.lock().unwrap_or_else(PoisonError::into_inner);
+    let status = guard.get_or_insert_with(load_status);
+    change(status);
+    let _ = save_status(status);
+    status.clone()
+}
+
+pub fn status() -> Status {
+    STATUS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get_or_insert_with(load_status)
+        .clone()
+}
+
+pub fn record(outcome: &CheckOutcome, seen: bool) -> Status {
+    let now = now();
+    change_status(|status| status.record(outcome, now, seen))
+}
+
+pub fn mark_notified(version: &str) {
+    change_status(|status| status.notified = Some(version.to_owned()));
+}
+
+pub fn due(checked: Option<u64>, now: u64) -> bool {
+    checked.is_none_or(|checked| checked > now || now - checked >= CHECK_INTERVAL)
+}
+
+fn retry_delay(failures: u32) -> u64 {
+    FIRST_RETRY
+        .saturating_mul(1 << failures.min(5))
+        .min(POLL_INTERVAL * 6)
+}
+
+fn next_wait(now: u64, retry_at: u64) -> u64 {
+    if retry_at > now {
+        (retry_at - now).min(POLL_INTERVAL)
+    } else {
+        POLL_INTERVAL
+    }
+}
+
+fn remove_stale_downloads(temp: &Path, own_suffix: &str) -> usize {
+    let Ok(entries) = fs::read_dir(temp) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with(DOWNLOAD_PREFIX) && !name.ends_with(own_suffix)
+        })
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .filter(|entry| fs::remove_dir_all(entry.path()).is_ok())
+        .count()
+}
+
+pub fn watch(changed: impl Fn() -> bool) {
+    thread::sleep(START_DELAY);
+    remove_stale_downloads(&std::env::temp_dir(), &format!("-{}", std::process::id()));
+    let mut failures = 0u32;
+    let mut retry_at = 0u64;
+    loop {
+        let started = now();
+        if started >= retry_at
+            && crate::settings::Settings::load().update_check
+            && due(status().checked, started)
+        {
+            match check() {
+                Ok(outcome) => {
+                    record(&outcome, false);
+                    failures = 0;
+                    if !changed() {
+                        return;
+                    }
+                }
+                Err(_) => {
+                    retry_at = started + retry_delay(failures);
+                    failures = failures.saturating_add(1);
+                }
+            }
+        }
+        thread::sleep(Duration::from_secs(next_wait(now(), retry_at)));
+    }
+}
+
+pub fn installing() -> bool {
+    INSTALLING.load(Ordering::Acquire)
+}
+
 pub fn install_release(release: &Release) -> io::Result<()> {
+    if INSTALLING.swap(true, Ordering::AcqRel) {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "Update already in progress",
+        ));
+    }
+    let result = install(release);
+    INSTALLING.store(false, Ordering::Release);
+    result
+}
+
+fn sha256_hex(bytes: &[u8]) -> io::Result<String> {
+    let length = u32::try_from(bytes.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "Input too large to hash"))?;
+    let mut digest = [0u8; 32];
+    let status = unsafe {
+        BCryptHash(
+            BCRYPT_SHA256_ALG_HANDLE,
+            null(),
+            0,
+            bytes.as_ptr(),
+            length,
+            digest.as_mut_ptr(),
+            digest.len() as u32,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::other(format!("SHA-256 failed: {status:#x}")));
+    }
+    Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn expected_hash(sums: &str, name: &str) -> Option<String> {
+    sums.lines().find_map(|line| {
+        let mut parts = line.split_whitespace();
+        let hash = parts.next()?;
+        let file = parts.next()?.trim_start_matches('*');
+        (parts.next().is_none()
+            && file.eq_ignore_ascii_case(name)
+            && hash.len() == 64
+            && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| hash.to_ascii_lowercase())
+    })
+}
+
+fn verify(release: &Release, asset_url: &str, bytes: &[u8]) -> io::Result<()> {
+    let Some(sums_url) = release.checksums_url.as_deref() else {
+        return Ok(());
+    };
+    let name = release
+        .asset_name
+        .as_deref()
+        .or_else(|| asset_url.rsplit('/').next())
+        .unwrap_or_default();
+    let sums = fetch_bytes(sums_url, MAX_SUMS_BYTES, None)?;
+    let expected = expected_hash(&String::from_utf8_lossy(&sums), name)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Release checksum not found"))?;
+    if sha256_hex(bytes)? != expected {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Release checksum mismatch",
+        ));
+    }
+    Ok(())
+}
+
+fn install(release: &Release) -> io::Result<()> {
     let Some(asset_url) = release.asset_url.as_deref() else {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -251,13 +587,16 @@ pub fn install_release(release: &Release) -> io::Result<()> {
         ));
     };
     let bytes = fetch_bytes(asset_url, MAX_ASSET_BYTES, None)?;
+    verify(release, asset_url, &bytes)?;
     let safe_ver: String = release
         .version
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-')
         .collect();
-    let root =
-        std::env::temp_dir().join(format!("gonavo-update-{}-{}", safe_ver, std::process::id()));
+    let root = std::env::temp_dir().join(format!(
+        "{DOWNLOAD_PREFIX}{safe_ver}-{}",
+        std::process::id()
+    ));
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root)?;
     let is_setup_exe = release
@@ -267,7 +606,7 @@ pub fn install_release(release: &Release) -> io::Result<()> {
     if is_setup_exe {
         let setup = root.join("Gonavo-Setup.exe");
         fs::write(&setup, &bytes)?;
-        let verb = wide("runas");
+        let verb = wide("open");
         let exe = wide(&setup.to_string_lossy());
         let args = wide("/VERYSILENT /NORESTART /CLOSEAPPLICATIONS");
         let dir = wide(&root.to_string_lossy());
@@ -282,7 +621,7 @@ pub fn install_release(release: &Release) -> io::Result<()> {
             ) as isize
         };
         if launched <= 32 {
-            return Err(io::Error::other("Failed to launch installer with UAC"));
+            return Err(io::Error::other("Failed to launch installer"));
         }
         return Ok(());
     }
@@ -403,6 +742,7 @@ pub fn parse_release_for(body: &str, portable: bool) -> Option<Release> {
         })
         .unwrap_or_else(|| RELEASES_URL.to_owned());
     let mut best_asset: Option<(u8, String, String)> = None;
+    let mut checksums_url = None;
     if let Some(Value::Array(assets)) = fields
         .iter()
         .find_map(|(k, v)| (k == "assets").then_some(v))
@@ -423,6 +763,10 @@ pub fn parse_release_for(body: &str, portable: bool) -> Option<Release> {
             });
             if let (Some(name), Some(url)) = (name, url) {
                 let lower = name.to_ascii_lowercase();
+                if lower == "sha256sums.txt" {
+                    checksums_url = Some(url);
+                    continue;
+                }
                 let rank = if portable {
                     if lower.ends_with(".zip") && lower.contains("portable") {
                         Some(0)
@@ -462,6 +806,7 @@ pub fn parse_release_for(body: &str, portable: bool) -> Option<Release> {
         html_url,
         asset_url,
         asset_name,
+        checksums_url,
     })
 }
 
@@ -652,6 +997,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn removes_old_update_downloads_but_keeps_this_process_and_other_entries() {
+        let temp = std::env::temp_dir().join(format!("gonavo-cleanup-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp);
+        fs::create_dir_all(temp.join("gonavo-update-0.2.11-19268").join("extract")).unwrap();
+        fs::write(
+            temp.join("gonavo-update-0.2.11-19268").join("gonavo.zip"),
+            b"zip",
+        )
+        .unwrap();
+        fs::create_dir_all(temp.join("gonavo-update-0.2.14-1242")).unwrap();
+        fs::create_dir_all(temp.join("gonavo-update-0.2.19-42")).unwrap();
+        fs::create_dir_all(temp.join("other-app")).unwrap();
+        fs::write(temp.join("gonavo-update-notes.txt"), b"file").unwrap();
+        assert_eq!(remove_stale_downloads(&temp, "-42"), 2);
+        assert!(!temp.join("gonavo-update-0.2.11-19268").exists());
+        assert!(!temp.join("gonavo-update-0.2.14-1242").exists());
+        assert!(temp.join("gonavo-update-0.2.19-42").is_dir());
+        assert!(temp.join("other-app").is_dir());
+        assert!(temp.join("gonavo-update-notes.txt").is_file());
+        assert_eq!(remove_stale_downloads(&temp.join("missing"), "-42"), 0);
+        fs::remove_dir_all(&temp).unwrap();
+    }
+
+    #[test]
     fn compares_semantic_versions_correctly() {
         assert!(is_newer("0.1.0", "0.2.0"));
         assert!(is_newer("0.1.0", "v0.1.1"));
@@ -742,5 +1111,171 @@ mod tests {
         let release = parse_release(sample).unwrap();
         assert_eq!(release.html_url, RELEASES_URL);
         assert!(release.asset_url.is_none());
+    }
+
+    fn sample_release(version: &str) -> Release {
+        Release {
+            tag: format!("v{version}"),
+            version: version.to_owned(),
+            html_url: format!("https://github.com/qivarnq3g/gonavo/releases/tag/v{version}"),
+            asset_url: Some(format!(
+                "https://github.com/qivarnq3g/gonavo/releases/download/v{version}/Gonavo-Setup-v{version}-x64.exe"
+            )),
+            asset_name: Some(format!("Gonavo-Setup-v{version}-x64.exe")),
+            checksums_url: Some(format!(
+                "https://github.com/qivarnq3g/gonavo/releases/download/v{version}/SHA256SUMS.txt"
+            )),
+        }
+    }
+
+    #[test]
+    fn parse_release_keeps_the_checksum_file_out_of_asset_choice() {
+        let sample = r#"{
+            "tag_name": "v0.3.0",
+            "html_url": "https://github.com/qivarnq3g/gonavo/releases/tag/v0.3.0",
+            "assets": [
+                {
+                    "name": "SHA256SUMS.txt",
+                    "browser_download_url": "https://github.com/qivarnq3g/gonavo/releases/download/v0.3.0/SHA256SUMS.txt"
+                },
+                {
+                    "name": "Gonavo-Setup-v0.3.0-x64.exe",
+                    "browser_download_url": "https://github.com/qivarnq3g/gonavo/releases/download/v0.3.0/Gonavo-Setup-v0.3.0-x64.exe"
+                }
+            ]
+        }"#;
+        let release = parse_release_for(sample, false).unwrap();
+        assert_eq!(release, sample_release("0.3.0"));
+        let without_sums = r#"{"tag_name": "v0.3.0", "assets": []}"#;
+        assert!(
+            parse_release_for(without_sums, false)
+                .unwrap()
+                .checksums_url
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn status_round_trips_a_newer_release() {
+        let status = Status {
+            checked: Some(1_765_000_000),
+            release: Some(sample_release("0.3.0")),
+            notified: Some("0.3.0".to_owned()),
+        };
+        assert_eq!(Status::parse(&status.render(), "0.2.18"), status);
+        let empty = Status::default();
+        assert_eq!(empty.render(), "");
+        assert_eq!(Status::parse("", "0.2.18"), empty);
+    }
+
+    #[test]
+    fn status_drops_a_release_that_is_not_newer_than_the_running_build() {
+        let status = Status {
+            checked: Some(42),
+            release: Some(sample_release("0.3.0")),
+            notified: None,
+        };
+        let text = status.render();
+        assert_eq!(Status::parse(&text, "0.3.0").release, None);
+        assert_eq!(Status::parse(&text, "0.4.0").release, None);
+        assert_eq!(Status::parse(&text, "0.3.0").checked, Some(42));
+    }
+
+    #[test]
+    fn status_rejects_untrusted_links_and_broken_lines() {
+        let text = "checked=abc\ntag=v0.3.0\nversion=0.3.0\nhtml_url=https://evil.example/r\nasset_url=file:///C:/x.exe\n";
+        let status = Status::parse(text, "0.2.18");
+        assert_eq!(status.checked, None);
+        assert_eq!(status.release, None);
+        let text = "tag=v0.3.0\nversion=0.3.0\nhtml_url=https://github.com/qivarnq3g/gonavo/releases/tag/v0.3.0\nasset_url=https://evil.example/x.exe\n";
+        let release = Status::parse(text, "0.2.18").release.unwrap();
+        assert_eq!(release.asset_url, None);
+        let mut broken = sample_release("0.3.0");
+        broken.asset_name = Some("a\nchecked=1".to_owned());
+        let rendered = Status {
+            checked: None,
+            release: Some(broken),
+            notified: None,
+        }
+        .render();
+        assert!(!rendered.contains("checked="));
+    }
+
+    #[test]
+    fn records_outcomes_and_announces_each_version_once() {
+        let mut status = Status::default();
+        status.record(
+            &CheckOutcome::Available(sample_release("0.3.0")),
+            100,
+            false,
+        );
+        assert_eq!(status.checked, Some(100));
+        assert_eq!(
+            status
+                .pending_notice()
+                .map(|release| release.version.as_str()),
+            Some("0.3.0")
+        );
+        status.notified = Some("0.3.0".to_owned());
+        assert!(status.pending_notice().is_none());
+        status.record(
+            &CheckOutcome::Available(sample_release("0.3.1")),
+            200,
+            false,
+        );
+        assert!(status.pending_notice().is_some());
+        status.record(&CheckOutcome::Available(sample_release("0.3.1")), 300, true);
+        assert!(status.pending_notice().is_none());
+        status.record(
+            &CheckOutcome::UpToDate {
+                latest: "0.3.1".to_owned(),
+            },
+            400,
+            false,
+        );
+        assert_eq!(status.release, None);
+        assert_eq!(status.checked, Some(400));
+    }
+
+    #[test]
+    fn checks_once_a_day_and_after_the_clock_moves_back() {
+        assert!(due(None, 1_000));
+        assert!(!due(Some(1_000), 1_000 + CHECK_INTERVAL - 1));
+        assert!(due(Some(1_000), 1_000 + CHECK_INTERVAL));
+        assert!(due(Some(5_000), 1_000));
+    }
+
+    #[test]
+    fn backs_off_after_failures_without_busy_waiting() {
+        assert_eq!(retry_delay(0), FIRST_RETRY);
+        assert_eq!(retry_delay(1), FIRST_RETRY * 2);
+        assert_eq!(retry_delay(30), 60 * 60);
+        assert_eq!(next_wait(1_000, 0), POLL_INTERVAL);
+        assert_eq!(next_wait(1_000, 1_000), POLL_INTERVAL);
+        assert_eq!(next_wait(1_000, 1_120), 120);
+        assert_eq!(next_wait(1_000, 1_000 + 2 * POLL_INTERVAL), POLL_INTERVAL);
+    }
+
+    #[test]
+    fn hashes_with_sha256_and_reads_checksum_lists() {
+        assert_eq!(
+            sha256_hex(b"abc").unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let hash = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let sums = format!(
+            "{}  Gonavo-Setup-v0.3.0-x64.exe\r\n{hash}  Gonavo-Portable-v0.3.0-x64.zip\r\n",
+            hash.to_ascii_uppercase()
+        );
+        assert_eq!(
+            expected_hash(&sums, "Gonavo-Setup-v0.3.0-x64.exe").as_deref(),
+            Some(hash)
+        );
+        assert_eq!(
+            expected_hash(&format!("{hash} *Gonavo.zip"), "gonavo.zip").as_deref(),
+            Some(hash)
+        );
+        assert_eq!(expected_hash(&sums, "missing.exe"), None);
+        assert_eq!(expected_hash("abc  Gonavo.zip", "Gonavo.zip"), None);
     }
 }
