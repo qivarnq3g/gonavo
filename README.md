@@ -96,7 +96,7 @@ Measurements below are separated strictly by experimental scope so in-process en
 
 ### 1. Paired NTFS Benchmark: Gonavo vs Everything 1.4.1.1032
 
-Controlled head-to-head comparison on the same live 1.04M-item NTFS volume (`D:`), running 3 runs x 300 interleaved paired queries (`n = 900`, 15 queries shuffled per round). Both tools ran concurrently; query timing covers client IPC to result retrieval (no CLI spawn, no UI paint). Everything 1.4.1.1032 ran via its official SDK with size/date indexing disabled; Gonavo enforced per-user NTFS ACL impersonation. Percentiles use nearest-rank `sorted[ceil(p * n) - 1]`.
+Recorded on 2026-12-04 and published with `v0.2.10`; not re-run since. Controlled head-to-head comparison on the same live 1.04M-item NTFS volume (`D:`), running 3 runs x 300 interleaved paired queries (`n = 900`, 15 queries shuffled per round). Both tools ran concurrently; query timing covers client IPC to result retrieval (no CLI spawn, no UI paint). Everything 1.4.1.1032 ran via its official SDK with size/date indexing disabled; Gonavo enforced per-user NTFS ACL impersonation. Percentiles use nearest-rank `sorted[ceil(p * n) - 1]`.
 
 ![Gonavo vs Everything 1.4 Paired Benchmark](assets/bench-everything.svg)
 
@@ -109,23 +109,32 @@ Controlled head-to-head comparison on the same live 1.04M-item NTFS volume (`D:`
 
 ### 2. Core Engine Scaling & Stress (`tests/extreme_bench.rs`)
 
-In-process `Catalog + SearchIndex` benchmarks on synthetic corpora containing realistic system and build noise directories (`WinSxS`, `node_modules`, `.cargo`, `target/.fingerprint`), excluding IPC and ACL checks. Percentiles use nearest-rank `sorted[floor(p * n)]`.
+In-process `Catalog + SearchIndex` benchmarks on synthetic corpora containing realistic system and build noise directories (`WinSxS`, `node_modules`, `.cargo`, `target/.fingerprint`), excluding IPC and ACL checks. Percentiles use nearest-rank `sorted[floor(p * n)]`. Each figure is the median of three release runs.
 
 ![Gonavo Linear Memory Scaling and 1M Query Latency](assets/bench-scale.svg)
 
 | Benchmark | Sample / Workload | Measured Result |
 |---|---|---|
-| **Memory scaling (`100k` to `1.0M` items)** | `100k`, `300k`, `600k`, `1.0M` items | 7.2 MB (68 ms), 21.4 MB (225 ms), 43.3 MB (434 ms), 70.1 MB (759 ms); OLS fit 73.4 B/item (`R^2 = 0.9996`) |
-| **1,000,016-item query distribution** | `n = 300` (20 rounds x 15 patterns) | p50 2.48 ms, p95 9.37 ms, p99 11.11 ms, max 13.58 ms (all < 16.67 ms 60 Hz frame) |
-| **USN incremental update storm** | 20,000 events (8k create, 6k rename, 6k delete) | 18 ms including `SearchIndex::update` |
-| **16-thread parallel read throughput** | `n = 1,600` concurrent queries on 250k items | 177 ms wall time (9,039 QPS); p50 0.84 ms, p95 3.53 ms, p99 8.75 ms |
-| **Binary disk snapshot round-trip** | 250,000 items write + read + count parity | 13.1 MB (~55 B/item); write 45 ms (~291 MB/s), read 67 ms (~196 MB/s) |
-| **Adversarial input fuzzing** | 10,000 randomized inputs x 7 parsers (~70k calls) | 30 ms total, 0 panics, 0 hangs |
-| **Repeated churn leak check** | 50 cycles x 3,000 USN ops (150,000 mutations) | 33 ms total, exact baseline `(50004, 12)` preserved (0 slot leaks) |
+| **Memory scaling (`100k` to `1.0M` items)** | `100k`, `300k`, `600k`, `1.0M` items | 4.5 MB (84 ms), 14.5 MB (316 ms), 29.1 MB (631 ms), 47.3 MB (1,090 ms); OLS fit 49.8 B/item (`R^2 = 0.9995`) |
+| **1,000,016-item query distribution** | `n = 300` (20 rounds x 15 patterns) | p50 1.16 ms, p95 5.53 ms, p99 6.44 ms, max 6.81 ms (all < 16.67 ms 60 Hz frame) |
+| **USN incremental update storm** | 20,000 events (8k create, 6k rename, 6k delete) | 12 ms including `SearchIndex::update` |
+| **16-thread parallel read throughput** | `n = 1,600` concurrent queries on 250k items | 131 ms wall time (12,213 QPS); p50 0.54 ms, p95 3.78 ms, p99 5.38 ms |
+| **Binary disk snapshot round-trip** | 250,000 items write + read + count parity | 13.1 MB (~55 B/item); write 54 ms (~243 MB/s), read 69 ms (~190 MB/s) |
+| **Adversarial input fuzzing** | 10,000 randomized inputs x 7 parsers (~70k calls) | 31 ms total, 0 panics, 0 hangs |
+| **Repeated churn leak check** | 50 cycles x 3,000 USN ops (150,000 mutations) | 44 ms total, exact baseline `(50004, 12)` preserved (0 slot leaks) |
 
 ### 3. Live Windows Service, Real-Time USN & 97% RAM Pressure
 
-End-to-end tests against the installed `Gonavo` Windows service (`v0.2.9`) indexing live `C:` + `D:` drives. Each CLI query timing includes cold `gonavo.exe` process startup, Named Pipe IPC, and per-user NTFS ACL validation.
+`v0.2.18` measurements against the installed `Gonavo` Windows service indexing live `C:` + `D:` drives (1.64M items). Query timings use a persistent Named Pipe client (no process spawn) and include per-user NTFS ACL validation; 24 query patterns are shuffled per round and percentiles use nearest-rank `sorted[ceil(p * n) - 1]`.
+
+| Live Test | Sample / Condition | Measured Result |
+|---|---|---|
+| **Service query latency** | `n = 1,440` (3 runs x 20 rounds x 24 patterns) | 1,440/1,440 ok; p50 5.0 ms, p95 14.9 ms |
+| **Same index build before the scheduling fix** | `n = 1,440`, same day and machine | p50 17.6 ms, p95 55.6 ms; Windows ran the service threads on efficiency cores until the service requested HighQoS |
+| **Service memory after index build** | Idle service after startup | Private 100.5 MiB (`v0.2.17`: 190.6 MiB), Working Set 68.5 MiB |
+| **Static binary sizes** | Release `+crt-static` builds | `gonavo.exe` 2.15 MB, `gonavo-launcher.exe` 2.03 MB |
+
+Earlier end-to-end tests against `v0.2.9`, where each CLI query timing includes cold `gonavo.exe` process startup, Named Pipe IPC, and per-user NTFS ACL validation:
 
 ![Gonavo Live Stress and 97% RAM Pressure Test](assets/bench-stress.svg)
 

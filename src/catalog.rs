@@ -6,6 +6,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 #[derive(Default)]
@@ -54,10 +55,15 @@ struct Entry {
     start: u32,
     length: u16,
     directory: bool,
+    noise: u8,
 }
 
 const FREE: u64 = 0;
 const DELTA_LIMIT: usize = 32_768;
+const MARK: usize = 64;
+const JUMP_BYTES: usize = 2048;
+const PARALLEL_BYTES: usize = 4 << 20;
+const MAX_WORKERS: usize = 4;
 
 pub struct Catalog {
     pub journal_id: u64,
@@ -69,6 +75,53 @@ pub struct Catalog {
     free: Vec<u32>,
     dirty: Vec<u64>,
     changed: Vec<u32>,
+    rows: usize,
+    text: usize,
+    marks: Vec<u32>,
+    settled: bool,
+    stale: bool,
+}
+
+fn reserve_room<T>(items: &mut Vec<T>, additional: usize, steady: bool) {
+    if items.capacity() - items.len() >= additional {
+        return;
+    }
+    if steady {
+        items.reserve_exact(additional.max(items.len() / 16));
+    } else {
+        items.reserve(additional);
+    }
+}
+
+fn prefix_key(folded: &[u8]) -> u64 {
+    let mut bytes = [0u8; 8];
+    let take = folded.len().min(8);
+    bytes[..take].copy_from_slice(&folded[..take]);
+    u64::from_be_bytes(bytes)
+}
+
+fn tier_of(folded: &[u8], needle: &[u8], directory: bool) -> u8 {
+    if needle.is_empty() {
+        return if directory { 2 } else { 1 };
+    }
+    if folded == needle {
+        return 0;
+    }
+    if !directory
+        && let Some(dot) = folded.iter().rposition(|&byte| byte == b'.')
+        && dot > 0
+        && folded.len() - dot - 1 <= 10
+        && &folded[..dot] == needle
+    {
+        return 0;
+    }
+    if let Some(rest) = folded.strip_prefix(needle) {
+        if matches!(rest.first(), Some(b'.' | b' ' | b'-' | b'_')) {
+            return 1;
+        }
+        return 2;
+    }
+    3
 }
 
 pub struct Matches {
@@ -79,10 +132,8 @@ pub struct Matches {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Slot(u32);
 
+#[derive(Default)]
 pub struct SearchIndex {
-    names: Vec<u8>,
-    ends: Vec<u32>,
-    slots: Vec<u32>,
     delta_names: Vec<u8>,
     delta: Vec<(u32, u32, u32)>,
 }
@@ -234,25 +285,6 @@ pub fn components_noise(components: &[Component]) -> u8 {
     level
 }
 
-fn match_tier(folded: &str, needle: &str, directory: bool) -> u8 {
-    if needle.is_empty() {
-        return if directory { 2 } else { 1 };
-    }
-    if folded == needle {
-        return 0;
-    }
-    if !directory && name_stem(folded) == needle {
-        return 0;
-    }
-    if let Some(rest) = folded.strip_prefix(needle) {
-        if rest.starts_with(['.', ' ', '-', '_']) {
-            return 1;
-        }
-        return 2;
-    }
-    3
-}
-
 #[derive(Debug, PartialEq)]
 pub struct Query {
     pub text: String,
@@ -306,6 +338,19 @@ impl Query {
             _ => ".",
         }
     }
+}
+
+fn compare_rows(left: (&[u8], &[u8], &Entry), right: (&[u8], &[u8], &Entry)) -> std::cmp::Ordering {
+    left.0.cmp(right.0).then_with(|| {
+        let names = if left.1.is_ascii() && right.1.is_ascii() {
+            left.1.cmp(right.1)
+        } else {
+            decode(left.1).cmp(&decode(right.1))
+        };
+        names
+            .then(left.2.id.cmp(&right.2.id))
+            .then(left.2.parent.cmp(&right.2.parent))
+    })
 }
 
 fn fold_into(name: &[u8], output: &mut Vec<u8>) {
@@ -397,7 +442,24 @@ impl Catalog {
             free: Vec::new(),
             dirty: Vec::new(),
             changed: Vec::new(),
+            rows: 0,
+            text: 0,
+            marks: Vec::new(),
+            settled: false,
+            stale: true,
         }
+    }
+
+    fn steady(&self) -> bool {
+        self.settled
+    }
+
+    fn push_name(&mut self, encoded: &[u8]) -> u32 {
+        let steady = self.steady();
+        reserve_room(&mut self.names, encoded.len(), steady);
+        let start = self.names.len();
+        self.names.extend_from_slice(encoded);
+        start as u32
     }
 
     fn len(&self) -> usize {
@@ -426,11 +488,29 @@ impl Catalog {
         &self.names[entry.start as usize..entry.start as usize + usize::from(entry.length)]
     }
 
+    fn record_order(&self) -> impl Iterator<Item = usize> + '_ {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(number, &slot)| slot.checked_sub(1).map(|head| (number, head)))
+            .flat_map(move |(number, head)| {
+                std::iter::once(head).chain(
+                    self.extra
+                        .get(&(number as u32))
+                        .into_iter()
+                        .flatten()
+                        .copied(),
+                )
+            })
+            .map(|position| position as usize)
+    }
+
     pub fn content_slots(&self, extensions: &[String], limit: usize) -> Vec<Slot> {
         let mut out = Vec::with_capacity(limit.min(256));
         let mut noise_cache = FastU32Map::default();
         let mut ext_buf = [0u8; 10];
-        for (position, entry) in self.entries.iter().enumerate() {
+        for position in self.record_order() {
+            let entry = &self.entries[position];
             if entry.id == FREE || entry.directory {
                 continue;
             }
@@ -471,11 +551,10 @@ impl Catalog {
     }
 
     fn dir_noise(&self, mut parent: u64, cache: &mut FastU32Map) -> u8 {
-        let mut chain = [(0u32, 0u8); 16];
+        let mut chain = [(0u32, 0u8); 64];
         let mut depth = 0usize;
         let mut inherited = 0u8;
-        let mut buf = [0u8; 32];
-        while depth < chain.len() {
+        for _ in 0..4096 {
             if is_root(parent) {
                 break;
             }
@@ -484,25 +563,20 @@ impl Catalog {
             };
             let key = next as u32;
             if let Some(&cached) = cache.get(&key) {
-                inherited = cached;
+                inherited = inherited.max(cached);
                 break;
             }
             let dir = &self.entries[next];
             if !dir.directory {
                 break;
             }
-            let raw = self.name(dir);
-            let mut own = 0u8;
-            if raw.len() <= buf.len() && raw.is_ascii() {
-                for (dst, &src) in buf.iter_mut().zip(raw.iter()) {
-                    *dst = src.to_ascii_lowercase();
-                }
-                if let Ok(text) = std::str::from_utf8(&buf[..raw.len()]) {
-                    own = segment_noise(text);
-                }
+            let own = self.own_noise(dir);
+            if depth < chain.len() {
+                chain[depth] = (key, own);
+                depth += 1;
+            } else {
+                inherited = inherited.max(own);
             }
-            chain[depth] = (key, own);
-            depth += 1;
             if own == 2 {
                 inherited = 2;
                 break;
@@ -525,7 +599,91 @@ impl Catalog {
         let Some(entry) = self.entries.get(position).filter(|entry| entry.id != FREE) else {
             return leaf;
         };
+        if !self.stale {
+            return leaf.max(entry.noise);
+        }
         leaf.max(self.dir_noise(entry.parent, cache))
+    }
+
+    fn own_noise(&self, entry: &Entry) -> u8 {
+        let raw = self.name(entry);
+        let mut buf = [0u8; 32];
+        if raw.len() > buf.len() || !raw.is_ascii() {
+            return 0;
+        }
+        for (dst, &src) in buf.iter_mut().zip(raw) {
+            *dst = src.to_ascii_lowercase();
+        }
+        std::str::from_utf8(&buf[..raw.len()]).map_or(0, segment_noise)
+    }
+
+    fn inherited(&self, parent: u64) -> u8 {
+        if self.stale || is_root(parent) {
+            return 0;
+        }
+        match self.position(parent) {
+            Some(position) if self.entries[position].directory => {
+                let entry = &self.entries[position];
+                entry.noise.max(self.own_noise(entry))
+            }
+            _ => 0,
+        }
+    }
+
+    fn full_noise(&self, id: u64) -> Option<u8> {
+        if self.stale {
+            return None;
+        }
+        let position = self.position(id)?;
+        let entry = &self.entries[position];
+        entry
+            .directory
+            .then(|| entry.noise.max(self.own_noise(entry)))
+    }
+
+    fn assign_noise(&mut self) {
+        const UNKNOWN: u8 = u8::MAX;
+        const PENDING: u8 = u8::MAX - 1;
+        for entry in &mut self.entries {
+            entry.noise = UNKNOWN;
+        }
+        let mut full = vec![UNKNOWN; self.entries.len()];
+        let mut chain = Vec::new();
+        for position in 0..self.entries.len() {
+            if self.entries[position].id == FREE || self.entries[position].noise != UNKNOWN {
+                continue;
+            }
+            let mut current = position;
+            let mut noise = loop {
+                self.entries[current].noise = PENDING;
+                chain.push(current);
+                let parent = self.entries[current].parent;
+                if is_root(parent) {
+                    break 0;
+                }
+                match self.position(parent) {
+                    Some(next) if self.entries[next].directory => match self.entries[next].noise {
+                        UNKNOWN => current = next,
+                        PENDING => break 0,
+                        noise => {
+                            if full[next] == UNKNOWN {
+                                full[next] = noise.max(self.own_noise(&self.entries[next]));
+                            }
+                            break full[next];
+                        }
+                    },
+                    _ => break 0,
+                }
+            };
+            while let Some(at) = chain.pop() {
+                self.entries[at].noise = noise;
+                if !chain.is_empty() {
+                    noise = noise.max(self.own_noise(&self.entries[at]));
+                    full[at] = noise;
+                }
+            }
+        }
+        self.stale = false;
     }
 
     fn is_dirty(&self, position: usize) -> bool {
@@ -552,6 +710,8 @@ impl Catalog {
                 position as usize
             }
             None => {
+                let steady = self.steady();
+                reserve_room(&mut self.entries, 1, steady);
                 self.entries.push(entry);
                 self.entries.len() - 1
             }
@@ -612,6 +772,9 @@ impl Catalog {
             return;
         };
         if number >= self.slots.len() {
+            let missing = number + 1 - self.slots.len();
+            let steady = self.steady();
+            reserve_room(&mut self.slots, missing, steady);
             self.slots.resize(number + 1, 0);
         }
         let mut encoded = Vec::with_capacity(record.name.len());
@@ -621,28 +784,34 @@ impl Catalog {
             if self.entries[head].id != record.id {
                 self.clear_number(number);
             } else if record.directory || self.entries[head].directory {
-                let start = self.names.len();
-                self.names.extend_from_slice(&encoded);
+                let before = self.full_noise(record.id);
+                let noise = self.inherited(record.parent);
+                let start = self.push_name(&encoded);
                 self.entries[head] = Entry {
                     id: record.id,
                     parent: record.parent,
-                    start: start as u32,
+                    start,
                     length: encoded.len() as u16,
                     directory: record.directory,
+                    noise,
                 };
                 self.mark(head);
+                if before.is_some() && before != self.full_noise(record.id) {
+                    self.stale = true;
+                }
                 return;
             } else if self.has_link(number, record.id, record.parent, &encoded) {
                 return;
             } else {
-                let start = self.names.len();
-                self.names.extend_from_slice(&encoded);
+                let noise = self.inherited(record.parent);
+                let start = self.push_name(&encoded);
                 let position = self.allocate(Entry {
                     id: record.id,
                     parent: record.parent,
-                    start: start as u32,
+                    start,
                     length: encoded.len() as u16,
                     directory: false,
+                    noise,
                 });
                 self.extra
                     .entry(number as u32)
@@ -651,14 +820,15 @@ impl Catalog {
                 return;
             }
         }
-        let start = self.names.len();
-        self.names.extend_from_slice(&encoded);
+        let noise = self.inherited(record.parent);
+        let start = self.push_name(&encoded);
         let position = self.allocate(Entry {
             id: record.id,
             parent: record.parent,
-            start: start as u32,
+            start,
             length: encoded.len() as u16,
             directory: record.directory,
+            noise,
         });
         self.slots[number] = position as u32 + 1;
     }
@@ -670,10 +840,15 @@ impl Catalog {
         let Some(number) = record_number(record.id) else {
             return;
         };
+        let id = record.id;
+        let before = self.full_noise(id);
         if number < self.slots.len() && self.slots[number] != 0 {
             self.clear_number(number);
         }
         self.insert_link(record);
+        if before.is_some() && before != self.full_noise(id) {
+            self.stale = true;
+        }
     }
 
     pub fn replace_links(&mut self, id: u64, records: Vec<Record>) -> bool {
@@ -711,11 +886,15 @@ impl Catalog {
         if current.len() == desired.len() && current.iter().all(|item| desired.contains(item)) {
             return false;
         }
+        let before = self.full_noise(id);
         if number < self.slots.len() && self.slots[number] != 0 {
             self.clear_number(number);
         }
         for record in records {
             self.insert_link(record);
+        }
+        if before.is_some() && before != self.full_noise(id) {
+            self.stale = true;
         }
         true
     }
@@ -800,30 +979,155 @@ impl Catalog {
             })
             .collect();
         drop(state);
-        self.compact(&keep);
+        self.relayout(Some(&keep));
     }
 
-    fn compact(&mut self, keep: &[bool]) {
-        let count = keep.iter().filter(|&&kept| kept).count();
-        let bytes = self
-            .entries
-            .iter()
-            .zip(keep)
-            .filter(|(_, kept)| **kept)
-            .map(|(entry, _)| usize::from(entry.length))
-            .sum();
-        let mut entries = Vec::with_capacity(count);
-        let mut names = Vec::with_capacity(bytes);
-        let mut highest = 0;
-        for (entry, _) in self.entries.iter().zip(keep).filter(|(_, kept)| **kept) {
-            let start = names.len() as u32;
-            names.extend_from_slice(self.name(entry));
-            highest = highest.max(record_number(entry.id).unwrap() + 1);
-            entries.push(Entry { start, ..*entry });
+    fn relayout(&mut self, keep: Option<&[bool]>) {
+        struct Row {
+            prefix: u64,
+            start: u32,
+            position: u32,
         }
-        let mut slots = vec![0; highest];
+        const DIFFERS: u32 = 1 << 31;
+        fn split(folded: &[u8], start: u32, differs: bool, length: u16) -> (&[u8], &[u8]) {
+            let start = start as usize;
+            let end = start + memchr::memchr(0, &folded[start..]).unwrap();
+            let key = &folded[start..end];
+            if differs {
+                (key, &folded[end + 1..end + 1 + usize::from(length)])
+            } else {
+                (key, key)
+            }
+        }
+        self.free = Vec::new();
+        self.dirty = Vec::new();
+        self.changed = Vec::new();
+        let kept = |position: usize| keep.is_none_or(|keep| keep[position]);
+        let mut count = 0usize;
+        let mut size = 0usize;
+        let mut scratch = Vec::new();
+        for (position, entry) in self.entries.iter().enumerate() {
+            if entry.id == FREE || !kept(position) {
+                continue;
+            }
+            count += 1;
+            let original = self.name(entry);
+            size += 1 + if original.is_ascii() {
+                if original.iter().any(u8::is_ascii_uppercase) {
+                    2 * original.len()
+                } else {
+                    original.len()
+                }
+            } else {
+                scratch.clear();
+                fold_into(original, &mut scratch);
+                scratch.len()
+                    + if scratch.as_slice() == original {
+                        0
+                    } else {
+                        original.len()
+                    }
+            };
+        }
+        drop(scratch);
+        let mut folded = Vec::with_capacity(size);
+        let mut rows = Vec::with_capacity(count);
+        let mut text = 0usize;
+        for (position, entry) in self.entries.iter().enumerate() {
+            if entry.id == FREE || !kept(position) {
+                continue;
+            }
+            let start = folded.len();
+            let original = self.name(entry);
+            fold_into(original, &mut folded);
+            let differs = &folded[start..] != original;
+            let prefix = prefix_key(&folded[start..]);
+            folded.push(0);
+            text += folded.len() - start;
+            if differs {
+                folded.extend_from_slice(original);
+            }
+            rows.push(Row {
+                prefix,
+                start: start as u32,
+                position: position as u32 | if differs { DIFFERS } else { 0 },
+            });
+        }
+        debug_assert_eq!(folded.len(), size);
+        self.names = Vec::new();
+        let entries = &self.entries;
+        rows.sort_unstable_by(|left, right| {
+            left.prefix.cmp(&right.prefix).then_with(|| {
+                let left_entry = &entries[(left.position & !DIFFERS) as usize];
+                let right_entry = &entries[(right.position & !DIFFERS) as usize];
+                let (left_key, left_raw) = split(
+                    &folded,
+                    left.start,
+                    left.position & DIFFERS != 0,
+                    left_entry.length,
+                );
+                let (right_key, right_raw) = split(
+                    &folded,
+                    right.start,
+                    right.position & DIFFERS != 0,
+                    right_entry.length,
+                );
+                compare_rows(
+                    (left_key, left_raw, left_entry),
+                    (right_key, right_raw, right_entry),
+                )
+            })
+        });
+        let headroom = (count / 64).max(1024);
+        let mut names = Vec::with_capacity(size + headroom * 16);
+        let mut marks = Vec::with_capacity(count / MARK + 1);
+        for (row, item) in rows.iter().enumerate() {
+            if row % MARK == 0 {
+                marks.push(names.len() as u32);
+            }
+            let start = item.start as usize;
+            let end = start + memchr::memchr(0, &folded[start..]).unwrap();
+            names.extend_from_slice(&folded[start..=end]);
+        }
+        debug_assert_eq!(names.len(), text);
+        let mut scan = 0usize;
+        for item in rows.iter_mut() {
+            let (key, raw) = split(
+                &folded,
+                item.start,
+                item.position & DIFFERS != 0,
+                entries[(item.position & !DIFFERS) as usize].length,
+            );
+            item.start = if item.position & DIFFERS == 0 {
+                scan as u32
+            } else {
+                let offset = names.len() as u32;
+                names.extend_from_slice(raw);
+                offset
+            };
+            scan += key.len() + 1;
+        }
+        drop(folded);
+        let mut sorted = Vec::with_capacity(count + headroom);
+        for item in &rows {
+            sorted.push(Entry {
+                start: item.start,
+                ..entries[(item.position & !DIFFERS) as usize]
+            });
+        }
+        drop(rows);
+        let mut highest = 0;
+        for entry in &sorted {
+            highest = highest.max(record_number(entry.id).unwrap() + 1);
+        }
+        self.names = names;
+        self.entries = sorted;
+        let mut slots = Vec::new();
+        self.slots = Vec::new();
+        slots.reserve_exact(highest + headroom);
+        slots.resize(highest, 0);
         let mut extra: HashMap<u32, Vec<u32>> = HashMap::new();
-        for (position, entry) in entries.iter().enumerate() {
+        for (position, entry) in self.entries.iter().enumerate() {
             let number = record_number(entry.id).unwrap();
             if slots[number] == 0 {
                 slots[number] = position as u32 + 1;
@@ -838,13 +1142,15 @@ impl Catalog {
         for list in extra.values_mut() {
             list.shrink_to_fit();
         }
-        self.entries = entries;
-        self.names = names;
         self.slots = slots;
         self.extra = extra;
-        self.free = Vec::new();
-        self.dirty = Vec::new();
-        self.changed = Vec::new();
+        self.rows = self.entries.len();
+        self.text = text;
+        self.marks = marks;
+        self.settled = true;
+        if self.stale {
+            self.assign_noise();
+        }
     }
 
     pub fn path_components(&self, slot: Slot) -> Option<Vec<Component>> {
@@ -909,6 +1215,7 @@ impl Catalog {
     }
 
     pub fn shrink_to_fit(&mut self) {
+        self.settled = true;
         self.entries.shrink_to_fit();
         self.slots.shrink_to_fit();
         self.extra.shrink_to_fit();
@@ -930,32 +1237,20 @@ impl Catalog {
     }
 
     fn order(&self, left: (&[u8], u32), right: (&[u8], u32)) -> std::cmp::Ordering {
-        left.0.cmp(right.0).then_with(|| {
-            let (left, right) = (
-                &self.entries[left.1 as usize],
-                &self.entries[right.1 as usize],
-            );
-            let left_raw = self.name(left);
-            let right_raw = self.name(right);
-            let name_cmp = if left_raw.is_ascii() && right_raw.is_ascii() {
-                left_raw.cmp(right_raw)
-            } else {
-                decode(left_raw).cmp(&decode(right_raw))
-            };
-            name_cmp
-                .then(left.id.cmp(&right.id))
-                .then(left.parent.cmp(&right.parent))
-        })
+        let (left_entry, right_entry) = (
+            &self.entries[left.1 as usize],
+            &self.entries[right.1 as usize],
+        );
+        compare_rows(
+            (left.0, self.name(left_entry), left_entry),
+            (right.0, self.name(right_entry), right_entry),
+        )
     }
 
     fn folded(&self, positions: impl Iterator<Item = u32>) -> (Vec<u8>, Vec<(u32, u32, u32)>) {
-        let hint = positions.size_hint().0;
-        let mut folded = Vec::with_capacity(if hint == self.entries.len() {
-            self.names.len()
-        } else {
-            hint.saturating_mul(24)
-        });
-        let mut rows = Vec::with_capacity(hint.min(self.entries.len()));
+        let hint = positions.size_hint().0.min(self.entries.len());
+        let mut folded = Vec::with_capacity(hint.saturating_mul(24));
+        let mut rows = Vec::with_capacity(hint);
         for position in positions {
             let entry = &self.entries[position as usize];
             if entry.id == FREE {
@@ -973,31 +1268,92 @@ impl Catalog {
     }
 
     pub fn search_index(&mut self) -> SearchIndex {
-        self.dirty = Vec::new();
-        self.changed = Vec::new();
-        self.shrink_to_fit();
-        let (folded, rows) = self.folded(0..self.entries.len() as u32);
-        let mut names = Vec::with_capacity(folded.len() + rows.len());
-        let mut ends = Vec::with_capacity(rows.len());
-        let mut slots = Vec::with_capacity(rows.len());
-        for &(position, start, end) in &rows {
-            names.extend_from_slice(&folded[start as usize..end as usize]);
-            ends.push(names.len() as u32);
-            names.push(0);
-            slots.push(position);
+        if !self.changed.is_empty() || !self.free.is_empty() || self.rows != self.entries.len() {
+            self.relayout(None);
         }
-        drop(rows);
-        drop(folded);
-        names.shrink_to_fit();
-        ends.shrink_to_fit();
-        slots.shrink_to_fit();
-        SearchIndex {
-            names,
-            ends,
-            slots,
-            delta_names: Vec::new(),
-            delta: Vec::new(),
+        SearchIndex::default()
+    }
+
+    fn text(&self) -> &[u8] {
+        &self.names[..self.text]
+    }
+
+    fn row_end(&self, start: usize) -> usize {
+        start + memchr::memchr(0, &self.names[start..self.text]).unwrap_or(self.text - start)
+    }
+
+    fn locate(&self, at: usize, mut row: usize, mut start: usize) -> (usize, usize) {
+        if at - start > JUMP_BYTES {
+            let mark = self.marks.partition_point(|&offset| offset as usize <= at) - 1;
+            if self.marks[mark] as usize > start {
+                row = mark * MARK;
+                start = self.marks[mark] as usize;
+            }
         }
+        let gap = &self.names[start..at];
+        let count = gap.iter().filter(|&&byte| byte == 0).count();
+        if count > 0 {
+            row += count;
+            start += memchr::memrchr(0, gap).unwrap() + 1;
+        }
+        (row, start)
+    }
+
+    fn first_row_at_least(&self, pattern: &[u8]) -> (usize, usize) {
+        let text = self.text();
+        let mark = self.marks.partition_point(|&offset| {
+            let start = offset as usize;
+            &text[start..self.row_end(start)] < pattern
+        });
+        let (mut row, mut start) = match mark.checked_sub(1) {
+            Some(previous) => (previous * MARK, self.marks[previous] as usize),
+            None => (0, 0),
+        };
+        while row < self.rows {
+            let end = self.row_end(start);
+            if &text[start..end] >= pattern {
+                break;
+            }
+            row += 1;
+            start = end + 1;
+        }
+        (row, start)
+    }
+
+    fn segments(&self, ranges: &[(usize, usize, usize)], solo: bool) -> Vec<(usize, usize, usize)> {
+        let bytes: usize = ranges.iter().map(|&(from, _, to)| to - from).sum();
+        let workers = if !solo || bytes < PARALLEL_BYTES {
+            1
+        } else {
+            std::thread::available_parallelism()
+                .map_or(1, |count| count.get())
+                .clamp(1, MAX_WORKERS)
+        };
+        let share = bytes.div_ceil(workers).max(1);
+        let mut out = Vec::new();
+        for &(from, row, to) in ranges {
+            let (mut start, mut first) = (from, row);
+            while to - start > share + share / 4 {
+                let target = start + share;
+                let mark = self
+                    .marks
+                    .partition_point(|&offset| (offset as usize) < target);
+                let Some(&offset) = self.marks.get(mark) else {
+                    break;
+                };
+                let offset = offset as usize;
+                if offset <= start || offset >= to {
+                    break;
+                }
+                out.push((start, first, offset));
+                start = offset;
+                first = mark * MARK;
+            }
+            if start < to {
+                out.push((start, first, to));
+            }
+        }
+        out
     }
 
     pub fn read(file: std::fs::File) -> io::Result<Self> {
@@ -1080,12 +1436,245 @@ impl Catalog {
     }
 }
 
+static ACTIVE_SCANS: AtomicUsize = AtomicUsize::new(0);
+
+struct Solo(bool);
+
+impl Solo {
+    fn enter() -> Self {
+        Self(ACTIVE_SCANS.fetch_add(1, Ordering::Relaxed) == 0)
+    }
+}
+
+impl Drop for Solo {
+    fn drop(&mut self) {
+        ACTIVE_SCANS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+type RankKey = (u8, u8, u16, u32);
+type FuzzyKey = (Reverse<i32>, u32);
+type Segment = (usize, usize, usize);
+
+struct Ranker<'a> {
+    catalog: &'a Catalog,
+    query: &'a Query,
+    needle: &'a [u8],
+    limit: usize,
+    heap: BinaryHeap<RankKey>,
+    cache: FastU32Map,
+}
+
+impl<'a> Ranker<'a> {
+    fn new(catalog: &'a Catalog, query: &'a Query, limit: usize) -> Self {
+        Self {
+            catalog,
+            query,
+            needle: query.text.as_bytes(),
+            limit,
+            heap: BinaryHeap::with_capacity(limit + 1),
+            cache: FastU32Map::default(),
+        }
+    }
+
+    fn consider(&mut self, name: &[u8], slot: u32) {
+        if !self.query.accepts(name) {
+            return;
+        }
+        let catalog = self.catalog;
+        let entry = &catalog.entries[slot as usize];
+        if entry.id == FREE {
+            return;
+        }
+        let tier = tier_of(name, self.needle, entry.directory);
+        let len = name.len().min(usize::from(u16::MAX)) as u16;
+        let floor = if catalog.stale { 0 } else { entry.noise };
+        let worst = (self.heap.len() == self.limit)
+            .then(|| self.heap.peek().copied())
+            .flatten();
+        if worst.is_some_and(|worst| (floor, tier, len, slot) > worst) {
+            return;
+        }
+        let Ok(folded) = std::str::from_utf8(name) else {
+            return;
+        };
+        let leaf = file_noise(folded).max(segment_noise(folded));
+        let noise = if leaf == 2 || !catalog.stale {
+            leaf.max(floor)
+        } else {
+            if worst.is_some_and(|worst| (leaf, tier, len, slot) > worst) {
+                return;
+            }
+            leaf.max(catalog.dir_noise(entry.parent, &mut self.cache))
+        };
+        self.offer((noise, tier, len, slot));
+    }
+
+    fn offer(&mut self, key: RankKey) {
+        if self.heap.len() < self.limit {
+            self.heap.push(key);
+        } else if let Some(&worst) = self.heap.peek()
+            && key < worst
+        {
+            self.heap.pop();
+            self.heap.push(key);
+        }
+    }
+
+    fn settled(&self) -> bool {
+        self.heap.len() == self.limit
+            && self
+                .heap
+                .peek()
+                .is_some_and(|&(noise, tier, _, _)| noise == 0 && tier < 3)
+    }
+
+    fn scan(&mut self, finder: &Finder<'_>, (from, first, to): Segment) {
+        let catalog = self.catalog;
+        let names = &catalog.names;
+        let (mut position, mut row, mut start) = (from, first, from);
+        while position < to {
+            let Some(offset) = finder.find(&names[position..to]) else {
+                break;
+            };
+            let found = position + offset;
+            (row, start) = catalog.locate(found, row, start);
+            let end = catalog.row_end(found);
+            if !catalog.is_dirty(row) {
+                self.consider(&names[start..end], row as u32);
+            }
+            row += 1;
+            start = end + 1;
+            position = start;
+        }
+    }
+
+    fn finish(self) -> Vec<Slot> {
+        let catalog = self.catalog;
+        let mut ranked = self.heap.into_vec();
+        ranked.sort_unstable_by(|a, b| {
+            (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)).then_with(|| {
+                let left = &catalog.entries[a.3 as usize];
+                let right = &catalog.entries[b.3 as usize];
+                catalog
+                    .name(left)
+                    .cmp(catalog.name(right))
+                    .then(left.id.cmp(&right.id))
+            })
+        });
+        ranked
+            .into_iter()
+            .map(|(_, _, _, slot)| Slot(slot))
+            .collect()
+    }
+}
+
+struct Fuzzer<'a> {
+    catalog: &'a Catalog,
+    query: &'a Query,
+    token: &'a [u8],
+    limit: usize,
+    heap: BinaryHeap<FuzzyKey>,
+    cache: FastU32Map,
+}
+
+impl<'a> Fuzzer<'a> {
+    fn new(catalog: &'a Catalog, query: &'a Query, token: &'a [u8], limit: usize) -> Self {
+        Self {
+            catalog,
+            query,
+            token,
+            limit,
+            heap: BinaryHeap::with_capacity(limit + 1),
+            cache: FastU32Map::default(),
+        }
+    }
+
+    fn push(&mut self, name: &[u8], slot: u32, first: Option<usize>) {
+        if !self.query.accepts(name) {
+            return;
+        }
+        let matched = match first {
+            Some(position) => crate::fuzzy::is_subsequence(&self.token[1..], &name[position + 1..]),
+            None => crate::fuzzy::is_subsequence(self.token, name),
+        };
+        if !matched {
+            return;
+        }
+        let Some(raw) = crate::fuzzy::score_subsequence(self.token, name) else {
+            return;
+        };
+        if self.heap.len() == self.limit
+            && let Some(&worst) = self.heap.peek()
+            && (Reverse(raw), slot) > worst
+        {
+            return;
+        }
+        let noise = std::str::from_utf8(name).map_or(0, |folded| {
+            self.catalog
+                .quick_noise(slot as usize, folded, &mut self.cache)
+        });
+        self.offer((Reverse(raw - i32::from(noise) * 45), slot));
+    }
+
+    fn offer(&mut self, key: FuzzyKey) {
+        if self.heap.len() < self.limit {
+            self.heap.push(key);
+        } else if let Some(&worst) = self.heap.peek()
+            && key < worst
+        {
+            self.heap.pop();
+            self.heap.push(key);
+        }
+    }
+
+    fn scan(&mut self, (from, first, to): Segment) {
+        let catalog = self.catalog;
+        let names = &catalog.names;
+        let lead = self.token[0];
+        let (mut position, mut row, mut start) = (from, first, from);
+        while position < to {
+            let Some(offset) = memchr::memchr(lead, &names[position..to]) else {
+                break;
+            };
+            let found = position + offset;
+            (row, start) = catalog.locate(found, row, start);
+            let end = catalog.row_end(found);
+            if !catalog.is_dirty(row) {
+                self.push(&names[start..end], row as u32, Some(found - start));
+            }
+            row += 1;
+            start = end + 1;
+            position = start;
+        }
+    }
+
+    fn finish(self) -> Vec<Slot> {
+        let catalog = self.catalog;
+        let mut ranked = self.heap.into_vec();
+        ranked.sort_unstable_by(|a, b| {
+            a.0.cmp(&b.0).then_with(|| {
+                let left = &catalog.entries[a.1 as usize];
+                let right = &catalog.entries[b.1 as usize];
+                catalog
+                    .name(left)
+                    .cmp(catalog.name(right))
+                    .then(left.id.cmp(&right.id))
+            })
+        });
+        ranked.into_iter().map(|(_, slot)| Slot(slot)).collect()
+    }
+}
+
 impl SearchIndex {
     pub fn update(&mut self, catalog: &mut Catalog) {
-        if catalog.changed.len() > DELTA_LIMIT.max(self.slots.len() / 32) {
+        if catalog.changed.len() > DELTA_LIMIT.max(catalog.rows / 32) {
             catalog.remove_unreachable();
             *self = catalog.search_index();
         } else {
+            if catalog.stale {
+                catalog.assign_noise();
+            }
             (self.delta_names, self.delta) = catalog.folded(catalog.changed.iter().copied());
         }
     }
@@ -1106,10 +1695,11 @@ impl SearchIndex {
             .filter(|(name, _)| !blocked && finder.find(name).is_some() && query.accepts(name))
             .collect();
         let main = Scan {
-            index: self,
+            catalog,
             finder,
-            position: if blocked { self.names.len() } else { 0 },
+            position: if blocked { catalog.text } else { 0 },
             row: 0,
+            start: 0,
         }
         .filter(move |&(name, slot)| query.accepts(name) && !catalog.is_dirty(slot as usize));
         Merge {
@@ -1143,126 +1733,71 @@ impl SearchIndex {
             return Vec::new();
         }
         let parsed = Query::parse(query);
-        let pattern = parsed.pattern().to_owned();
-        if pattern.as_bytes().contains(&0) {
+        let pattern = parsed.pattern().as_bytes().to_vec();
+        if pattern.contains(&0) {
             return Vec::new();
         }
-        let finder = Finder::new(pattern.as_bytes()).into_owned();
-        let needle = parsed.text.as_str();
-        let mut heap: BinaryHeap<(u8, u8, u16, u32)> = BinaryHeap::with_capacity(limit + 1);
-        let mut dir_cache = FastU32Map::default();
-        let mut consider = |name_bytes: &[u8], slot: u32| {
-            if !parsed.accepts(name_bytes) {
-                return;
-            }
-            let Ok(folded) = std::str::from_utf8(name_bytes) else {
-                return;
-            };
-            let entry = &catalog.entries[slot as usize];
-            if entry.id == FREE {
-                return;
-            }
-            let tier = match_tier(folded, needle, entry.directory);
-            let len = name_bytes.len().min(usize::from(u16::MAX)) as u16;
-            if heap.len() == limit
-                && let Some(&(worst_noise, worst_tier, worst_len, _)) = heap.peek()
-            {
-                if worst_noise == 0 && (tier, len) >= (worst_tier, worst_len) {
-                    return;
-                }
-                let leaf_noise = file_noise(folded).max(segment_noise(folded));
-                if (leaf_noise, tier, len) >= (worst_noise, worst_tier, worst_len) {
-                    return;
-                }
-            }
-            let noise = catalog.quick_noise(slot as usize, folded, &mut dir_cache);
-            let key = (noise, tier, len, slot);
-            if heap.len() < limit {
-                heap.push(key);
-            } else if let Some(&worst) = heap.peek()
-                && key < worst
-            {
-                heap.pop();
-                heap.push(key);
-            }
-        };
-
-        if pattern.len() == 1 && parsed.extensions.is_empty() {
-            let lead = pattern.as_bytes()[0];
-            let start_row = self.first_row_ge(lead);
-            for row in start_row..self.ends.len() {
-                let start = if row == 0 {
-                    0
-                } else {
-                    self.ends[row - 1] as usize + 1
-                };
-                let end = self.ends[row] as usize;
-                let name_bytes = &self.names[start..end];
-                if name_bytes.first().copied() != Some(lead) {
+        let single = pattern.len() == 1 && parsed.extensions.is_empty();
+        let mut ranker = Ranker::new(catalog, &parsed, limit);
+        let mut ranges = vec![(0, 0, catalog.text)];
+        if single || !parsed.text.is_empty() {
+            let text = catalog.text();
+            let (low, low_start) = catalog.first_row_at_least(&pattern);
+            let (mut row, mut start) = (low, low_start);
+            while row < catalog.rows {
+                let end = catalog.row_end(start);
+                let name = &text[start..end];
+                if !name.starts_with(&pattern) {
                     break;
                 }
-                let slot = self.slots[row];
-                if !catalog.is_dirty(slot as usize) {
-                    consider(name_bytes, slot);
+                if !catalog.is_dirty(row) {
+                    ranker.consider(name, row as u32);
                 }
+                row += 1;
+                start = end + 1;
             }
-        } else {
-            let mut scan = Scan {
-                index: self,
-                finder,
-                position: 0,
-                row: 0,
-            };
-            for (name_bytes, slot) in &mut scan {
-                if !catalog.is_dirty(slot as usize) {
-                    consider(name_bytes, slot);
-                }
-            }
+            ranges = vec![(0, 0, low_start), (start, row, catalog.text)];
         }
-        let delta_finder = Finder::new(pattern.as_bytes());
+        let finder = Finder::new(&pattern);
         for &(slot, start, end) in &self.delta {
-            let name_bytes = &self.delta_names[start as usize..end as usize];
-            if delta_finder.find(name_bytes).is_some() {
-                consider(name_bytes, slot);
+            let name = &self.delta_names[start as usize..end as usize];
+            if finder.find(name).is_some() {
+                ranker.consider(name, slot);
             }
         }
-
-        let mut ranked: Vec<_> = heap.into_vec();
-        ranked.sort_unstable_by(|a, b| {
-            (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)).then_with(|| {
-                let left = &catalog.entries[a.3 as usize];
-                let right = &catalog.entries[b.3 as usize];
-                catalog
-                    .name(left)
-                    .cmp(catalog.name(right))
-                    .then(left.id.cmp(&right.id))
-            })
+        if single || ranker.settled() {
+            return ranker.finish();
+        }
+        let solo = Solo::enter();
+        let segments = catalog.segments(&ranges, solo.0);
+        if segments.len() <= 1 {
+            for &segment in &segments {
+                ranker.scan(&finder, segment);
+            }
+            return ranker.finish();
+        }
+        let (finder, parsed) = (&finder, &parsed);
+        let found: Vec<Vec<RankKey>> = std::thread::scope(|scope| {
+            let workers: Vec<_> = segments[1..]
+                .iter()
+                .map(|&segment| {
+                    scope.spawn(move || {
+                        let mut local = Ranker::new(catalog, parsed, limit);
+                        local.scan(finder, segment);
+                        local.heap.into_vec()
+                    })
+                })
+                .collect();
+            ranker.scan(finder, segments[0]);
+            workers
+                .into_iter()
+                .map(|worker| worker.join().unwrap_or_default())
+                .collect()
         });
-        ranked
-            .into_iter()
-            .map(|(_, _, _, slot)| Slot(slot))
-            .collect()
-    }
-
-    fn first_row_ge(&self, lead: u8) -> usize {
-        let mut lo = 0usize;
-        let mut hi = self.ends.len();
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let start = if mid == 0 {
-                0
-            } else {
-                self.ends[mid - 1] as usize + 1
-            };
-            let end = self.ends[mid] as usize;
-            let first = self.names[start..end].first().copied().unwrap_or(0);
-            if first < lead {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
+        for key in found.into_iter().flatten() {
+            ranker.offer(key);
         }
-        lo
+        ranker.finish()
     }
 
     pub fn fuzzy_ids(&self, catalog: &Catalog, query: &str, limit: usize) -> Vec<Slot> {
@@ -1277,131 +1812,67 @@ impl SearchIndex {
             return Vec::new();
         }
         let token = tokens[0];
-        let first = token[0];
-        let rest = &token[1..];
-        let mut best: BinaryHeap<Reverse<(i32, u32)>> = BinaryHeap::with_capacity(limit + 1);
-        let mut dir_cache = FastU32Map::default();
-        let mut push = |name: &[u8], slot: u32, first_pos: Option<usize>| {
-            if !query.accepts(name) {
-                return;
+        let mut fuzzer = Fuzzer::new(catalog, &query, token, limit);
+        let solo = Solo::enter();
+        let segments = catalog.segments(&[(0, 0, catalog.text)], solo.0);
+        if segments.len() <= 1 {
+            for &segment in &segments {
+                fuzzer.scan(segment);
             }
-            let matched = match first_pos {
-                Some(pos) => crate::fuzzy::is_subsequence(rest, &name[pos + 1..]),
-                None => crate::fuzzy::is_subsequence(token, name),
-            };
-            if !matched {
-                return;
-            }
-            let Some(raw_score) = crate::fuzzy::score_subsequence(token, name) else {
-                return;
-            };
-            if best.len() == limit
-                && let Some(&Reverse((min_score, _))) = best.peek()
-                && raw_score <= min_score
-            {
-                return;
-            }
-            let noise = std::str::from_utf8(name).map_or(0, |folded| {
-                catalog.quick_noise(slot as usize, folded, &mut dir_cache)
+        } else {
+            let query = &query;
+            let found: Vec<Vec<FuzzyKey>> = std::thread::scope(|scope| {
+                let workers: Vec<_> = segments[1..]
+                    .iter()
+                    .map(|&segment| {
+                        scope.spawn(move || {
+                            let mut local = Fuzzer::new(catalog, query, token, limit);
+                            local.scan(segment);
+                            local.heap.into_vec()
+                        })
+                    })
+                    .collect();
+                fuzzer.scan(segments[0]);
+                workers
+                    .into_iter()
+                    .map(|worker| worker.join().unwrap_or_default())
+                    .collect()
             });
-            let score = raw_score - i32::from(noise) * 45;
-            if best.len() < limit {
-                best.push(Reverse((score, slot)));
-            } else if let Some(&Reverse((min_score, _))) = best.peek()
-                && score > min_score
-            {
-                best.pop();
-                best.push(Reverse((score, slot)));
+            for key in found.into_iter().flatten() {
+                fuzzer.offer(key);
             }
-        };
-
-        let names = &self.names;
-        let ends = &self.ends;
-        let mut position = 0usize;
-        let mut row = 0usize;
-        while position < names.len() {
-            let Some(offset) = memchr::memchr(first, &names[position..]) else {
-                break;
-            };
-            let found = position + offset;
-            let mut step = 0;
-            while ends[row] as usize <= found {
-                row += 1;
-                step += 1;
-                if step == 8 {
-                    row += ends[row..].partition_point(|&end| end as usize <= found);
-                    break;
-                }
-            }
-            let start = if row == 0 {
-                0
-            } else {
-                ends[row - 1] as usize + 1
-            };
-            let end = ends[row] as usize;
-            let slot = self.slots[row];
-            if !catalog.is_dirty(slot as usize) {
-                push(&names[start..end], slot, Some(found - start));
-            }
-            row += 1;
-            position = end + 1;
         }
-
         for &(slot, start, end) in &self.delta {
-            push(&self.delta_names[start as usize..end as usize], slot, None);
+            fuzzer.push(&self.delta_names[start as usize..end as usize], slot, None);
         }
-
-        let mut ranked: Vec<(i32, u32)> = best.into_iter().map(|Reverse(pair)| pair).collect();
-        ranked.sort_unstable_by(|a, b| {
-            b.0.cmp(&a.0).then_with(|| {
-                let left = &catalog.entries[a.1 as usize];
-                let right = &catalog.entries[b.1 as usize];
-                catalog
-                    .name(left)
-                    .cmp(catalog.name(right))
-                    .then(left.id.cmp(&right.id))
-            })
-        });
-        ranked.into_iter().map(|(_, slot)| Slot(slot)).collect()
+        fuzzer.finish()
     }
 }
 
 struct Scan<'a> {
-    index: &'a SearchIndex,
+    catalog: &'a Catalog,
     finder: Finder<'static>,
     position: usize,
     row: usize,
+    start: usize,
 }
 
 impl<'a> Iterator for Scan<'a> {
     type Item = (&'a [u8], u32);
 
     fn next(&mut self) -> Option<Self::Item> {
-        let names = &self.index.names;
-        let ends = &self.index.ends;
-        if self.position >= names.len() {
+        let catalog: &'a Catalog = self.catalog;
+        let names = &catalog.names;
+        if self.position >= catalog.text {
             return None;
         }
-        let found = self.position + self.finder.find(&names[self.position..])?;
-        let mut row = self.row;
-        let mut step = 0;
-        while ends[row] as usize <= found {
-            row += 1;
-            step += 1;
-            if step == 8 {
-                row += ends[row..].partition_point(|&end| end as usize <= found);
-                break;
-            }
-        }
-        let start = if row == 0 {
-            0
-        } else {
-            ends[row - 1] as usize + 1
-        };
-        let end = ends[row] as usize;
+        let found = self.position + self.finder.find(&names[self.position..catalog.text])?;
+        let (row, start) = catalog.locate(found, self.row, self.start);
+        let end = catalog.row_end(found);
         self.row = row + 1;
+        self.start = end + 1;
         self.position = end + 1;
-        Some((&names[start..end], self.index.slots[row]))
+        Some((&names[start..end], row as u32))
     }
 }
 
@@ -1764,5 +2235,71 @@ mod tests {
             .collect();
         assert_eq!(single, [PathBuf::from(r"D:\alpha.txt")]);
         assert!(index.fuzzy_ids(&catalog, "bao cao", 5).is_empty());
+    }
+
+    #[test]
+    fn stored_noise_follows_directory_renames_moves_and_new_files() {
+        fn ranked(catalog: &Catalog, index: &SearchIndex) -> Vec<PathBuf> {
+            index
+                .ranked_ids(catalog, "notes", 5)
+                .into_iter()
+                .filter_map(|slot| catalog.path("D:\\", slot))
+                .collect()
+        }
+        let mut catalog = Catalog::new(1, 0);
+        catalog.insert(record(20, 5, true, "projects", 0));
+        catalog.insert(record(21, 5, true, "temp", 0));
+        catalog.insert(record(22, 20, true, "draft", 0));
+        catalog.insert(record(23, 22, false, "notes.txt", 0));
+        catalog.insert(record(24, 21, false, "notes.md", 0));
+        let mut index = catalog.search_index();
+        assert_eq!(
+            ranked(&catalog, &index),
+            [
+                PathBuf::from(r"D:\projects\draft\notes.txt"),
+                PathBuf::from(r"D:\temp\notes.md"),
+            ]
+        );
+        assert!(catalog.apply(record(20, 5, true, "tmp", RENAME_NEW_NAME)));
+        index.update(&mut catalog);
+        assert_eq!(
+            ranked(&catalog, &index),
+            [
+                PathBuf::from(r"D:\temp\notes.md"),
+                PathBuf::from(r"D:\tmp\draft\notes.txt"),
+            ]
+        );
+        assert!(catalog.apply(record(22, 5, true, "draft", RENAME_NEW_NAME)));
+        assert!(catalog.apply(record(25, 20, false, "notes", FILE_CREATE)));
+        index.update(&mut catalog);
+        assert_eq!(
+            ranked(&catalog, &index),
+            [
+                PathBuf::from(r"D:\draft\notes.txt"),
+                PathBuf::from(r"D:\tmp\notes"),
+                PathBuf::from(r"D:\temp\notes.md"),
+            ]
+        );
+    }
+
+    #[test]
+    fn shrunk_catalog_grows_in_small_steps() {
+        let mut catalog = Catalog::new(1, 0);
+        for index in 0..4096u64 {
+            catalog.insert(record(
+                20 + index,
+                5,
+                false,
+                &format!("file {index}.txt"),
+                0,
+            ));
+        }
+        catalog.shrink_to_fit();
+        catalog.insert(record(9000, 5, false, "late.txt", FILE_CREATE));
+        assert!(catalog.entries.capacity() < catalog.entries.len() * 5 / 4);
+        assert!(catalog.names.capacity() < catalog.names.len() * 5 / 4);
+        let index = catalog.search_index();
+        assert!(catalog.entries.capacity() <= catalog.entries.len() + 1024);
+        assert_eq!(index.ranked_ids(&catalog, "late", 5).len(), 1);
     }
 }

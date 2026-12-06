@@ -1,13 +1,13 @@
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io;
 use std::mem::size_of;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
-use std::thread;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
-    ERROR_PIPE_NOT_CONNECTED, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
+    ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_NO_DATA,
+    ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED,
+    HANDLE, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SE_KERNEL_OBJECT,
@@ -18,15 +18,18 @@ use windows_sys::Win32::Security::{
     TokenElevation, TokenImpersonationLevel, TokenSessionId, WinBuiltinAdministratorsSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_GENERIC_READ, FILE_WRITE_DATA, OPEN_EXISTING,
-    PIPE_ACCESS_DUPLEX, SECURITY_EFFECTIVE_ONLY, SECURITY_IMPERSONATION, SECURITY_SQOS_PRESENT,
+    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ,
+    FILE_WRITE_DATA, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, SECURITY_EFFECTIVE_ONLY,
+    SECURITY_IMPERSONATION, SECURITY_SQOS_PRESENT, WriteFile,
 };
+use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientSessionId,
-    ImpersonateNamedPipeClient, PIPE_REJECT_REMOTE_CLIENTS, PeekNamedPipe, WaitNamedPipeW,
+    ImpersonateNamedPipeClient, PIPE_REJECT_REMOTE_CLIENTS, WaitNamedPipeW,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken,
+    CreateEventW, GetCurrentProcess, GetCurrentThread, INFINITE, OpenProcessToken, OpenThreadToken,
+    WaitForSingleObject,
 };
 
 pub const REQUEST_LIMIT: usize = 4096;
@@ -59,7 +62,105 @@ impl Drop for Impersonation {
     }
 }
 
-pub struct Server(File);
+pub struct Pipe {
+    handle: OwnedHandle,
+    event: OwnedHandle,
+}
+
+pub struct Server(Pipe);
+
+impl Pipe {
+    fn new(handle: HANDLE) -> io::Result<Self> {
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+        let event = unsafe { CreateEventW(null(), 1, 0, null()) };
+        if event.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            handle,
+            event: unsafe { OwnedHandle::from_raw_handle(event) },
+        })
+    }
+
+    fn raw(&self) -> HANDLE {
+        self.handle.as_raw_handle()
+    }
+
+    fn overlapped(&self) -> OVERLAPPED {
+        OVERLAPPED {
+            hEvent: self.event.as_raw_handle(),
+            ..Default::default()
+        }
+    }
+
+    fn finish(
+        &self,
+        overlapped: &mut OVERLAPPED,
+        started: i32,
+        deadline: Option<Instant>,
+    ) -> io::Result<usize> {
+        let mut moved = 0;
+        if started == 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
+                return Err(error);
+            }
+            let wait = deadline.map_or(INFINITE, |deadline| {
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .min(u128::from(INFINITE - 1)) as u32
+            });
+            if unsafe { WaitForSingleObject(self.event.as_raw_handle(), wait) } != WAIT_OBJECT_0 {
+                unsafe { CancelIoEx(self.raw(), overlapped) };
+                return match check(unsafe {
+                    GetOverlappedResult(self.raw(), overlapped, &mut moved, 1)
+                }) {
+                    Ok(()) => Ok(moved as usize),
+                    Err(error) if error.raw_os_error() == Some(ERROR_OPERATION_ABORTED as i32) => {
+                        Err(timed_out())
+                    }
+                    Err(error) => Err(error),
+                };
+            }
+        }
+        check(unsafe { GetOverlappedResult(self.raw(), overlapped, &mut moved, 0) })?;
+        Ok(moved as usize)
+    }
+
+    fn read(&self, buffer: &mut [u8], deadline: Instant) -> io::Result<usize> {
+        let mut overlapped = self.overlapped();
+        let len = buffer.len().min(u32::MAX as usize) as u32;
+        let started = unsafe {
+            ReadFile(
+                self.raw(),
+                buffer.as_mut_ptr(),
+                len,
+                null_mut(),
+                &mut overlapped,
+            )
+        };
+        self.finish(&mut overlapped, started, Some(deadline))
+    }
+
+    fn write(&self, buffer: &[u8], deadline: Instant) -> io::Result<usize> {
+        let mut overlapped = self.overlapped();
+        let len = buffer.len().min(u32::MAX as usize) as u32;
+        let started = unsafe {
+            WriteFile(
+                self.raw(),
+                buffer.as_ptr(),
+                len,
+                null_mut(),
+                &mut overlapped,
+            )
+        };
+        self.finish(&mut overlapped, started, Some(deadline))
+    }
+}
 
 pub fn process_elevated() -> io::Result<bool> {
     let mut token = null_mut();
@@ -105,7 +206,7 @@ impl Endpoint {
         let handle = unsafe {
             CreateNamedPipeW(
                 self.name.as_ptr(),
-                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
                 PIPE_REJECT_REMOTE_CLIENTS,
                 1,
                 PIPE_BUFFER,
@@ -114,27 +215,30 @@ impl Endpoint {
                 &attributes,
             )
         };
-        open_file(handle).map(Server)
+        Pipe::new(handle).map(Server)
     }
 
-    pub fn connect(&self) -> io::Result<File> {
+    pub fn connect(&self) -> io::Result<Pipe> {
         let deadline = Instant::now() + IO_TIMEOUT;
         loop {
-            let file = open_file(unsafe {
+            let pipe = Pipe::new(unsafe {
                 CreateFileW(
                     self.name.as_ptr(),
                     CLIENT_ACCESS,
                     0,
                     null(),
                     OPEN_EXISTING,
-                    SECURITY_SQOS_PRESENT | SECURITY_IMPERSONATION | SECURITY_EFFECTIVE_ONLY,
+                    SECURITY_SQOS_PRESENT
+                        | SECURITY_IMPERSONATION
+                        | SECURITY_EFFECTIVE_ONLY
+                        | FILE_FLAG_OVERLAPPED,
                     null_mut(),
                 )
             });
-            match file {
-                Ok(file) => {
-                    check_server_owner(file.as_raw_handle())?;
-                    return Ok(file);
+            match pipe {
+                Ok(pipe) => {
+                    check_server_owner(pipe.raw())?;
+                    return Ok(pipe);
                 }
                 Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
                     let remaining = deadline.saturating_duration_since(Instant::now());
@@ -159,8 +263,8 @@ impl Endpoint {
         }
     }
 
-    pub fn impersonate(&self, pipe: &File) -> io::Result<Impersonation> {
-        let handle = pipe.as_raw_handle();
+    pub fn impersonate(&self, pipe: &Pipe) -> io::Result<Impersonation> {
+        let handle = pipe.raw();
         let mut session = 0;
         check(unsafe { GetNamedPipeClientSessionId(handle, &mut session) })?;
         check(unsafe { ImpersonateNamedPipeClient(handle) })?;
@@ -179,12 +283,13 @@ impl Endpoint {
 }
 
 impl Server {
-    pub fn accept(&mut self, handle: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
-        let pipe = self.0.as_raw_handle();
-        if unsafe { ConnectNamedPipe(pipe, null_mut()) } == 0 {
-            let error = io::Error::last_os_error();
+    pub fn accept(&mut self, handle: impl FnOnce(&mut Pipe) -> io::Result<()>) -> io::Result<()> {
+        let pipe = self.0.raw();
+        let mut overlapped = self.0.overlapped();
+        let started = unsafe { ConnectNamedPipe(pipe, &mut overlapped) };
+        if let Err(error) = self.0.finish(&mut overlapped, started, None) {
             match error.raw_os_error().map(|code| code as u32) {
-                Some(ERROR_NO_DATA) => return disconnect(pipe),
+                Some(ERROR_NO_DATA | ERROR_BROKEN_PIPE) => return disconnect(pipe),
                 Some(ERROR_PIPE_CONNECTED) => {}
                 _ => return Err(error),
             }
@@ -237,8 +342,11 @@ fn token_value(token: HANDLE, field: TOKEN_INFORMATION_CLASS) -> io::Result<u32>
     Ok(value)
 }
 
-pub fn read_frame(pipe: &mut File, limit: usize) -> io::Result<Vec<u8>> {
-    let deadline = Instant::now() + IO_TIMEOUT;
+pub fn read_frame(pipe: &mut Pipe, limit: usize) -> io::Result<Vec<u8>> {
+    read_frame_until(pipe, limit, Instant::now() + IO_TIMEOUT)
+}
+
+fn read_frame_until(pipe: &Pipe, limit: usize, deadline: Instant) -> io::Result<Vec<u8>> {
     let mut header = [0; 4];
     read_wait(pipe, &mut header, deadline)?;
     let size = u32::from_le_bytes(header) as usize;
@@ -253,42 +361,34 @@ pub fn read_frame(pipe: &mut File, limit: usize) -> io::Result<Vec<u8>> {
     Ok(payload)
 }
 
-fn read_wait(pipe: &mut File, mut output: &mut [u8], deadline: Instant) -> io::Result<()> {
-    while !output.is_empty() {
+fn read_wait(pipe: &Pipe, output: &mut [u8], deadline: Instant) -> io::Result<()> {
+    let mut done = 0;
+    while done < output.len() {
         if Instant::now() >= deadline {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "Hết thời gian chờ phản hồi",
-            ));
+            return Err(timed_out());
         }
-        let mut available = 0;
-        check(unsafe {
-            PeekNamedPipe(
-                pipe.as_raw_handle(),
-                null_mut(),
-                0,
-                null_mut(),
-                &mut available,
-                null_mut(),
-            )
-        })?;
-        if available == 0 {
-            thread::sleep(Duration::from_millis(1));
-        } else {
-            let len = output.len().min(available as usize);
-            let (chunk, rest) = output.split_at_mut(len);
-            pipe.read_exact(chunk)?;
-            output = rest;
-        }
+        done += pipe.read(&mut output[done..], deadline)?;
     }
     Ok(())
 }
 
-pub fn write_frame(pipe: &mut File, payload: &[u8]) -> io::Result<()> {
+pub fn write_frame(pipe: &mut Pipe, payload: &[u8]) -> io::Result<()> {
+    let deadline = Instant::now() + IO_TIMEOUT;
     let mut message = Vec::with_capacity(payload.len() + 4);
     message.extend_from_slice(&(payload.len() as u32).to_le_bytes());
     message.extend_from_slice(payload);
-    pipe.write_all(&message)
+    let mut done = 0;
+    while done < message.len() {
+        if Instant::now() >= deadline {
+            return Err(timed_out());
+        }
+        done += pipe.write(&message[done..], deadline)?;
+    }
+    Ok(())
+}
+
+fn timed_out() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "Hết thời gian chờ phản hồi")
 }
 
 pub fn wide(text: &str) -> Vec<u16> {
@@ -315,4 +415,120 @@ fn denied() -> io::Error {
         io::ErrorKind::PermissionDenied,
         "Không xác minh được quyền truy cập kênh tìm kiếm",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+
+    fn listener() -> (Server, Vec<u16>) {
+        let name = wide(&format!(
+            r"\\.\pipe\gonavo-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let server = Pipe::new(unsafe {
+            CreateNamedPipeW(
+                name.as_ptr(),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
+                PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                PIPE_BUFFER,
+                REQUEST_LIMIT as u32 + 4,
+                0,
+                null(),
+            )
+        })
+        .map(Server)
+        .unwrap();
+        (server, name)
+    }
+
+    fn dial(name: &[u16]) -> Pipe {
+        Pipe::new(unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                CLIENT_ACCESS,
+                0,
+                null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED,
+                null_mut(),
+            )
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn accept_waits_for_a_client_and_frames_cross_both_ways() {
+        let (mut server, name) = listener();
+        let peer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            let mut client = dial(&name);
+            write_frame(&mut client, b"query").unwrap();
+            let answer = read_frame(&mut client, RESPONSE_LIMIT).unwrap();
+            write_frame(&mut client, &[]).unwrap();
+            answer
+        });
+        let mut seen = Vec::new();
+        server
+            .accept(|pipe| {
+                seen = read_frame(pipe, REQUEST_LIMIT)?;
+                write_frame(pipe, b"answer")?;
+                read_frame(pipe, 0).map(drop)
+            })
+            .unwrap();
+        assert_eq!(seen, b"query");
+        assert_eq!(peer.join().unwrap(), b"answer");
+    }
+
+    #[test]
+    fn accept_skips_a_client_that_left_before_sending() {
+        let (mut server, name) = listener();
+        drop(dial(&name));
+        let mut called = false;
+        server
+            .accept(|_| {
+                called = true;
+                Ok(())
+            })
+            .unwrap();
+        assert!(!called);
+    }
+
+    #[test]
+    fn frame_over_the_limit_is_rejected() {
+        let (server, name) = listener();
+        let mut client = dial(&name);
+        write_frame(&mut client, b"hello").unwrap();
+        let error = read_frame_until(&server.0, 4, Instant::now() + IO_TIMEOUT).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn silent_peer_times_out_and_the_pipe_stays_usable() {
+        let (server, name) = listener();
+        let mut client = dial(&name);
+        let started = Instant::now();
+        let error =
+            read_frame_until(&server.0, 16, started + Duration::from_millis(60)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        write_frame(&mut client, b"late").unwrap();
+        let frame = read_frame_until(&server.0, 16, Instant::now() + IO_TIMEOUT).unwrap();
+        assert_eq!(frame, b"late");
+    }
+
+    #[test]
+    fn closed_peer_fails_without_waiting_for_the_deadline() {
+        let (server, name) = listener();
+        drop(dial(&name));
+        let started = Instant::now();
+        let error = read_frame_until(&server.0, 16, started + IO_TIMEOUT).unwrap_err();
+        assert_ne!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
 }
