@@ -34,6 +34,9 @@ fn main() {
         }
     }
     let has = |flag: &str| args.iter().any(|argument| argument == flag);
+    if !gonavo::settings::is_portable() && gonavo::shell::relaunch_unelevated(&args) {
+        return;
+    }
     if let Err(error) = gonavo::launcher_window::start(has("--background"), has("--settings")) {
         gonavo::launcher_window::alert(&error.to_string());
     }

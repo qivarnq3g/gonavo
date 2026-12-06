@@ -405,6 +405,17 @@ fn confirm(hwnd: HWND, text: &str) -> bool {
 }
 
 fn shell(hwnd: HWND, file: &str, parameters: &str) -> bool {
+    if crate::pipe::process_elevated().unwrap_or(false)
+        && crate::shell::execute_unelevated(
+            std::ffi::OsStr::new(file),
+            std::ffi::OsStr::new(parameters),
+            None,
+            "open",
+            SW_SHOWNORMAL,
+        )
+    {
+        return true;
+    }
     let file = wide(file);
     let parameters = wide(parameters);
     let open = wide("open");

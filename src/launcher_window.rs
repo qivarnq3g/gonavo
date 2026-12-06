@@ -4410,9 +4410,21 @@ fn reveal_target(hwnd: HWND, target: &Path) -> bool {
         }
     }
     let path = target.to_string_lossy().replace('"', "");
+    let args_str = format!("/select,\"{path}\"");
+    if crate::pipe::process_elevated().unwrap_or(false)
+        && crate::shell::execute_unelevated(
+            std::ffi::OsStr::new("explorer.exe"),
+            std::ffi::OsStr::new(&args_str),
+            None,
+            "open",
+            SW_SHOWNORMAL,
+        )
+    {
+        return true;
+    }
     let explorer = wide("explorer.exe");
     let open = wide("open");
-    let args = wide(&format!("/select,\"{path}\""));
+    let args = wide(&args_str);
     unsafe {
         ShellExecuteW(
             hwnd,
@@ -4433,7 +4445,11 @@ fn open_target(hwnd: HWND, item: &Candidate, lang: Language) -> bool {
     if item.kind == Kind::Action {
         return crate::actions::run(hwnd, &item.target.to_string_lossy(), lang);
     }
+    let elevated = crate::pipe::process_elevated().unwrap_or(false);
     if item.kind == Kind::Directory {
+        if elevated && crate::shell::open_unelevated(&item.target) {
+            return true;
+        }
         let shell: windows::core::Result<IShellDispatch> =
             unsafe { CoCreateInstance(&Shell, None, CLSCTX_INPROC_SERVER) };
         let Ok(shell) = shell else { return false };
@@ -4452,6 +4468,16 @@ fn open_target(hwnd: HWND, item: &Candidate, lang: Language) -> bool {
         let opened = unsafe { shell.Open(&argument) }.is_ok();
         let _ = unsafe { VariantClear(&mut argument) };
         return opened;
+    }
+    if elevated {
+        let opened = if item.shell_item.is_some() {
+            crate::shell::open_apps_folder_unelevated(&item.target)
+        } else {
+            crate::shell::open_unelevated(&item.target)
+        };
+        if opened {
+            return true;
+        }
     }
     let value: Vec<u16> = item.target.encode_wide().chain([0]).collect();
     let open = wide("open");

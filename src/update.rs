@@ -606,9 +606,21 @@ fn install(release: &Release) -> io::Result<()> {
     if is_setup_exe {
         let setup = root.join("Gonavo-Setup.exe");
         fs::write(&setup, &bytes)?;
+        let setup_args = "/VERYSILENT /NORESTART /CLOSEAPPLICATIONS";
+        if crate::pipe::process_elevated().unwrap_or(false)
+            && crate::shell::execute_unelevated(
+                setup.as_os_str(),
+                std::ffi::OsStr::new(setup_args),
+                Some(root.as_os_str()),
+                "open",
+                SW_HIDE,
+            )
+        {
+            return Ok(());
+        }
         let verb = wide("open");
         let exe = wide(&setup.to_string_lossy());
-        let args = wide("/VERYSILENT /NORESTART /CLOSEAPPLICATIONS");
+        let args = wide(setup_args);
         let dir = wide(&root.to_string_lossy());
         let launched = unsafe {
             ShellExecuteW(

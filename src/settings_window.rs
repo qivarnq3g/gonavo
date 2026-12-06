@@ -1830,6 +1830,11 @@ fn open_releases_page() {
 }
 
 fn open_url(url: &str) {
+    if crate::pipe::process_elevated().unwrap_or(false)
+        && crate::shell::open_unelevated(std::ffi::OsStr::new(url))
+    {
+        return;
+    }
     let open = wide("open");
     let target = wide(url);
     unsafe {

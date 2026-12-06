@@ -171,6 +171,8 @@ fn standard_primary_token(raw: HANDLE) -> Option<OwnedWinHandle> {
         {
             source = linked.LinkedToken;
             linked_holder = Some(OwnedWinHandle(linked.LinkedToken));
+        } else {
+            return None;
         }
     }
     let mut primary: HANDLE = null_mut();
