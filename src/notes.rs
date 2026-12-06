@@ -505,19 +505,34 @@ Preview updates before installing.
     }
 
     #[test]
-    fn changelog_describes_the_current_version_in_vietnamese_and_english() {
+    fn changelog_describes_the_current_version_in_every_language() {
         let version = env!("CARGO_PKG_VERSION");
         let section = version_section(CHANGELOG, version)
             .unwrap_or_else(|| panic!("CHANGELOG.md has no section for v{version}"));
-        for language in [Language::Vi, Language::En] {
+        let english = current(Language::En);
+        assert!(!english.summary.is_empty() && !english.details.is_empty());
+        for language in languages() {
+            let name = language.native_name();
             assert!(
                 has_language(section, language),
-                "CHANGELOG.md v{version} lacks a {} section",
-                language.native_name()
+                "CHANGELOG.md v{version} lacks a {name} section"
             );
             let notes = current(language);
-            assert!(!notes.summary.is_empty() && !notes.details.is_empty());
+            assert!(
+                !notes.summary.is_empty(),
+                "CHANGELOG.md v{version} has no {name} summary"
+            );
+            assert_eq!(
+                notes.details.len(),
+                english.details.len(),
+                "CHANGELOG.md v{version} lists a different number of {name} changes"
+            );
+            if language != Language::En {
+                assert_ne!(
+                    notes, english,
+                    "the {name} section repeats the English text"
+                );
+            }
         }
-        assert_ne!(current(Language::Vi), current(Language::En));
     }
 }

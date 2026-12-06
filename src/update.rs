@@ -35,7 +35,7 @@ const POLL_INTERVAL: u64 = 10 * 60;
 const START_DELAY: Duration = Duration::from_secs(15);
 const STATUS_FILE: &str = "update.ini";
 const DOWNLOAD_PREFIX: &str = "gonavo-update-";
-const MAX_NOTES_BYTES: usize = 16 * 1024;
+const MAX_NOTES_BYTES: usize = 64 * 1024;
 
 static STATUS: Mutex<Option<Status>> = Mutex::new(None);
 static INSTALLING: AtomicBool = AtomicBool::new(false);
@@ -1284,6 +1284,14 @@ mod tests {
             "### Tiếng Việt\n\nTóm tắt.\n\n- Đường dẫn C:\\new\\n - Mục \\\\ hai"
         );
         assert_eq!(unescape_value("a\\qb\\"), "a\\qb\\");
+    }
+
+    #[test]
+    fn keeps_every_language_of_the_current_changelog_section() {
+        let section =
+            crate::notes::version_section(crate::notes::CHANGELOG, CURRENT_VERSION).unwrap();
+        assert!(section.trim().len() <= MAX_NOTES_BYTES);
+        assert_eq!(cap_notes(section), section.trim());
     }
 
     #[test]
