@@ -1,5 +1,5 @@
 use crate::catalog::fold;
-use crate::i18n::{Language, format_web_search, strings};
+use crate::i18n::{Language, format_site_search, format_web_search, strings};
 use crate::launcher::{Candidate, Kind};
 use crate::pipe::wide;
 use std::collections::HashSet;
@@ -91,6 +91,64 @@ pub fn direct_candidate(query: &str, lang: Language) -> Option<Candidate> {
     Some(Candidate {
         name: url.clone(),
         detail: strings(lang).web_direct_detail.to_owned(),
+        kind: Kind::Web,
+        target: OsString::from(url),
+        shell_item: None,
+        keywords: "",
+    })
+}
+
+pub struct SiteSearch {
+    pub keyword: &'static str,
+    pub site: &'static str,
+    url: &'static str,
+}
+
+pub const SITE_SEARCHES: [SiteSearch; 4] = [
+    SiteSearch {
+        keyword: "yt",
+        site: "YouTube",
+        url: "https://www.youtube.com/results?search_query={0}",
+    },
+    SiteSearch {
+        keyword: "maps",
+        site: "Google Maps",
+        url: "https://www.google.com/maps/search/?api=1&query={0}",
+    },
+    SiteSearch {
+        keyword: "wiki",
+        site: "Wikipedia",
+        url: "https://{lang}.wikipedia.org/w/index.php?search={0}",
+    },
+    SiteSearch {
+        keyword: "gh",
+        site: "GitHub",
+        url: "https://github.com/search?q={0}",
+    },
+];
+
+pub fn site_search(query: &str) -> Option<(&'static SiteSearch, &str)> {
+    let (word, rest) = query.trim_start().split_once(char::is_whitespace)?;
+    let term = rest.trim();
+    if term.is_empty() {
+        return None;
+    }
+    SITE_SEARCHES
+        .iter()
+        .find(|site| site.keyword.eq_ignore_ascii_case(word))
+        .map(|site| (site, term))
+}
+
+pub fn site_candidate(query: &str, lang: Language) -> Option<Candidate> {
+    let (site, term) = site_search(query)?;
+    let wiki_language = lang.code().split('-').next().unwrap_or("en");
+    let url = site
+        .url
+        .replace("{lang}", wiki_language)
+        .replace("{0}", &encode_query(term));
+    Some(Candidate {
+        name: format_site_search(lang, site.site, term),
+        detail: strings(lang).web_search_detail.to_owned(),
         kind: Kind::Web,
         target: OsString::from(url),
         shell_item: None,
@@ -376,6 +434,42 @@ impl<'a> Parser<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn site_keywords_search_the_named_site_with_the_rest_of_the_query() {
+        let youtube = site_candidate("  YT  sơn tùng mtp ", Language::Vi).unwrap();
+        assert_eq!(
+            youtube.target.to_string_lossy(),
+            "https://www.youtube.com/results?search_query=s%C6%A1n%20t%C3%B9ng%20mtp"
+        );
+        assert_eq!(youtube.name, "Tìm trên YouTube “sơn tùng mtp”");
+        assert!(youtube.kind == Kind::Web);
+        let wiki = site_candidate("wiki Hà Nội", Language::Vi).unwrap();
+        assert!(
+            wiki.target
+                .to_string_lossy()
+                .starts_with("https://vi.wikipedia.org/w/index.php?search=H%C3%A0")
+        );
+        let chinese = site_candidate("wiki rust", Language::ZhCn).unwrap();
+        assert!(
+            chinese
+                .target
+                .to_string_lossy()
+                .starts_with("https://zh.wikipedia.org/")
+        );
+        assert!(
+            site_candidate("maps cafe", Language::En)
+                .unwrap()
+                .target
+                .to_string_lossy()
+                .starts_with("https://www.google.com/maps/search/?api=1&query=cafe")
+        );
+        assert!(site_candidate("gh gonavo", Language::En).is_some());
+        assert!(site_search("maps").is_none());
+        assert!(site_search("yt   ").is_none());
+        assert!(site_search("youtube cats").is_none());
+        assert!(site_search("mapsx cafe").is_none());
+    }
 
     #[test]
     fn encodes_ascii_spaces_punctuation_and_vietnamese() {

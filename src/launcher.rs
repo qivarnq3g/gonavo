@@ -32,7 +32,14 @@ pub enum Kind {
     Directory,
     Action,
     Web,
+    Bookmark,
     Calc,
+}
+
+impl Kind {
+    pub fn is_link(self) -> bool {
+        matches!(self, Self::Web | Self::Bookmark)
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -412,7 +419,7 @@ pub fn file_location(item: &Candidate) -> Option<PathBuf> {
             }
             None
         }
-        Kind::Action | Kind::Web | Kind::Calc => None,
+        Kind::Action | Kind::Web | Kind::Bookmark | Kind::Calc => None,
     }
 }
 
@@ -455,6 +462,17 @@ fn action_keyword_exact_or_prefix(keywords: &str, needle: &str) -> bool {
         .any(|word| word == needle || (needle.len() >= 3 && word.starts_with(needle)))
 }
 
+fn extra_words_match(item: &Candidate, name: &str, normalized: &str) -> bool {
+    let extra = match item.kind {
+        Kind::Bookmark => fold(&item.detail),
+        _ if !item.keywords.is_empty() => fold(item.keywords),
+        _ => return false,
+    };
+    normalized
+        .split_whitespace()
+        .all(|word| extra.contains(word) || name.contains(word))
+}
+
 pub fn ranked<'a>(query: &str, items: impl IntoIterator<Item = &'a Candidate>) -> Vec<Candidate> {
     ranked_with(query, items, &Learned::default(), &Usage::default())
 }
@@ -494,7 +512,7 @@ pub fn ranked_with<'a>(
                 0
             };
             let noise = match item.kind {
-                Kind::Application | Kind::Action | Kind::Web | Kind::Calc => 0,
+                Kind::Application | Kind::Action | Kind::Web | Kind::Bookmark | Kind::Calc => 0,
                 Kind::File | Kind::Directory => path_noise(Path::new(&item.target)),
             };
             let app_initials = if matches!(item.kind, Kind::Application | Kind::Action)
@@ -539,12 +557,7 @@ pub fn ranked_with<'a>(
                 .all(|word| name.contains(word))
             {
                 (4, 0)
-            } else if !item.keywords.is_empty() && {
-                let keywords = fold(item.keywords);
-                normalized
-                    .split_whitespace()
-                    .all(|word| keywords.contains(word) || name.contains(word))
-            } {
+            } else if extra_words_match(item, &name, &normalized) {
                 (5, 0)
             } else if allow_fuzzy && let Some(score) = fuzzy::score_tokens(&tokens, name.as_bytes())
             {
@@ -671,6 +684,37 @@ mod tests {
             shell_item: None,
             keywords: "",
         }
+    }
+
+    #[test]
+    fn bookmarks_match_their_title_or_their_address() {
+        let mut messenger = item(
+            "(3) Tin nhắn",
+            Kind::Bookmark,
+            "https://www.facebook.com/messages",
+        );
+        messenger.detail = "facebook.com/messages".to_owned();
+        let mut portal = item(
+            "Cổng sinh viên",
+            Kind::Bookmark,
+            "https://portal.example.edu.vn",
+        );
+        portal.detail = "portal.example.edu.vn".to_owned();
+        let note = item(
+            "facebook ideas.txt",
+            Kind::File,
+            r"C:\notes\facebook ideas.txt",
+        );
+        let names = |query: &str| -> Vec<String> {
+            ranked(query, [&messenger, &portal, &note])
+                .into_iter()
+                .map(|item| item.name)
+                .collect()
+        };
+        assert_eq!(names("cong sinh"), ["Cổng sinh viên"]);
+        assert_eq!(names("portal"), ["Cổng sinh viên"]);
+        assert_eq!(names("facebook"), ["facebook ideas.txt", "(3) Tin nhắn"]);
+        assert!(Kind::Bookmark.is_link() && Kind::Web.is_link() && !Kind::File.is_link());
     }
 
     #[test]

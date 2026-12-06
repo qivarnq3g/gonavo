@@ -1,4 +1,5 @@
 pub mod actions;
+pub mod bookmarks;
 pub mod broker;
 pub mod calc;
 pub mod catalog;
@@ -7,6 +8,7 @@ pub mod fuzzy;
 pub mod glass;
 pub mod i18n;
 pub mod icons;
+pub mod json;
 pub mod launcher;
 pub mod launcher_window;
 pub mod logo;

@@ -23,9 +23,11 @@ Gonavo reads the NTFS Master File Table (MFT) and tracks changes live through th
 - **Built-in everyday tools:**
   - On-demand file content search (`in: keyword`, `content: keyword`, or `nd: keyword`, plus optional `.docx` / `.txt` / `.rs` extension filters) covering plain text, UTF-16, source code, and Office OpenXML (`.docx`, `.xlsx`, `.pptx`) with live matching snippets and zero idle RAM overhead.
   - Offline inline calculator (`12+34`, `200 * 15%`, `sqrt(144)`, `2 ^ 10`), unit converter (`2.5 gb to mb`, `37 c to f`, `10 km to mi`, `70 kg to lb`), and number-base converter (`0xff`, `255 to hex`, `42 to bin`) with one-key copy to clipboard.
-  - Direct URL (`https://...`, `www....`) and absolute local path (`D:\Projects\...`) opening.
+  - Direct URL (`https://...`, `www....`) and local path opening, including environment variables and the home folder (`D:\Projects\...`, `%appdata%`, `%temp%\logs`, `~\Downloads`).
   - Windows Actions mode (power/session controls, Settings pages, system tools) and optional Google web search suggestions.
-  - Right-click context menu (and `Shift+F10`) with shortcut hints, Open file location, Copy path, Run as administrator, Pin to Quick Access, and Properties.
+  - Site search keywords: `yt <query>` searches YouTube, `maps <query>` Google Maps, `wiki <query>` Wikipedia in the interface language, and `gh <query>` GitHub.
+  - Browser bookmarks from Microsoft Edge, Google Chrome, Cốc Cốc, Brave and Vivaldi (every profile) show up in search results, matched by title or address. They are read from the local profile folders when the window opens, never sent anywhere, and dropped from memory 15 seconds after the window closes.
+  - Right-click context menu (and `Shift+F10`) with shortcut hints, Open file location, Copy (the file or folder itself), Copy path, Run as administrator, Pin to Quick Access, and Properties.
 - **Built-in GitHub updater:** Checks GitHub Releases once a day in the background, remembers a newer release across restarts, and announces each new version once with a Windows notification and a tray menu item. The Updates page in Settings shows the result, the last check time and a What's new summary with the list of changes for the pending or installed version, in the interface language. After an update, Gonavo opens that page once to show what changed, and update notifications carry a one-line summary. `gonavo update` works from the command line and prints the same notes. Release notes come from `CHANGELOG.md`, which the release workflow also publishes on GitHub Releases. The download is checked against the release's `SHA256SUMS.txt` before the installer starts; the installer asks for UAC itself and reopens Gonavo without administrator rights. The portable edition replaces its own `Gonavo.exe`.
 - **Multi-language interface (9 languages + Auto):** Automatically follows Windows UI language or lets you switch live in Settings between English, Vietnamese (Tiếng Việt), Simplified Chinese (简体中文), Japanese (日本語), Russian (Русский), Korean (한국어), Spanish (Español), French (Français), and German (Deutsch).
 
@@ -65,6 +67,7 @@ irm https://raw.githubusercontent.com/qivarnq3g/gonavo/main/install.ps1 | iex
 | `Ctrl+,` | Open Gonavo Settings |
 | `Enter` | Open selected item, or copy calculator result |
 | `Ctrl+Enter` | Open file location in Explorer (files, folders, desktop apps) |
+| `Ctrl+C` | Copy the selected file or folder itself, ready to paste into Explorer, email or chat apps (web rows copy the URL, calculator rows the result). With text selected in the search box, copies that text as usual |
 | `Ctrl+Shift+C` | Copy full file path or web URL |
 | `Ctrl+Shift+Enter` | Run selected app or executable as Administrator |
 | `Shift+F10` / `Menu` | Open item action menu (same as right-click) |

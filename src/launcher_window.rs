@@ -71,11 +71,11 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM}
 use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
-use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
+use windows_sys::Win32::System::Ole::{CF_HDROP, CF_UNICODETEXT, DROPEFFECT_COPY};
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows_sys::Win32::UI::Controls::{EM_GETSEL, EM_REPLACESEL, EM_SETLIMITTEXT, EM_SETSEL};
@@ -83,10 +83,10 @@ use windows_sys::Win32::UI::HiDpi::*;
 use windows_sys::Win32::UI::Input::Ime::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::Shell::{
-    ILCreateFromPathW, ILFree, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_LARGE_ICON,
-    NIIF_USER, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK, NOTIFYICONDATAW,
-    SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, SHOpenFolderAndSelectItems, Shell_NotifyIconW,
-    ShellExecuteExW, ShellExecuteW,
+    DROPFILES, ILCreateFromPathW, ILFree, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP,
+    NIIF_LARGE_ICON, NIIF_USER, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK,
+    NOTIFYICONDATAW, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, SHOpenFolderAndSelectItems,
+    Shell_NotifyIconW, ShellExecuteExW, ShellExecuteW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -117,6 +117,7 @@ const ITEM_COPY_PATH: usize = 12;
 const ITEM_ADMIN: usize = 13;
 const ITEM_PIN_QUICK_ACCESS: usize = 14;
 const ITEM_PROPERTIES: usize = 15;
+const ITEM_COPY: usize = 16;
 const CLASS: &str = "GonavoLauncherWindow";
 const USE_HOST_BACKDROP: u32 = 17;
 const EDIT_OFFSET: i32 = -32_000;
@@ -150,6 +151,7 @@ const RULE_GAP: f32 = 15.0;
 const RECENT_LIMIT: usize = 40;
 const RECENT_TTL: Duration = Duration::from_secs(5);
 const APPS_TTL: Duration = Duration::from_secs(60);
+const BOOKMARKS_TTL: Duration = Duration::from_secs(60);
 const MODE_SHORTCUTS: [(&str, &str); 4] =
     [("Ctrl", "1"), ("Ctrl", "2"), ("Ctrl", "3"), ("Ctrl", "4")];
 const ACTION_GLYPH: usize = 2;
@@ -163,9 +165,10 @@ const CHIPS: [Category; 5] = [
     Category::Media,
     Category::Other,
 ];
-const GROUPS: [(Category, usize); 7] = [
+const GROUPS: [(Category, usize); 8] = [
     (Category::Application, 5),
     (Category::Action, 4),
+    (Category::Bookmark, 3),
     (Category::Document, 4),
     (Category::Folder, 4),
     (Category::Image, 14),
@@ -183,6 +186,7 @@ const FAMILIES: [&str; 4] = [
 enum Category {
     Application,
     Action,
+    Bookmark,
     Document,
     Folder,
     Image,
@@ -198,6 +202,7 @@ impl Category {
             Kind::Application => Self::Application,
             Kind::Action => Self::Action,
             Kind::Web => Self::Web,
+            Kind::Bookmark => Self::Bookmark,
             Kind::Calc => Self::Calc,
             Kind::Directory => Self::Folder,
             Kind::File => {
@@ -223,6 +228,7 @@ impl Category {
         match self {
             Self::Application => text.chip_app,
             Self::Action => text.chip_action,
+            Self::Bookmark => text.chip_bookmark,
             Self::Document => text.chip_document,
             Self::Folder => text.chip_folder,
             Self::Image => text.chip_image,
@@ -240,6 +246,7 @@ impl Category {
             Self::Document => text.chip_document,
             Self::Folder => text.chip_folder,
             Self::Image => text.chip_image,
+            Self::Bookmark => text.chip_bookmark,
             Self::Action | Self::Media | Self::Other | Self::Web | Self::Calc => "",
         }
     }
@@ -298,6 +305,7 @@ struct Work {
 
 enum Update {
     Apps(Vec<Candidate>),
+    Bookmarks(Vec<Candidate>),
     Recent(Vec<Candidate>),
     Results(Work, Duration, io::Result<Vec<Candidate>>),
     Web(u64, String, Vec<String>),
@@ -409,6 +417,9 @@ struct Ui {
     apps: RefCell<Vec<Candidate>>,
     apps_at: Cell<Option<Instant>>,
     apps_refreshing: Cell<bool>,
+    bookmarks: RefCell<Vec<Candidate>>,
+    bookmarks_at: Cell<Option<Instant>>,
+    bookmarks_loading: Cell<bool>,
     actions: RefCell<Vec<Candidate>>,
     found: RefCell<Vec<Candidate>>,
     items: RefCell<Vec<Candidate>>,
@@ -550,6 +561,9 @@ fn run_window(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
         apps: RefCell::new(Vec::new()),
         apps_at: Cell::new(None),
         apps_refreshing: Cell::new(true),
+        bookmarks: RefCell::new(Vec::new()),
+        bookmarks_at: Cell::new(None),
+        bookmarks_loading: Cell::new(false),
         actions: RefCell::new(crate::actions::candidates(lang)),
         found: RefCell::new(Vec::new()),
         items: RefCell::new(Vec::new()),
@@ -1473,10 +1487,32 @@ impl Ui {
         });
     }
 
+    fn maybe_refresh_bookmarks(&self) {
+        let fresh = self
+            .bookmarks_at
+            .get()
+            .is_some_and(|at| at.elapsed() < BOOKMARKS_TTL);
+        if self.bookmarks_loading.get() || fresh {
+            return;
+        }
+        self.bookmarks_loading.set(true);
+        let updates = self.updates.clone();
+        let handle = self.hwnd.get() as usize;
+        thread::spawn(move || {
+            if updates
+                .send(Update::Bookmarks(crate::bookmarks::load()))
+                .is_ok()
+            {
+                unsafe { PostMessageW(handle as HWND, WORK_DONE, 0, 0) };
+            }
+        });
+    }
+
     fn show(&self, select: bool) {
         let hwnd = self.hwnd.get();
         unsafe { KillTimer(hwnd, IDLE_TRIM_TIMER) };
         self.maybe_refresh_apps();
+        self.maybe_refresh_bookmarks();
         self.theme.set(theme(self.settings.borrow().glass_style));
         self.place();
         if unsafe { IsWindowVisible(hwnd) } == 0 {
@@ -1543,6 +1579,12 @@ impl Ui {
         }
         self.web_cache.borrow_mut().clear();
         self.recent.borrow_mut().take();
+        {
+            let mut bookmarks = self.bookmarks.borrow_mut();
+            bookmarks.clear();
+            bookmarks.shrink_to_fit();
+        }
+        self.bookmarks_at.set(None);
         {
             let mut icons = self.icons.borrow_mut();
             icons.retain(|key, _| key.starts_with("glyph:") || key.starts_with("app:"));
@@ -1611,6 +1653,7 @@ impl Ui {
             && crate::catalog::Query::parse(query).extensions.is_empty()
             && calc::evaluate(query).is_none()
             && direct_path_candidate(query).is_none()
+            && web::site_search(query).is_none()
     }
 
     fn cancel_web(&self) {
@@ -1790,6 +1833,20 @@ impl Ui {
                         self.changed();
                     }
                 }
+                Update::Bookmarks(mut bookmarks) => {
+                    bookmarks.shrink_to_fit();
+                    let different = *self.bookmarks.borrow() != bookmarks;
+                    self.bookmarks.replace(bookmarks);
+                    self.bookmarks_at.set(Some(Instant::now()));
+                    self.bookmarks_loading.set(false);
+                    if different
+                        && self.mode.get() == Mode::Search
+                        && !matches!(self.presence.get(), Presence::Hidden | Presence::Closing(_))
+                        && !self.query().trim().is_empty()
+                    {
+                        self.changed();
+                    }
+                }
                 Update::Recent(items) => {
                     self.recent.replace(Some((Instant::now(), items)));
                     if self.mode.get() == Mode::Files && self.items_query.borrow().is_empty() {
@@ -1813,10 +1870,14 @@ impl Ui {
                     } else {
                         let apps = self.apps.borrow();
                         let actions = self.actions.borrow();
+                        let bookmarks = self.bookmarks.borrow();
                         let pool: Vec<&Candidate> = if self.mode.get() == Mode::Files {
                             Vec::new()
                         } else {
-                            apps.iter().chain(actions.iter()).collect()
+                            apps.iter()
+                                .chain(actions.iter())
+                                .chain(bookmarks.iter())
+                                .collect()
                         };
                         let learned = self.learned.borrow();
                         for saved in learned.targets_for(&job.query) {
@@ -2023,6 +2084,11 @@ impl Ui {
                     {
                         pinned.push(direct.target.clone());
                         items.push(direct);
+                    } else if mode == Mode::Search
+                        && let Some(site) = web::site_candidate(&query, lang)
+                    {
+                        pinned.push(site.target.clone());
+                        items.push(site);
                     }
                 }
                 let best = found
@@ -2360,7 +2426,7 @@ impl Ui {
             return None;
         }
         let item = self.item_at(self.selected.get())?;
-        if matches!(item.kind, Kind::Web | Kind::Calc) {
+        if item.kind.is_link() || item.kind == Kind::Calc {
             return None;
         }
         let name = item.name;
@@ -2421,6 +2487,11 @@ impl Ui {
             0x43 if control && shift => {
                 if self.highlight_visible() {
                     self.copy_path(self.selected.get());
+                }
+            }
+            0x43 if control && !shift && !self.field_has_selection() => {
+                if self.highlight_visible() {
+                    self.copy_item(self.selected.get());
                 }
             }
             VK_APPS => {
@@ -2498,7 +2569,7 @@ impl Ui {
                         let target = item.target.clone();
                         thread::spawn(move || usage::record(&target));
                     }
-                    if !matches!(item.kind, Kind::Web | Kind::Calc) && !query.trim().is_empty() {
+                    if !item.kind.is_link() && item.kind != Kind::Calc && !query.trim().is_empty() {
                         self.learned.borrow_mut().add(&query, &item.target);
                         let target = item.target.clone();
                         thread::spawn(move || usage::record_learned(&query, &target));
@@ -2529,6 +2600,33 @@ impl Ui {
         }
     }
 
+    fn field_has_selection(&self) -> bool {
+        self.sync_field();
+        let field = self.field.borrow();
+        field.start != field.end
+    }
+
+    fn copy_item(&self, index: usize) {
+        if self.searching.get() {
+            return;
+        }
+        let Some(item) = self.item_at(index) else {
+            return;
+        };
+        let hwnd = self.hwnd.get();
+        let copied = match item.kind {
+            Kind::File | Kind::Directory => launcher::file_location(&item)
+                .is_some_and(|path| copy_files_to_clipboard(hwnd, &[path.as_path()])),
+            Kind::Calc | Kind::Web | Kind::Bookmark => {
+                copy_to_clipboard(hwnd, &item.target.to_string_lossy())
+            }
+            Kind::Application | Kind::Action => false,
+        };
+        if copied {
+            self.hide();
+        }
+    }
+
     fn copy_path(&self, index: usize) {
         if self.searching.get() {
             return;
@@ -2537,7 +2635,9 @@ impl Ui {
             return;
         };
         let text = match item.kind {
-            Kind::Calc | Kind::Web => Some(item.target.to_string_lossy().into_owned()),
+            Kind::Calc | Kind::Web | Kind::Bookmark => {
+                Some(item.target.to_string_lossy().into_owned())
+            }
             _ => launcher::file_location(&item).map(|path| path.to_string_lossy().into_owned()),
         };
         if let Some(text) = text
@@ -2641,10 +2741,10 @@ impl Ui {
         let text = strings(self.lang.get());
         let open_label = match item.kind {
             Kind::Calc => text.menu_copy_result,
-            Kind::Web => text.menu_open_browser,
+            Kind::Web | Kind::Bookmark => text.menu_open_browser,
             _ => text.menu_open,
         };
-        let copy_label = if item.kind == Kind::Web {
+        let copy_label = if item.kind.is_link() {
             text.menu_copy_url
         } else {
             text.menu_copy_path
@@ -2653,7 +2753,10 @@ impl Ui {
         if location.is_some() {
             entries.push(crate::menu::Entry::item(ITEM_REVEAL, text.menu_reveal));
         }
-        if location.is_some() || item.kind == Kind::Web {
+        if location.is_some() && matches!(item.kind, Kind::File | Kind::Directory) {
+            entries.push(crate::menu::Entry::item(ITEM_COPY, text.menu_copy_file));
+        }
+        if location.is_some() || item.kind.is_link() {
             entries.push(crate::menu::Entry::item(ITEM_COPY_PATH, copy_label));
         }
         if can_run_as_admin(&item, location.as_deref()) {
@@ -2689,6 +2792,7 @@ impl Ui {
         match chosen {
             ITEM_OPEN => self.open(index),
             ITEM_REVEAL => self.reveal_in_explorer(index),
+            ITEM_COPY => self.copy_item(index),
             ITEM_COPY_PATH => self.copy_path(index),
             ITEM_ADMIN => self.run_as_admin(index),
             ITEM_PIN_QUICK_ACCESS => self.pin_to_quick_access(index),
@@ -3282,7 +3386,7 @@ impl Ui {
             self.draw_icon(painter, icons, key, icon, &item.name)?;
         }
         let x = area.left + 68.0;
-        let right_pad = match (item.kind == Kind::Web, active) {
+        let right_pad = match (item.kind.is_link(), active) {
             (true, true) => 56.0,
             (true, false) | (false, true) => 36.0,
             (false, false) => 14.0,
@@ -3302,7 +3406,7 @@ impl Ui {
         let category = Category::of(item);
         let place = if item.kind == Kind::Application {
             String::new()
-        } else if matches!(item.kind, Kind::Web | Kind::Calc) {
+        } else if item.kind.is_link() || item.kind == Kind::Calc {
             item.detail.clone()
         } else if item.kind == Kind::Action {
             if self.mode.get() == Mode::Actions && self.items_query.borrow().is_empty() {
@@ -3336,7 +3440,7 @@ impl Ui {
             let layout = fonts.layout(&utf16(&subtitle), &fonts.subtitle, width, 20.0)?;
             painter.text(&layout, x, top + 33.0, muted)?;
         }
-        if item.kind == Kind::Web {
+        if item.kind.is_link() {
             let arrow = fonts.layout(&utf16("\u{2197}"), &fonts.title, 24.0, ROW)?;
             unsafe { arrow.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING) }?;
             let arrow_x = if active {
@@ -4127,7 +4231,7 @@ fn icon_source(item: &Candidate) -> (String, Source) {
             Some(path) => (format!("file:{path}"), Source::Path(OsString::from(path))),
             None => (format!("glyph:{target}"), Source::Path(OsString::new())),
         },
-        Kind::Web => ("glyph:web".to_owned(), Source::Path(OsString::new())),
+        Kind::Web | Kind::Bookmark => ("glyph:web".to_owned(), Source::Path(OsString::new())),
         Kind::Calc => ("glyph:calc".to_owned(), Source::Path(OsString::new())),
         Kind::Application => (
             format!("app:{target}"),
@@ -4336,6 +4440,8 @@ fn direct_path_candidate(query: &str) -> Option<Candidate> {
         .and_then(|rest| rest.strip_suffix('"'))
         .unwrap_or(trimmed)
         .trim();
+    let expanded = expand_path_variables(cleaned);
+    let cleaned = expanded.as_deref().unwrap_or(cleaned);
     if cleaned.is_empty() || (!cleaned.contains('\\') && !cleaned.contains('/')) {
         return None;
     }
@@ -4344,6 +4450,41 @@ fn direct_path_candidate(query: &str) -> Option<Candidate> {
         return None;
     }
     launcher::from_path(PathBuf::from(cleaned))
+}
+
+fn expand_path_variables(text: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut rest = text;
+    if let Some(after) = text.strip_prefix('~')
+        && (after.is_empty() || after.starts_with(['\\', '/']))
+    {
+        out.push_str(&std::env::var("USERPROFILE").ok()?);
+        rest = after;
+    }
+    let mut changed = !out.is_empty();
+    while let Some(open) = rest.find('%') {
+        let Some(length) = rest[open + 1..].find('%') else {
+            break;
+        };
+        let name = &rest[open + 1..open + 1 + length];
+        let value = (!name.is_empty() && !name.contains(['\\', '/', ' ']))
+            .then(|| std::env::var(name).ok())
+            .flatten();
+        match value {
+            Some(value) => {
+                out.push_str(&rest[..open]);
+                out.push_str(&value);
+                rest = &rest[open + length + 2..];
+                changed = true;
+            }
+            None => {
+                out.push_str(&rest[..=open]);
+                rest = &rest[open + 1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    changed.then_some(out)
 }
 
 fn notice_with_summary(summary: &str, notice: &str) -> String {
@@ -4356,35 +4497,72 @@ fn notice_with_summary(summary: &str, notice: &str) -> String {
 }
 
 pub(crate) fn copy_to_clipboard(hwnd: HWND, text: &str) -> bool {
-    let units: Vec<u16> = text.encode_utf16().chain([0]).collect();
-    let bytes = units.len() * size_of::<u16>();
+    let bytes = text
+        .encode_utf16()
+        .chain([0])
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    set_clipboard(hwnd, vec![(u32::from(CF_UNICODETEXT), bytes)])
+}
+
+fn copy_files_to_clipboard(hwnd: HWND, paths: &[&Path]) -> bool {
+    let mut formats = vec![(u32::from(CF_HDROP), file_drop(paths))];
+    let drop_effect = unsafe { RegisterClipboardFormatW(wide("Preferred DropEffect").as_ptr()) };
+    if drop_effect != 0 {
+        formats.push((drop_effect, DROPEFFECT_COPY.to_le_bytes().to_vec()));
+    }
+    set_clipboard(hwnd, formats)
+}
+
+fn file_drop(paths: &[&Path]) -> Vec<u8> {
+    let names_offset = size_of::<DROPFILES>() as u32;
+    let drop_point_and_client_flag = [0u8; size_of::<POINT>() + size_of::<i32>()];
+    let wide_names = 1i32;
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&names_offset.to_le_bytes());
+    bytes.extend_from_slice(&drop_point_and_client_flag);
+    bytes.extend_from_slice(&wide_names.to_le_bytes());
+    for path in paths {
+        for unit in path.as_os_str().encode_wide().chain([0]) {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+    }
+    bytes.extend_from_slice(&0u16.to_le_bytes());
+    bytes
+}
+
+fn set_clipboard(hwnd: HWND, formats: Vec<(u32, Vec<u8>)>) -> bool {
     unsafe {
         if OpenClipboard(hwnd) == 0 {
             return false;
         }
-        let ok = EmptyClipboard() != 0 && {
-            let handle = GlobalAlloc(GMEM_MOVEABLE, bytes);
-            if handle.is_null() {
-                false
-            } else {
-                let locked = GlobalLock(handle) as *mut u16;
-                if locked.is_null() {
-                    GlobalFree(handle);
-                    false
-                } else {
-                    std::ptr::copy_nonoverlapping(units.as_ptr(), locked, units.len());
-                    GlobalUnlock(handle);
-                    if SetClipboardData(u32::from(CF_UNICODETEXT), handle).is_null() {
-                        GlobalFree(handle);
-                        false
-                    } else {
-                        true
-                    }
-                }
-            }
-        };
+        let ok = EmptyClipboard() != 0
+            && formats
+                .iter()
+                .all(|(format, data)| place_on_clipboard(*format, data));
         CloseClipboard();
         ok
+    }
+}
+
+unsafe fn place_on_clipboard(format: u32, data: &[u8]) -> bool {
+    unsafe {
+        let handle = GlobalAlloc(GMEM_MOVEABLE, data.len());
+        if handle.is_null() {
+            return false;
+        }
+        let locked = GlobalLock(handle) as *mut u8;
+        if locked.is_null() {
+            GlobalFree(handle);
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(data.as_ptr(), locked, data.len());
+        GlobalUnlock(handle);
+        if SetClipboardData(format, handle).is_null() {
+            GlobalFree(handle);
+            return false;
+        }
+        true
     }
 }
 
@@ -4592,7 +4770,72 @@ fn composing(edit: HWND) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{notice_with_summary, word_start};
+    use super::{
+        direct_path_candidate, expand_path_variables, file_drop, notice_with_summary, word_start,
+    };
+
+    #[test]
+    fn typed_paths_expand_environment_variables_and_home() {
+        let home = std::env::var("USERPROFILE").unwrap();
+        let windows = std::env::var("WINDIR").unwrap();
+        assert_eq!(expand_path_variables("~").as_deref(), Some(home.as_str()));
+        assert_eq!(
+            expand_path_variables("~\\Downloads"),
+            Some(format!("{home}\\Downloads"))
+        );
+        assert_eq!(
+            expand_path_variables("%windir%\\System32"),
+            Some(format!("{windows}\\System32"))
+        );
+        assert_eq!(
+            expand_path_variables("\"%WinDir%\" and 50%"),
+            Some(format!("\"{windows}\" and 50%"))
+        );
+        assert_eq!(expand_path_variables("~abc"), None);
+        assert_eq!(expand_path_variables("50% off 20%"), None);
+        assert_eq!(expand_path_variables("%GONAVO_MISSING_VARIABLE%\\x"), None);
+        assert_eq!(expand_path_variables("plain words"), None);
+        assert!(direct_path_candidate("%WINDIR%").is_some());
+        assert!(direct_path_candidate("%windir%\\System32").is_some());
+        assert!(direct_path_candidate("\"%windir%\"").is_some());
+        assert!(direct_path_candidate("~").is_some());
+        assert!(direct_path_candidate("%GONAVO_MISSING_VARIABLE%").is_none());
+    }
+    use std::path::Path;
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::System::Memory::{
+        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
+    };
+    use windows_sys::Win32::UI::Shell::DragQueryFileW;
+
+    #[test]
+    fn copied_files_read_back_through_the_shell_drop_list() {
+        let paths = [
+            Path::new(r"C:\Windows"),
+            Path::new(r"D:\Tài liệu\ảnh chụp 1.png"),
+        ];
+        let bytes = file_drop(&paths);
+        unsafe {
+            let handle = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+            assert!(!handle.is_null());
+            let locked = GlobalLock(handle) as *mut u8;
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), locked, bytes.len());
+            GlobalUnlock(handle);
+            assert_eq!(DragQueryFileW(handle, u32::MAX, std::ptr::null_mut(), 0), 2);
+            for (index, path) in paths.iter().enumerate() {
+                let length = DragQueryFileW(handle, index as u32, std::ptr::null_mut(), 0);
+                let mut name = vec![0u16; length as usize + 1];
+                let copied =
+                    DragQueryFileW(handle, index as u32, name.as_mut_ptr(), name.len() as u32);
+                assert_eq!(copied, length);
+                assert_eq!(
+                    String::from_utf16_lossy(&name[..length as usize]),
+                    path.to_string_lossy()
+                );
+            }
+            GlobalFree(handle);
+        }
+    }
 
     #[test]
     fn adds_the_release_summary_to_update_notices_within_the_balloon_limit() {
