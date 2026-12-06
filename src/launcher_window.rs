@@ -14,6 +14,7 @@ use crate::launcher::{self, Candidate, Hotkey, Kind};
 use crate::pipe::wide;
 use crate::settings::{GlassStyle, Settings};
 use crate::settings_window;
+use crate::symbols::{self, Symbol};
 use crate::update::{self, Release};
 use crate::usage::{self, Learned, Usage};
 use crate::web;
@@ -33,17 +34,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 use unicode_normalization::UnicodeNormalization;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_HOLLOW,
-    D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP,
+    D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_ALIASED, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_OPTIONS_NONE,
-    D2D1_BITMAP_PROPERTIES1, D2D1_CAP_STYLE_ROUND, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
-    D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
-    D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1, D2D1_LINE_JOIN_ROUND,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
-    D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, ID2D1Bitmap1, ID2D1Brush, ID2D1DeviceContext, ID2D1Factory,
-    ID2D1GradientStopCollection, ID2D1LinearGradientBrush, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    D2D1_BITMAP_PROPERTIES1, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_EXTEND_MODE_CLAMP, D2D1_GAMMA_2_2,
+    D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_LAYER_OPTIONS1_NONE, D2D1_LAYER_PARAMETERS1,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    ID2D1Bitmap1, ID2D1Brush, ID2D1DeviceContext, ID2D1GradientStopCollection,
+    ID2D1LinearGradientBrush, ID2D1RenderTarget, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -154,11 +154,14 @@ const APPS_TTL: Duration = Duration::from_secs(60);
 const BOOKMARKS_TTL: Duration = Duration::from_secs(60);
 const MODE_SHORTCUTS: [(&str, &str); 4] =
     [("Ctrl", "1"), ("Ctrl", "2"), ("Ctrl", "3"), ("Ctrl", "4")];
-const ACTION_GLYPH: usize = 2;
-const WEB_GLYPH: usize = 4;
-const CALC_GLYPH: usize = 5;
-const GEAR_GLYPH: usize = 6;
-const BOOKMARK_GLYPH: usize = 7;
+const MODE_TILES: [(Symbol, u32); 4] = [
+    (Symbol::Apps, 0x5E5CE6),
+    (Symbol::Folder, 0x0A84FF),
+    (Symbol::Bolt, 0xAF52DE),
+    (Symbol::Clipboard, 0x30B0C7),
+];
+const MODE_TILE: f32 = 28.0;
+const GEAR_SIZE: f32 = 22.0;
 const CHIPS: [Category; 5] = [
     Category::Document,
     Category::Folder,
@@ -3135,7 +3138,7 @@ impl Ui {
                     ..theme.muted
                 }
             };
-            painter.glyph(GEAR_GLYPH, cx, cy, icon_color)?;
+            painter.symbol(Symbol::Gear, cx, cy, GEAR_SIZE, icon_color)?;
             return Ok(());
         }
         let caret = field.end;
@@ -3322,7 +3325,7 @@ impl Ui {
         let name = self.mode_name(index);
         let (modifier, key) = MODE_SHORTCUTS[index];
         let middle = (area.top + area.bottom) / 2.0;
-        painter.glyph(index, area.left + 24.0, middle, theme.text)?;
+        mode_tile(painter, index, area)?;
         let x = area.left + 58.0;
         let height = area.bottom - area.top;
         let title = fonts.layout(&utf16(name), &fonts.title, area.right - 110.0 - x, height)?;
@@ -3347,39 +3350,8 @@ impl Ui {
         let top = area.top;
         let middle = top + ROW / 2.0;
         let icon = rect(area.left + 18.0, middle - ICON / 2.0, ICON, ICON);
-        if key == "glyph:web" || key == "glyph:bookmark" || key == "glyph:calc" {
-            let fill = if theme.glass {
-                if key == "glyph:bookmark" {
-                    color(0.96, 0.62, 0.08, 0.28)
-                } else {
-                    D2D1_COLOR_F {
-                        a: 0.28,
-                        ..theme.accent
-                    }
-                }
-            } else {
-                theme.tile
-            };
-            let glyph = match key {
-                "glyph:calc" => CALC_GLYPH,
-                "glyph:bookmark" => BOOKMARK_GLYPH,
-                _ => WEB_GLYPH,
-            };
-            painter.round(icon, ICON * 0.225, fill)?;
-            painter.glyph(
-                glyph,
-                (icon.left + icon.right) / 2.0,
-                (icon.top + icon.bottom) / 2.0,
-                theme.text,
-            )?;
-        } else if key.starts_with("glyph:") {
-            painter.round(icon, ICON * 0.225, theme.tile)?;
-            painter.glyph(
-                ACTION_GLYPH,
-                (icon.left + icon.right) / 2.0,
-                (icon.top + icon.bottom) / 2.0,
-                theme.text,
-            )?;
+        if let Some((symbol, tint)) = glyph_tile(key) {
+            painter.tile(symbol, icon, tint)?;
         } else {
             self.draw_icon(painter, icons, key, icon, &item.name)?;
         }
@@ -3637,46 +3609,6 @@ impl<'a> Painter<'a> {
         Ok(())
     }
 
-    fn path(
-        &self,
-        points: &[(f32, f32)],
-        closed: bool,
-        color: D2D1_COLOR_F,
-    ) -> windows::core::Result<()> {
-        let factory: ID2D1Factory = unsafe { self.context.GetFactory() }?;
-        let geometry = unsafe { factory.CreatePathGeometry() }?;
-        let sink = unsafe { geometry.Open() }?;
-        let point = |(x, y): (f32, f32)| Vector2 { X: x, Y: y };
-        unsafe {
-            sink.BeginFigure(point(points[0]), D2D1_FIGURE_BEGIN_HOLLOW);
-            for &next in &points[1..] {
-                sink.AddLine(point(next));
-            }
-            sink.EndFigure(if closed {
-                D2D1_FIGURE_END_CLOSED
-            } else {
-                D2D1_FIGURE_END_OPEN
-            });
-            sink.Close()?;
-        }
-        let style = unsafe {
-            factory.CreateStrokeStyle(
-                &D2D1_STROKE_STYLE_PROPERTIES {
-                    startCap: D2D1_CAP_STYLE_ROUND,
-                    endCap: D2D1_CAP_STYLE_ROUND,
-                    lineJoin: D2D1_LINE_JOIN_ROUND,
-                    ..Default::default()
-                },
-                None,
-            )
-        }?;
-        unsafe {
-            self.context
-                .DrawGeometry(&geometry, self.color(color), 1.6, &style)
-        };
-        Ok(())
-    }
-
     fn keycap(
         &self,
         fonts: &Fonts,
@@ -3710,179 +3642,31 @@ impl<'a> Painter<'a> {
         Ok(area.left)
     }
 
-    fn glyph(
+    fn symbol(
         &self,
-        index: usize,
+        symbol: Symbol,
         x: f32,
         y: f32,
-        color: D2D1_COLOR_F,
+        size: f32,
+        tint: D2D1_COLOR_F,
     ) -> windows::core::Result<()> {
-        let at = |points: &[(f32, f32)]| -> Vec<(f32, f32)> {
-            points.iter().map(|(dx, dy)| (x + dx, y + dy)).collect()
-        };
-        match index {
-            0 => {
-                for (dx, dy) in [(-10.0, -10.0), (2.0, -10.0), (-10.0, 2.0), (2.0, 2.0)] {
-                    self.outline(rect(x + dx, y + dy, 8.0, 8.0), 2.2, color, 1.6);
-                }
-            }
-            1 => {
-                self.path(
-                    &at(&[
-                        (-11.0, -7.0),
-                        (-4.0, -7.0),
-                        (-2.0, -4.5),
-                        (11.0, -4.5),
-                        (11.0, 8.0),
-                        (-11.0, 8.0),
-                    ]),
-                    true,
-                    color,
-                )?;
-                self.path(&at(&[(-11.0, -1.5), (11.0, -1.5)]), false, color)?;
-            }
-            2 => {
-                self.path(
-                    &at(&[
-                        (2.5, -11.0),
-                        (-7.5, 1.5),
-                        (-0.5, 1.5),
-                        (-2.5, 11.0),
-                        (7.5, -1.5),
-                        (0.5, -1.5),
-                    ]),
-                    true,
-                    color,
-                )?;
-            }
-            4 => {
-                let target: &ID2D1RenderTarget = self.context;
-                let brush = self.color(color);
-                let radius = 9.5;
-                let outer = D2D1_ELLIPSE {
-                    point: Vector2 { X: x, Y: y },
-                    radiusX: radius,
-                    radiusY: radius,
-                };
-                let meridian = D2D1_ELLIPSE {
-                    point: Vector2 { X: x, Y: y },
-                    radiusX: 4.5,
-                    radiusY: radius,
-                };
-                unsafe {
-                    target.DrawEllipse(&outer, brush, 1.4, None);
-                    target.DrawEllipse(&meridian, brush, 1.3, None);
-                    target.DrawLine(
-                        Vector2 {
-                            X: x - radius,
-                            Y: y,
-                        },
-                        Vector2 {
-                            X: x + radius,
-                            Y: y,
-                        },
-                        brush,
-                        1.3,
-                        None,
-                    );
-                    target.DrawLine(
-                        Vector2 {
-                            X: x - 8.2,
-                            Y: y - 4.5,
-                        },
-                        Vector2 {
-                            X: x + 8.2,
-                            Y: y - 4.5,
-                        },
-                        brush,
-                        1.2,
-                        None,
-                    );
-                    target.DrawLine(
-                        Vector2 {
-                            X: x - 8.2,
-                            Y: y + 4.5,
-                        },
-                        Vector2 {
-                            X: x + 8.2,
-                            Y: y + 4.5,
-                        },
-                        brush,
-                        1.2,
-                        None,
-                    );
-                }
-            }
-            5 => {
-                self.outline(rect(x - 8.0, y - 9.5, 16.0, 19.0), 2.8, color, 1.5);
-                self.path(&at(&[(-4.5, -5.0), (4.5, -5.0)]), false, color)?;
-                self.path(&at(&[(-4.5, 0.5), (4.5, 0.5)]), false, color)?;
-                self.path(&at(&[(-4.5, 5.0), (4.5, 5.0)]), false, color)?;
-            }
-            7 => {
-                self.path(
-                    &at(&[
-                        (-6.5, -9.5),
-                        (6.5, -9.5),
-                        (6.5, 9.5),
-                        (0.0, 4.5),
-                        (-6.5, 9.5),
-                    ]),
-                    true,
-                    color,
-                )?;
-            }
-            6 => {
-                let target: &ID2D1RenderTarget = self.context;
-                let brush = self.color(color);
-                let inner = D2D1_ELLIPSE {
-                    point: Vector2 { X: x, Y: y },
-                    radiusX: 3.1,
-                    radiusY: 3.1,
-                };
-                let ring = D2D1_ELLIPSE {
-                    point: Vector2 { X: x, Y: y },
-                    radiusX: 6.4,
-                    radiusY: 6.4,
-                };
-                unsafe {
-                    target.DrawEllipse(&inner, brush, 1.5, None);
-                    target.DrawEllipse(&ring, brush, 1.5, None);
-                    for step in 0..8 {
-                        let angle = (step as f32) * std::f32::consts::FRAC_PI_4;
-                        let (sin, cos) = angle.sin_cos();
-                        target.DrawLine(
-                            Vector2 {
-                                X: x + cos * 6.4,
-                                Y: y + sin * 6.4,
-                            },
-                            Vector2 {
-                                X: x + cos * 8.9,
-                                Y: y + sin * 8.9,
-                            },
-                            brush,
-                            1.8,
-                            None,
-                        );
-                    }
-                }
-            }
-            _ => {
-                self.path(
-                    &at(&[
-                        (-5.0, 4.0),
-                        (-11.0, 4.0),
-                        (-11.0, -8.0),
-                        (5.0, -8.0),
-                        (5.0, -2.0),
-                    ]),
-                    false,
-                    color,
-                )?;
-                self.outline(rect(x - 5.0, y - 2.0, 16.0, 11.0), 2.0, color, 1.6);
-            }
+        symbols::draw(self.context, &self.brush, symbol, (x, y), size, tint)
+    }
+
+    fn tile(&self, symbol: Symbol, area: D2D_RECT_F, tint: u32) -> windows::core::Result<()> {
+        if !self.theme.high_contrast {
+            return symbols::tile(self.context, &self.brush, symbol, area, symbols::rgb(tint));
         }
-        Ok(())
+        let width = area.right - area.left;
+        self.round(area, width * 0.225, self.theme.tile)?;
+        self.outline(area, width * 0.225, self.theme.text, 1.0);
+        self.symbol(
+            symbol,
+            (area.left + area.right) / 2.0,
+            (area.top + area.bottom) / 2.0,
+            width * 0.7,
+            self.theme.text,
+        )
     }
 
     fn outline(&self, area: D2D_RECT_F, radius: f32, color: D2D1_COLOR_F, width: f32) {
@@ -4240,6 +4024,27 @@ fn matched_ranges(name: &str, query: &str) -> Vec<DWRITE_TEXT_RANGE> {
         length: utf16_offsets[run_end + 1] - utf16_offsets[run_start],
     });
     ranges
+}
+
+fn glyph_tile(key: &str) -> Option<(Symbol, u32)> {
+    match key {
+        "glyph:web" => Some((Symbol::Globe, 0x0A84FF)),
+        "glyph:bookmark" => Some((Symbol::Bookmark, 0xFF9F0A)),
+        "glyph:calc" => Some((Symbol::Calculator, 0x636366)),
+        _ if key.starts_with("glyph:") => Some((Symbol::Bolt, 0xAF52DE)),
+        _ => None,
+    }
+}
+
+fn mode_tile(painter: &Painter, index: usize, area: D2D_RECT_F) -> windows::core::Result<()> {
+    let (symbol, tint) = MODE_TILES[index];
+    let middle = (area.top + area.bottom) / 2.0;
+    let half = MODE_TILE / 2.0;
+    painter.tile(
+        symbol,
+        rect(area.left + 24.0 - half, middle - half, MODE_TILE, MODE_TILE),
+        tint,
+    )
 }
 
 fn icon_source(item: &Candidate) -> (String, Source) {
@@ -5204,10 +5009,11 @@ mod tests {
                         .unwrap();
                     if mode_view {
                         painter
-                            .glyph(
-                                super::GEAR_GLYPH,
+                            .symbol(
+                                super::Symbol::Gear,
                                 super::WIDTH - 38.0,
                                 super::BAR / 2.0,
+                                super::GEAR_SIZE,
                                 theme.muted,
                             )
                             .unwrap();
@@ -5250,9 +5056,7 @@ mod tests {
                                 painter.round(area, 14.0, theme.selection).unwrap();
                             }
                             let mid = (area.top + area.bottom) / 2.0;
-                            painter
-                                .glyph(index, area.left + 24.0, mid, theme.text)
-                                .unwrap();
+                            super::mode_tile(&painter, index, area).unwrap();
                             let title = fonts
                                 .layout(
                                     &super::utf16(label),
@@ -5321,35 +5125,12 @@ mod tests {
                                 super::ICON,
                                 super::ICON,
                             );
-                            let fill = if item.kind == super::Kind::Bookmark && theme.glass {
-                                super::color(0.96, 0.62, 0.08, 0.28)
-                            } else if item.kind.is_link() || item.kind == super::Kind::Calc {
-                                if theme.glass {
-                                    super::D2D1_COLOR_F {
-                                        a: 0.28,
-                                        ..theme.accent
-                                    }
-                                } else {
-                                    theme.tile
-                                }
-                            } else {
-                                theme.tile
-                            };
-                            painter.round(icon, super::ICON * 0.225, fill).unwrap();
-                            if item.kind.is_link() || item.kind == super::Kind::Calc {
-                                let glyph = match item.kind {
-                                    super::Kind::Calc => super::CALC_GLYPH,
-                                    super::Kind::Bookmark => super::BOOKMARK_GLYPH,
-                                    _ => super::WEB_GLYPH,
-                                };
-                                painter
-                                    .glyph(
-                                        glyph,
-                                        (icon.left + icon.right) / 2.0,
-                                        (icon.top + icon.bottom) / 2.0,
-                                        theme.text,
-                                    )
-                                    .unwrap();
+                            let (key, _) = super::icon_source(item);
+                            match super::glyph_tile(&key) {
+                                Some((symbol, tint)) => painter.tile(symbol, icon, tint).unwrap(),
+                                None => painter
+                                    .round(icon, super::ICON * 0.225, theme.tile)
+                                    .unwrap(),
                             }
                             let x = area.left + 68.0;
                             let right_pad = match (item.kind.is_link(), active) {

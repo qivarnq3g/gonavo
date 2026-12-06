@@ -6,6 +6,7 @@ use crate::i18n::{
 use crate::notes::{self, Notes};
 use crate::pipe::wide;
 use crate::settings::{self, ALL_GLASS_STYLES, HOTKEYS, Settings};
+use crate::symbols::{self, Symbol};
 use crate::update::{self, Release};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -15,8 +16,7 @@ use std::thread;
 use std::time::Instant;
 use windows::Win32::Foundation::HWND as WinHwnd;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP,
-    D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::DirectWrite::*;
@@ -71,14 +71,13 @@ const ICON_ROW_H: f32 = 46.0;
 const GROUP_R: f32 = 12.0;
 const CONTENT_TOP: f32 = 62.0;
 const TOGGLE_MS: f32 = 160.0;
-const PAGE_ICONS: [(u16, u32); 4] = [
-    (0xE713, 0x6366F1),
-    (0xE721, 0x0A84FF),
-    (0xE895, 0x34C759),
-    (0xE946, 0x32ADE6),
+const PAGE_ICONS: [(Symbol, u32); 4] = [
+    (Symbol::Gear, 0x6366F1),
+    (Symbol::Magnifier, 0x0A84FF),
+    (Symbol::Sync, 0x34C759),
+    (Symbol::Info, 0x32ADE6),
 ];
 const FAMILIES: [&str; 4] = ["SF Pro Text", "Inter", "Segoe UI Variable Text", "Segoe UI"];
-const ICON_FAMILIES: [&str; 2] = ["Segoe Fluent Icons", "Segoe MDL2 Assets"];
 const AUTHOR_NAME: &str = "Hoàng Việt Quang (@qivarnq3g)";
 const AUTHOR_URL: &str = "https://github.com/qivarnq3g";
 const FEEDBACK_URL: &str = "https://www.facebook.com/qivarn";
@@ -184,7 +183,6 @@ struct Fonts {
     hero: IDWriteTextFormat,
     centered: IDWriteTextFormat,
     centered_small: IDWriteTextFormat,
-    glyph: IDWriteTextFormat,
 }
 
 struct Surface {
@@ -510,7 +508,6 @@ impl Fonts {
             &collection,
             &["SF Pro Display", "SF Pro Text", "Inter", "Segoe UI"],
         );
-        let icons = pick(&collection, &ICON_FAMILIES);
         let regular = if text == "SF Pro Text" {
             DWRITE_FONT_WEIGHT_NORMAL
         } else {
@@ -561,7 +558,6 @@ impl Fonts {
             hero: make(&display, 22.0, DWRITE_FONT_WEIGHT_BOLD, center, false)?,
             centered: make(&text, 13.0, regular, center, false)?,
             centered_small: make(&text, 11.0, regular, center, true)?,
-            glyph: make(&icons, 12.0, DWRITE_FONT_WEIGHT_NORMAL, center, false)?,
             factory,
         })
     }
@@ -704,31 +700,8 @@ impl Window {
             unsafe { hwnd_target.SetDpi(dpi, dpi) };
             let target: ID2D1RenderTarget = windows::core::Interface::cast(&hwnd_target).ok()?;
             let brush = unsafe { target.CreateSolidColorBrush(&white(1.0), None) }.ok()?;
-            let make_logo = |logical: f32| -> Option<ID2D1Bitmap> {
-                let size = (logical * dpi / 96.0).round() as u32;
-                let pixels = premultiplied(crate::logo::pixels(size));
-                unsafe {
-                    target.CreateBitmap(
-                        D2D_SIZE_U {
-                            width: size,
-                            height: size,
-                        },
-                        Some(pixels.as_ptr().cast()),
-                        size * 4,
-                        &D2D1_BITMAP_PROPERTIES {
-                            pixelFormat: D2D1_PIXEL_FORMAT {
-                                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                            },
-                            dpiX: dpi,
-                            dpiY: dpi,
-                        },
-                    )
-                }
-                .ok()
-            };
-            let logo = make_logo(34.0);
-            let logo_large = make_logo(72.0);
+            let logo = logo_bitmap(&target, 34.0, dpi);
+            let logo_large = logo_bitmap(&target, 72.0, dpi);
             self.surface = Some(Surface {
                 hwnd_target,
                 target,
@@ -752,7 +725,6 @@ impl Window {
         let painter = Painter {
             target: &target,
             brush: &brush,
-            fonts: &self.fonts,
         };
         let mut hits = Vec::new();
         unsafe {
@@ -1105,7 +1077,7 @@ impl Window {
                 let middle = (row.top + row.bottom) / 2.0;
                 painter.tile(
                     rect(x0 + 10.0, middle - 11.0, x0 + 32.0, middle + 11.0),
-                    0xEDA2,
+                    Symbol::Drive,
                     0x8E8E93,
                 );
                 let label = format_drive(lang, *letter, volume);
@@ -1136,7 +1108,7 @@ impl Window {
         let middle = (row.top + row.bottom) / 2.0;
         painter.tile(
             rect(x0 + 10.0, middle - 11.0, x0 + 32.0, middle + 11.0),
-            0xE774,
+            Symbol::Globe,
             0x0A84FF,
         );
         painter.text(
@@ -1417,11 +1389,11 @@ impl Window {
         let foreground = if copied { success } else { pal.text };
         let content_w = 20.0 + self.fonts.width(label, &self.fonts.body);
         let start = (pill.left + pill.right - content_w) / 2.0;
-        let glyph = if copied { 0xE73E } else { 0xE8C8 };
-        painter.text(
-            &String::from_utf16_lossy(&[glyph]),
-            &self.fonts.glyph,
-            rect(start, pill.top, start + 14.0, pill.bottom),
+        let glyph = if copied { Symbol::Check } else { Symbol::Copy };
+        painter.symbol(
+            glyph,
+            (start + 7.0, (pill.top + pill.bottom) / 2.0),
+            15.0,
             foreground,
         );
         painter.text(
@@ -1434,28 +1406,34 @@ impl Window {
         hits.push((Hit::OpenEmail, link));
     }
 
-    fn update_status(&self, lang: Language) -> (String, u32, u16) {
+    fn update_status(&self, lang: Language) -> (String, u32, Symbol) {
         let text = strings(lang);
         let (message, tint, glyph) = match &self.update_state {
             UpdateState::Idle | UpdateState::UpToDate if self.just_updated => (
                 format_update_done(lang, update::CURRENT_VERSION),
                 0x34C759,
-                0xE73E,
+                Symbol::Check,
             ),
-            UpdateState::Idle => (text.update_idle.to_owned(), 0x8E8E93, 0xE895),
-            UpdateState::Checking => (text.update_checking.to_owned(), 0x8E8E93, 0xE895),
-            UpdateState::UpToDate => (text.update_uptodate.to_owned(), 0x34C759, 0xE73E),
+            UpdateState::Idle => (text.update_idle.to_owned(), 0x8E8E93, Symbol::Sync),
+            UpdateState::Checking => (text.update_checking.to_owned(), 0x8E8E93, Symbol::Sync),
+            UpdateState::UpToDate => (text.update_uptodate.to_owned(), 0x34C759, Symbol::Check),
             UpdateState::Available(release) => (
                 format_update_available(lang, &release.version),
                 0x0A84FF,
-                0xE896,
+                Symbol::Download,
             ),
-            UpdateState::Downloading(_) => (text.update_downloading.to_owned(), 0x0A84FF, 0xE896),
-            UpdateState::Launched => (text.update_launched.to_owned(), 0x0A84FF, 0xE896),
-            UpdateState::CheckFailed => (text.update_failed.to_owned(), 0xFF9500, 0xE7BA),
-            UpdateState::InstallFailed(_) => {
-                (text.update_install_failed.to_owned(), 0xFF9500, 0xE7BA)
-            }
+            UpdateState::Downloading(_) => (
+                text.update_downloading.to_owned(),
+                0x0A84FF,
+                Symbol::Download,
+            ),
+            UpdateState::Launched => (text.update_launched.to_owned(), 0x0A84FF, Symbol::Download),
+            UpdateState::CheckFailed => (text.update_failed.to_owned(), 0xFF9500, Symbol::Warning),
+            UpdateState::InstallFailed(_) => (
+                text.update_install_failed.to_owned(),
+                0xFF9500,
+                Symbol::Warning,
+            ),
         };
         (
             message.trim_end_matches(['.', '\u{3002}']).to_owned(),
@@ -1958,10 +1936,33 @@ fn premultiplied(mut pixels: Vec<u8>) -> Vec<u8> {
     pixels
 }
 
+fn logo_bitmap(target: &ID2D1RenderTarget, logical: f32, dpi: f32) -> Option<ID2D1Bitmap> {
+    let size = (logical * dpi / 96.0).round() as u32;
+    let pixels = premultiplied(crate::logo::pixels(size));
+    unsafe {
+        target.CreateBitmap(
+            D2D_SIZE_U {
+                width: size,
+                height: size,
+            },
+            Some(pixels.as_ptr().cast()),
+            size * 4,
+            &D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: dpi,
+                dpiY: dpi,
+            },
+        )
+    }
+    .ok()
+}
+
 struct Painter<'a> {
     target: &'a ID2D1RenderTarget,
     brush: &'a ID2D1SolidColorBrush,
-    fonts: &'a Fonts,
 }
 
 impl Painter<'_> {
@@ -2056,56 +2057,14 @@ impl Painter<'_> {
         };
     }
 
-    fn tile(&self, area: D2D_RECT_F, glyph: u16, tint: u32) {
-        let width = area.right - area.left;
-        let base = color(tint, 1.0);
-        let top = D2D1_COLOR_F {
-            r: (base.r * 1.08 + 0.05).min(1.0),
-            g: (base.g * 1.08 + 0.05).min(1.0),
-            b: (base.b * 1.08 + 0.05).min(1.0),
-            a: 1.0,
-        };
-        let stops = [
-            D2D1_GRADIENT_STOP {
-                position: 0.0,
-                color: top,
-            },
-            D2D1_GRADIENT_STOP {
-                position: 1.0,
-                color: base,
-            },
-        ];
-        let rounded = D2D1_ROUNDED_RECT {
-            rect: area,
-            radiusX: width * 0.24,
-            radiusY: width * 0.24,
-        };
-        let gradient = unsafe {
-            self.target
-                .CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)
+    fn tile(&self, area: D2D_RECT_F, symbol: Symbol, tint: u32) {
+        if symbols::tile(self.target, self.brush, symbol, area, color(tint, 1.0)).is_err() {
+            self.round(area, (area.right - area.left) * 0.24, color(tint, 1.0));
         }
-        .and_then(|collection| unsafe {
-            self.target.CreateLinearGradientBrush(
-                &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                    startPoint: Vector2 {
-                        X: 0.0,
-                        Y: area.top,
-                    },
-                    endPoint: Vector2 {
-                        X: 0.0,
-                        Y: area.bottom,
-                    },
-                },
-                None,
-                &collection,
-            )
-        });
-        match gradient {
-            Ok(gradient) => unsafe { self.target.FillRoundedRectangle(&rounded, &gradient) },
-            Err(_) => self.round(area, width * 0.24, base),
-        }
-        let symbol = String::from_utf16_lossy(&[glyph]);
-        self.text(&symbol, &self.fonts.glyph, area, white(1.0));
+    }
+
+    fn symbol(&self, symbol: Symbol, center: (f32, f32), size: f32, tint: D2D1_COLOR_F) {
+        let _ = symbols::draw(self.target, self.brush, symbol, center, size, tint);
     }
 
     fn clip(&self, area: D2D_RECT_F) {
@@ -2882,6 +2841,9 @@ mod tests {
                 unsafe { dc_target.BindDC(WinHdc(hdc), &sub) }.unwrap();
                 let target: ID2D1RenderTarget = windows::core::Interface::cast(&dc_target).unwrap();
                 let brush = unsafe { target.CreateSolidColorBrush(&white(1.0), None) }.unwrap();
+                let logo = logo_bitmap(&target, 34.0, dpi);
+                let logo_large = logo_bitmap(&target, 72.0, dpi);
+                assert!(logo.is_some() && logo_large.is_some());
                 let lang = window.lang();
                 let text = strings(lang);
                 let x0 = SIDE_W + 14.0;
@@ -2892,14 +2854,19 @@ mod tests {
                     let painter = Painter {
                         target: &target,
                         brush: &brush,
-                        fonts: &window.fonts,
                     };
                     let mut hits = Vec::new();
                     unsafe {
                         target.BeginDraw();
                         target.Clear(Some(&pal.content));
                     }
-                    window.draw(&painter, &pal, None, None, &mut hits);
+                    window.draw(
+                        &painter,
+                        &pal,
+                        logo.as_ref(),
+                        logo_large.as_ref(),
+                        &mut hits,
+                    );
                     unsafe { target.EndDraw(None, None) }.unwrap();
                     for (_, area) in &hits {
                         assert!(

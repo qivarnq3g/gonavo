@@ -2,6 +2,80 @@
 
 Each version starts with a short summary, followed by a list of changes, written in every interface language: Vietnamese, English, Simplified Chinese, Japanese, Russian, Korean, Spanish, French and German. Gonavo shows the section that matches its interface language in Settings > Updates, and the release workflow publishes the same section on GitHub Releases.
 
+## v0.2.24
+
+### Tiếng Việt
+
+Gonavo có biểu tượng mới theo phong cách kính lỏng (Liquid Glass) của macOS: một chiếc kính lúp bằng kính mờ với mũi tên › bên trong, trên nền xanh trời chuyển sang chàm, cùng bộ biểu tượng tự vẽ đồng bộ trong toàn bộ giao diện.
+
+- Biểu tượng ứng dụng mới xuất hiện ở thanh tác vụ, khay hệ thống, trình cài đặt, Cài đặt Gonavo và trang Giới thiệu. Ở cỡ nhỏ như khay hệ thống, biểu tượng tự lược bớt chi tiết để vẫn rõ nét.
+- Trong trình khởi chạy, bốn chế độ (Ứng dụng, Tệp, Thao tác, Bộ nhớ tạm) và các kết quả tìm trên web, dấu trang, máy tính, thao tác nay nằm trong ô kính màu riêng, dễ nhận ra hơn khi lướt danh sách.
+- Cài đặt Gonavo dùng bộ biểu tượng vector mới cho các trang, ổ đĩa, nút Sao chép và trạng thái cập nhật, không còn phụ thuộc phông biểu tượng của Windows nên hiển thị giống nhau trên mọi máy.
+
+### English
+
+Gonavo has a new icon in the style of macOS Liquid Glass: a frosted glass magnifier with a › arrow inside, on a sky-blue to indigo background, plus a matching set of hand-drawn symbols across the whole interface.
+
+- The new app icon appears on the taskbar, in the system tray, in Setup, in Gonavo Settings and on the About page. At small sizes such as the tray it drops fine detail so it stays crisp.
+- In the launcher, the four modes (Applications, Files, Actions, Clipboard) and web search, bookmark, calculator and action results now sit in their own colored glass tiles, making them easier to spot while scanning the list.
+- Gonavo Settings uses new vector symbols for its pages, drives, the Copy button and update status, and no longer depends on Windows icon fonts, so it looks the same on every PC.
+
+### 简体中文
+
+Gonavo 换上了 macOS 液态玻璃（Liquid Glass）风格的新图标：一枚内含 › 箭头的磨砂玻璃放大镜，背景由天蓝渐变到靛蓝，整个界面也换上了与之统一的自绘图标。
+
+- 新的应用图标会出现在任务栏、系统托盘、安装程序、Gonavo 设置和“关于”页面中。在托盘等小尺寸下，图标会自动简化细节以保持清晰。
+- 在启动器中，四种模式（应用、文件、操作、剪贴板）以及网页搜索、书签、计算器和操作结果现在都显示在各自的彩色玻璃图块中，浏览列表时更容易辨认。
+- Gonavo 设置的页面、硬盘、“复制”按钮和更新状态都改用新的矢量图标，不再依赖 Windows 图标字体，因此在每台电脑上显示效果一致。
+
+### 日本語
+
+Gonavo のアイコンが macOS の Liquid Glass スタイルに生まれ変わりました。スカイブルーからインディゴへのグラデーションの上に、› 矢印を収めたすりガラスの虫眼鏡を配し、インターフェース全体にも統一感のある自作アイコンを採用しました。
+
+- 新しいアプリ アイコンは、タスク バー、システム トレイ、セットアップ、Gonavo 設定、「情報」ページに表示されます。トレイなどの小さいサイズでは細部を省いて、くっきり見えるようにしています。
+- ランチャーでは、4 つのモード（アプリ、ファイル、アクション、クリップボード）と、Web 検索、ブックマーク、電卓、アクションの結果がそれぞれ色付きのガラス タイルに収まり、一覧を流し見しても見分けやすくなりました。
+- Gonavo 設定のページ、ドライブ、「コピー」ボタン、更新状態に新しいベクター アイコンを使い、Windows のアイコン フォントに依存しなくなったため、どの PC でも同じ見た目になります。
+
+### Русский
+
+У Gonavo новый значок в стиле macOS Liquid Glass: матовая стеклянная лупа со стрелкой › внутри на фоне от небесно-голубого к индиго, а также единый набор собственных значков во всём интерфейсе.
+
+- Новый значок приложения виден на панели задач, в области уведомлений, в установщике, в Настройках Gonavo и на странице «О программе». В малых размерах, например в области уведомлений, он упрощается, чтобы оставаться чётким.
+- В панели запуска четыре режима (Приложения, Файлы, Действия, Буфер обмена), а также результаты веб-поиска, закладок, калькулятора и действий теперь отображаются в собственных цветных стеклянных плитках, и их легче заметить при просмотре списка.
+- Настройки Gonavo используют новые векторные значки для страниц, дисков, кнопки «Копировать» и состояния обновления и больше не зависят от шрифтов значков Windows, поэтому выглядят одинаково на любом компьютере.
+
+### 한국어
+
+Gonavo의 아이콘이 macOS Liquid Glass 스타일로 새로워졌습니다. 하늘색에서 남색으로 이어지는 배경 위에 › 화살표를 담은 반투명 유리 돋보기를 올렸고, 화면 전체에도 이와 어울리는 직접 그린 아이콘을 적용했습니다.
+
+- 새 앱 아이콘은 작업 표시줄, 시스템 트레이, 설치 프로그램, Gonavo 설정과 정보 페이지에 표시됩니다. 트레이처럼 작은 크기에서는 세부 묘사를 줄여 선명하게 보입니다.
+- 런처의 네 가지 모드(앱, 파일, 작업, 클립보드)와 웹 검색, 북마크, 계산기, 작업 결과가 각자의 색 유리 타일에 표시되어 목록을 훑어볼 때 더 쉽게 구분됩니다.
+- Gonavo 설정의 페이지, 드라이브, 복사 버튼, 업데이트 상태에 새 벡터 아이콘을 사용하며, 더 이상 Windows 아이콘 글꼴에 의존하지 않아 어느 PC에서나 똑같이 보입니다.
+
+### Español
+
+Gonavo estrena un icono al estilo Liquid Glass de macOS: una lupa de cristal esmerilado con una flecha › en su interior, sobre un fondo que pasa del azul cielo al índigo, junto con un conjunto de símbolos dibujados a medida en toda la interfaz.
+
+- El nuevo icono de la aplicación aparece en la barra de tareas, en la bandeja del sistema, en el instalador, en Configuración de Gonavo y en la página Acerca de. En tamaños pequeños, como la bandeja, omite detalles finos para verse nítido.
+- En el lanzador, los cuatro modos (Aplicaciones, Archivos, Acciones, Portapapeles) y los resultados de búsqueda web, marcadores, calculadora y acciones aparecen ahora en sus propias fichas de cristal de color, más fáciles de distinguir al recorrer la lista.
+- Configuración de Gonavo usa nuevos símbolos vectoriales para sus páginas, unidades, el botón Copiar y el estado de actualización, y ya no depende de las fuentes de iconos de Windows, por lo que se ve igual en cualquier PC.
+
+### Français
+
+Gonavo adopte une nouvelle icône dans le style Liquid Glass de macOS : une loupe en verre dépoli contenant une flèche ›, sur un fond dégradé du bleu ciel à l’indigo, accompagnée d’un jeu de symboles dessinés sur mesure dans toute l’interface.
+
+- La nouvelle icône apparaît dans la barre des tâches, la zone de notification, le programme d’installation, les Paramètres Gonavo et la page À propos. Aux petites tailles, comme dans la zone de notification, elle simplifie ses détails pour rester nette.
+- Dans le lanceur, les quatre modes (Applications, Fichiers, Actions, Presse-papiers) ainsi que les résultats de recherche web, de favoris, de calculatrice et d’actions s’affichent désormais dans leurs propres tuiles de verre colorées, plus faciles à repérer en parcourant la liste.
+- Les Paramètres Gonavo utilisent de nouveaux symboles vectoriels pour les pages, les disques, le bouton Copier et l’état des mises à jour, et ne dépendent plus des polices d’icônes de Windows : l’affichage est identique sur tous les PC.
+
+### Deutsch
+
+Gonavo hat ein neues Symbol im Stil von macOS Liquid Glass: eine Lupe aus Milchglas mit einem ›-Pfeil darin, auf einem Hintergrund, der von Himmelblau in Indigo übergeht, dazu passende, selbst gezeichnete Symbole in der gesamten Oberfläche.
+
+- Das neue App-Symbol erscheint in der Taskleiste, im Infobereich, im Setup, in den Gonavo Einstellungen und auf der Seite „Über“. In kleinen Größen wie im Infobereich verzichtet es auf feine Details und bleibt so scharf.
+- Im Launcher stehen die vier Modi (Apps, Dateien, Aktionen, Zwischenablage) sowie Websuche-, Lesezeichen-, Rechner- und Aktionsergebnisse jetzt in eigenen farbigen Glaskacheln und sind beim Überfliegen der Liste leichter zu erkennen.
+- Die Gonavo Einstellungen verwenden neue Vektorsymbole für Seiten, Laufwerke, die Schaltfläche „Kopieren“ und den Update-Status und hängen nicht mehr von Windows-Symbolschriften ab, sodass sie auf jedem PC gleich aussehen.
+
 ## v0.2.23
 
 ### Tiếng Việt
