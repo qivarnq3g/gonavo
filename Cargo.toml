@@ -6,7 +6,6 @@ authors = ["Hoàng Việt Quang <qivarnq3g@gmail.com>"]
 description = "Fast Windows 10/11 NTFS file indexer and keyboard launcher written in Rust"
 license = "GPL-3.0-only"
 repository = "https://github.com/qivarnq3g/gonavo"
-homepage = "https://github.com/qivarnq3g/gonavo"
 readme = "README.md"
 keywords = ["windows", "launcher", "ntfs", "search", "spotlight"]
 categories = ["os::windows-apis", "command-line-utilities"]

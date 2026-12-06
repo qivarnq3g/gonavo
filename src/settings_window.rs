@@ -1949,7 +1949,7 @@ impl Window {
 }
 
 fn premultiplied(mut pixels: Vec<u8>) -> Vec<u8> {
-    for pixel in pixels.chunks_exact_mut(4) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
         let alpha = pixel[3] as u32;
         for channel in &mut pixel[..3] {
             *channel = ((*channel as u32 * alpha + 127) / 255) as u8;

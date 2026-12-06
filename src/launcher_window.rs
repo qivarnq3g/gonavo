@@ -1224,7 +1224,9 @@ impl Ui {
                     (SAMPLE_W * SAMPLE_H * 4) as usize,
                 );
                 let sum: f32 = pixels
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .map(|pixel| {
                         (0.0722 * pixel[0] as f32
                             + 0.7152 * pixel[1] as f32

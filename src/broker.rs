@@ -530,8 +530,10 @@ fn decode_paths(mut response: &[u8]) -> io::Result<Vec<PathBuf>> {
             .split_at_checked(length * 2)
             .ok_or_else(invalid_request)?;
         let name = raw
-            .chunks_exact(2)
-            .map(|unit| u16::from_le_bytes(unit.try_into().unwrap()))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&unit| u16::from_le_bytes(unit))
             .collect::<Vec<_>>();
         if name.contains(&0) {
             return Err(invalid_request());

@@ -645,8 +645,10 @@ fn parse_mft_record(record: &[u8]) -> Option<ParsedRecord> {
                     let namespace = data[65];
                     if namespace != NAMESPACE_DOS && 66 + name_len * 2 <= data.len() {
                         let name: Vec<u16> = data[66..66 + name_len * 2]
-                            .chunks_exact(2)
-                            .map(|pair| u16::from_le_bytes(pair.try_into().unwrap()))
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|&pair| u16::from_le_bytes(pair))
                             .collect();
                         if validate_name(&name).is_ok() {
                             names.push((parent, name));
@@ -777,8 +779,10 @@ fn walk_records(mut batch: &[u8], mut visit: impl FnMut(Record)) -> io::Result<(
         let name = record
             .get(name_offset..name_offset + name_length)
             .ok_or_else(invalid_data)?
-            .chunks_exact(2)
-            .map(|pair| u16::from_le_bytes(pair.try_into().unwrap()))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| u16::from_le_bytes(pair))
             .collect::<Vec<_>>();
         validate_name(&name)?;
         visit(Record {

@@ -1382,8 +1382,10 @@ impl Catalog {
             let mut bytes = [0; 510];
             reader.read_exact(&mut bytes[..usize::from(name_length) * 2])?;
             let name = bytes[..usize::from(name_length) * 2]
-                .chunks_exact(2)
-                .map(|pair| u16::from_le_bytes(pair.try_into().unwrap()))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&pair| u16::from_le_bytes(pair))
                 .collect::<Vec<_>>();
             validate_name(&name)?;
             let id = u64::from_le_bytes(record[..8].try_into().unwrap());

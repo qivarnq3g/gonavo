@@ -131,11 +131,13 @@ fn read(bitmap: HBITMAP) -> Option<(u32, u32, Vec<u8>)> {
     if lines == 0 {
         return None;
     }
-    let transparent = pixels.chunks_exact(4).all(|pixel| pixel[3] == 0);
+    let transparent = pixels.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 0);
     let straight = pixels
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .any(|pixel| pixel[0].max(pixel[1]).max(pixel[2]) > pixel[3]);
-    for pixel in pixels.chunks_exact_mut(4) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
         if transparent {
             pixel[3] = 255;
         } else if straight {
