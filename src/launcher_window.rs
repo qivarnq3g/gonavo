@@ -6,7 +6,8 @@ use crate::fuzzy;
 use crate::glass::{Scene, Shape};
 use crate::i18n::{
     Language, format_content_action, format_hotkey_busy_keep, format_hotkey_busy_start,
-    format_tray_update, format_update_available, format_update_notice, strings,
+    format_tray_update, format_update_available, format_update_done_notice, format_update_notice,
+    strings,
 };
 use crate::icons::{self, Image, Request, Source};
 use crate::launcher::{self, Candidate, Hotkey, Kind};
@@ -105,6 +106,7 @@ const TRAY_EVENT: u32 = WM_APP + 3;
 const SHOW_LAUNCHER: u32 = WM_APP + 5;
 const OPEN_SETTINGS: u32 = WM_APP + 6;
 static SETTINGS_AT_START: AtomicBool = AtomicBool::new(false);
+static UPDATED_AT_START: AtomicBool = AtomicBool::new(false);
 const MENU_OPEN: usize = 1;
 const MENU_SETTINGS: usize = 2;
 const MENU_EXIT: usize = 3;
@@ -469,6 +471,7 @@ pub fn start(background: bool, settings: bool) -> io::Result<()> {
         return Ok(());
     }
     SETTINGS_AT_START.store(settings, Ordering::Relaxed);
+    UPDATED_AT_START.store(update::record_launch(), Ordering::Relaxed);
     run(None, !background && !settings)
 }
 
@@ -711,17 +714,24 @@ fn run_window(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
             unsafe { PostMessageW(handle as HWND, WORK_DONE, 0, 0) };
         }
     });
+    let open_settings = SETTINGS_AT_START.swap(false, Ordering::Relaxed);
+    let updated = UPDATED_AT_START.swap(false, Ordering::Relaxed);
     if !registered {
         alert(&format_hotkey_busy_start(
             ui.lang.get(),
             &ui.hotkey.borrow().label,
         ));
         settings_window::open(hwnd);
-    } else if SETTINGS_AT_START.swap(false, Ordering::Relaxed) {
+    } else if updated && (visible || open_settings) {
+        settings_window::open_updates(hwnd);
+    } else if open_settings {
         settings_window::open(hwnd);
     } else if visible {
         ui.show(false);
     } else {
+        if updated {
+            ui.notify_updated();
+        }
         unsafe { SetTimer(hwnd, IDLE_TRIM_TIMER, IDLE_TRIM_MS, None) };
     }
     let mut message = MSG::default();
@@ -1259,8 +1269,7 @@ impl Ui {
         }
     }
 
-    fn notify_update(&self, release: &Release) -> bool {
-        let lang = self.lang.get();
+    fn balloon(&self, title: &str, body: &str) -> bool {
         let size = unsafe { GetSystemMetrics(SM_CXICON) } as u32;
         let mut data = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
@@ -1271,7 +1280,6 @@ impl Ui {
             hBalloonIcon: crate::logo::hicon(size),
             ..Default::default()
         };
-        let title = strings(lang).update_notice_title;
         for (slot, unit) in data
             .szInfoTitle
             .iter_mut()
@@ -1279,7 +1287,6 @@ impl Ui {
         {
             *slot = unit;
         }
-        let body = format_update_notice(lang, &release.version);
         for (slot, unit) in data.szInfo.iter_mut().zip(body.encode_utf16().take(255)) {
             *slot = unit;
         }
@@ -1288,6 +1295,23 @@ impl Ui {
             unsafe { DestroyIcon(data.hBalloonIcon) };
         }
         shown
+    }
+
+    fn notify_update(&self, release: &Release) -> bool {
+        let lang = self.lang.get();
+        let summary = crate::notes::for_language(&release.notes, lang).summary;
+        let body = notice_with_summary(&summary, &format_update_notice(lang, &release.version));
+        self.balloon(strings(lang).update_notice_title, &body)
+    }
+
+    fn notify_updated(&self) {
+        let lang = self.lang.get();
+        let summary = crate::notes::current(lang).summary;
+        let body = notice_with_summary(
+            &summary,
+            &format_update_done_notice(lang, update::CURRENT_VERSION),
+        );
+        self.balloon(strings(lang).update_done_title, &body);
     }
 
     fn sync_update(&self) {
@@ -4322,7 +4346,16 @@ fn direct_path_candidate(query: &str) -> Option<Candidate> {
     launcher::from_path(PathBuf::from(cleaned))
 }
 
-fn copy_to_clipboard(hwnd: HWND, text: &str) -> bool {
+fn notice_with_summary(summary: &str, notice: &str) -> String {
+    let summary = summary.lines().next().unwrap_or_default().trim();
+    let room = 140usize.min(255usize.saturating_sub(notice.encode_utf16().count() + 1));
+    if summary.is_empty() || room < 24 {
+        return notice.to_owned();
+    }
+    format!("{notice}\n{}", crate::notes::excerpt(summary, room))
+}
+
+pub(crate) fn copy_to_clipboard(hwnd: HWND, text: &str) -> bool {
     let units: Vec<u16> = text.encode_utf16().chain([0]).collect();
     let bytes = units.len() * size_of::<u16>();
     unsafe {
@@ -4559,7 +4592,23 @@ fn composing(edit: HWND) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::word_start;
+    use super::{notice_with_summary, word_start};
+
+    #[test]
+    fn adds_the_release_summary_to_update_notices_within_the_balloon_limit() {
+        let notice = "Phiên bản v0.2.22 đã sẵn sàng. Bấm vào đây để xem và cài đặt.";
+        assert_eq!(notice_with_summary("", notice), notice);
+        assert_eq!(
+            notice_with_summary("Có trang Cập nhật mới.\nDòng sau.", notice),
+            format!("{notice}\nCó trang Cập nhật mới.")
+        );
+        let long = notice_with_summary(&"Tóm tắt rất dài. ".repeat(40), notice);
+        assert!(long.starts_with(notice));
+        assert!(long.ends_with('\u{2026}'));
+        assert!(long.encode_utf16().count() <= 255);
+        let crowded = "x".repeat(240);
+        assert_eq!(notice_with_summary("Tóm tắt", &crowded), crowded);
+    }
 
     fn start(text: &str) -> usize {
         let units: Vec<u16> = text.encode_utf16().collect();

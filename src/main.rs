@@ -66,6 +66,14 @@ fn main() -> ExitCode {
                     update::CURRENT_VERSION,
                     release.version
                 );
+                let lang = gonavo::settings::Settings::load().resolved_language();
+                let notes = gonavo::notes::for_language(&release.notes, lang);
+                if !notes.summary.is_empty() {
+                    println!("\n{}", notes.summary);
+                }
+                for detail in &notes.details {
+                    println!("  - {detail}");
+                }
                 update::install_release(&release)
             }
             Err(error) => Err(error),

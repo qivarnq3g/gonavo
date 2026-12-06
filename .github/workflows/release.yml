@@ -19,6 +19,35 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Extract release notes from CHANGELOG.md
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { $env:INPUT_TAG }
+          if (-not $tag) { throw "Release tag is required" }
+          $ver = [regex]::Escape($tag.TrimStart('v', 'V'))
+          $heading = '^##\s+\[?v?' + $ver + '\]?(\s|$|\()'
+          $lines = @(Get-Content -LiteralPath CHANGELOG.md -Encoding utf8)
+          $start = -1
+          for ($i = 0; $i -lt $lines.Count; $i++) {
+            if ($lines[$i] -match $heading) { $start = $i + 1; break }
+          }
+          if ($start -lt 0) { throw "CHANGELOG.md has no section for $tag" }
+          $end = $lines.Count
+          for ($i = $start; $i -lt $lines.Count; $i++) {
+            if ($lines[$i] -match '^##\s') { $end = $i; break }
+          }
+          if ($end -le $start) { throw "CHANGELOG.md section for $tag is empty" }
+          $notes = ($lines[$start..($end - 1)] -join "`n").Trim()
+          if (-not $notes) { throw "CHANGELOG.md section for $tag is empty" }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          [IO.File]::WriteAllText((Join-Path $PWD 'dist/notes.md'), "$notes`n", [Text.UTF8Encoding]::new($false))
+          Get-Content -LiteralPath dist/notes.md -Encoding utf8
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -92,6 +121,9 @@ jobs:
           $exists = gh release view $env:RELEASE_TAG 2>$null
           if ($LASTEXITCODE -eq 0) {
             gh release upload $env:RELEASE_TAG $env:RELEASE_SETUP $env:RELEASE_PORTABLE dist\SHA256SUMS.txt --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed" }
+            gh release edit $env:RELEASE_TAG --notes-file dist\notes.md
           } else {
-            gh release create $env:RELEASE_TAG $env:RELEASE_SETUP $env:RELEASE_PORTABLE dist\SHA256SUMS.txt --title "Gonavo $env:RELEASE_TAG" --generate-notes
+            gh release create $env:RELEASE_TAG $env:RELEASE_SETUP $env:RELEASE_PORTABLE dist\SHA256SUMS.txt --title "Gonavo $env:RELEASE_TAG" --notes-file dist\notes.md
           }
+          if ($LASTEXITCODE -ne 0) { throw "Publishing the release failed" }

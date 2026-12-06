@@ -35,9 +35,11 @@ const POLL_INTERVAL: u64 = 10 * 60;
 const START_DELAY: Duration = Duration::from_secs(15);
 const STATUS_FILE: &str = "update.ini";
 const DOWNLOAD_PREFIX: &str = "gonavo-update-";
+const MAX_NOTES_BYTES: usize = 16 * 1024;
 
 static STATUS: Mutex<Option<Status>> = Mutex::new(None);
 static INSTALLING: AtomicBool = AtomicBool::new(false);
+static JUST_UPDATED: AtomicBool = AtomicBool::new(false);
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,6 +50,58 @@ pub struct Release {
     pub asset_url: Option<String>,
     pub asset_name: Option<String>,
     pub checksums_url: Option<String>,
+    pub notes: String,
+}
+
+pub fn release_page(version: &str) -> String {
+    format!("https://github.com/{REPO}/releases/tag/v{version}")
+}
+
+fn cap_notes(text: &str) -> String {
+    let text = text.trim();
+    if text.len() <= MAX_NOTES_BYTES {
+        return text.to_owned();
+    }
+    let mut end = MAX_NOTES_BYTES;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
+fn escape_value(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push(' '),
+            ch if ch.is_control() => {}
+            ch => out.push(ch),
+        }
+    }
+    out
+}
+
+fn unescape_value(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('\\') => out.push('\\'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -295,18 +349,21 @@ pub struct Status {
     pub checked: Option<u64>,
     pub release: Option<Release>,
     pub notified: Option<String>,
+    pub installed: Option<String>,
 }
 
 impl Status {
     pub fn parse(text: &str, current: &str) -> Self {
         let mut checked = None;
         let mut notified = None;
+        let mut installed = None;
         let mut tag = None;
         let mut version = None;
         let mut html_url = None;
         let mut asset_url = None;
         let mut asset_name = None;
         let mut checksums_url = None;
+        let mut notes = String::new();
         for line in text.lines() {
             let Some((key, value)) = line.split_once('=') else {
                 continue;
@@ -319,12 +376,14 @@ impl Status {
             match key.trim() {
                 "checked" => checked = value.parse().ok(),
                 "notified" => notified = Some(value.to_owned()),
+                "installed" => installed = Some(value.to_owned()),
                 "tag" => tag = Some(value.to_owned()),
                 "version" => version = Some(value.to_owned()),
                 "html_url" => html_url = trusted(),
                 "asset_url" => asset_url = trusted(),
                 "asset_name" => asset_name = Some(value.to_owned()),
                 "checksums_url" => checksums_url = trusted(),
+                "notes" => notes = cap_notes(&unescape_value(value)),
                 _ => {}
             }
         }
@@ -337,6 +396,7 @@ impl Status {
                     asset_url,
                     asset_name,
                     checksums_url,
+                    notes,
                 })
             }
             _ => None,
@@ -345,6 +405,7 @@ impl Status {
             checked,
             release,
             notified,
+            installed,
         }
     }
 
@@ -359,9 +420,11 @@ impl Status {
                 ("asset_url", release.asset_url.clone()),
                 ("asset_name", release.asset_name.clone()),
                 ("checksums_url", release.checksums_url.clone()),
+                ("notes", Some(escape_value(&release.notes))),
             ]);
         }
         fields.push(("notified", self.notified.clone()));
+        fields.push(("installed", self.installed.clone()));
         fields
             .into_iter()
             .filter_map(|(key, value)| {
@@ -389,6 +452,15 @@ impl Status {
         self.release
             .as_ref()
             .filter(|release| self.notified.as_deref() != Some(release.version.as_str()))
+    }
+
+    pub fn launched(&mut self, current: &str) -> bool {
+        let upgraded = match self.installed.as_deref() {
+            Some(previous) => is_newer(previous, current),
+            None => self.checked.is_some(),
+        };
+        self.installed = Some(current.to_owned());
+        upgraded
     }
 }
 
@@ -443,6 +515,26 @@ pub fn record(outcome: &CheckOutcome, seen: bool) -> Status {
 
 pub fn mark_notified(version: &str) {
     change_status(|status| status.notified = Some(version.to_owned()));
+}
+
+pub fn record_launch() -> bool {
+    let mut guard = STATUS.lock().unwrap_or_else(PoisonError::into_inner);
+    let status = guard.get_or_insert_with(load_status);
+    if status.installed.as_deref() == Some(CURRENT_VERSION) {
+        return false;
+    }
+    let upgraded = status.launched(CURRENT_VERSION);
+    let _ = save_status(status);
+    JUST_UPDATED.store(upgraded, Ordering::Release);
+    upgraded
+}
+
+pub fn just_updated() -> bool {
+    JUST_UPDATED.load(Ordering::Acquire)
+}
+
+pub fn clear_just_updated() {
+    JUST_UPDATED.store(false, Ordering::Release);
 }
 
 pub fn due(checked: Option<u64>, now: u64) -> bool {
@@ -753,6 +845,13 @@ pub fn parse_release_for(body: &str, portable: bool) -> Option<Release> {
             _ => None,
         })
         .unwrap_or_else(|| RELEASES_URL.to_owned());
+    let notes = fields
+        .iter()
+        .find_map(|(k, v)| match (k.as_str(), v) {
+            ("body", Value::String(s)) => Some(cap_notes(s)),
+            _ => None,
+        })
+        .unwrap_or_default();
     let mut best_asset: Option<(u8, String, String)> = None;
     let mut checksums_url = None;
     if let Some(Value::Array(assets)) = fields
@@ -819,6 +918,7 @@ pub fn parse_release_for(body: &str, portable: bool) -> Option<Release> {
         asset_url,
         asset_name,
         checksums_url,
+        notes,
     })
 }
 
@@ -830,6 +930,7 @@ enum Value {
 }
 
 struct Json<'a> {
+    text: &'a str,
     bytes: &'a [u8],
     pos: usize,
 }
@@ -837,6 +938,7 @@ struct Json<'a> {
 impl<'a> Json<'a> {
     fn new(input: &'a str) -> Self {
         Self {
+            text: input,
             bytes: input.as_bytes(),
             pos: 0,
         }
@@ -972,10 +1074,7 @@ impl<'a> Json<'a> {
                 }
                 _ => {
                     let start = self.pos - 1;
-                    let ch = std::str::from_utf8(&self.bytes[start..])
-                        .ok()?
-                        .chars()
-                        .next()?;
+                    let ch = self.text.get(start..)?.chars().next()?;
                     out.push(ch);
                     self.pos = start + ch.len_utf8();
                 }
@@ -1137,7 +1236,81 @@ mod tests {
             checksums_url: Some(format!(
                 "https://github.com/qivarnq3g/gonavo/releases/download/v{version}/SHA256SUMS.txt"
             )),
+            notes: String::new(),
         }
+    }
+
+    #[test]
+    fn reads_the_release_body_as_notes() {
+        let sample = r####"{
+            "tag_name": "v0.3.0",
+            "html_url": "https://github.com/qivarnq3g/gonavo/releases/tag/v0.3.0",
+            "body": "### Ti\u1ebfng Vi\u1ec7t\r\n\r\nT\u00f3m t\u1eaft \"m\u1edbi\".\r\n\r\n- \u0110\u1ea7u ti\u00ean \ud83d\ude80\n\n### English\n\nSummary.\n\n- First",
+            "assets": []
+        }"####;
+        let release = parse_release_for(sample, false).unwrap();
+        assert!(release.notes.starts_with("### Tiếng Việt\r\n"));
+        assert!(release.notes.contains("Đầu tiên 🚀"));
+        let notes = crate::notes::for_language(&release.notes, crate::i18n::Language::Vi);
+        assert_eq!(notes.summary, "Tóm tắt \"mới\".");
+        assert_eq!(notes.details, vec!["Đầu tiên 🚀".to_owned()]);
+        let without_body = r#"{"tag_name": "v0.3.0", "body": null, "assets": []}"#;
+        assert_eq!(parse_release_for(without_body, false).unwrap().notes, "");
+        let long = format!(
+            r#"{{"tag_name": "v0.3.0", "body": "{}", "assets": []}}"#,
+            "ệ".repeat(MAX_NOTES_BYTES)
+        );
+        let capped = parse_release_for(&long, false).unwrap().notes;
+        assert!(capped.len() <= MAX_NOTES_BYTES && capped.len() > MAX_NOTES_BYTES - 4);
+    }
+
+    #[test]
+    fn status_round_trips_release_notes_and_the_installed_version() {
+        let mut release = sample_release("0.3.0");
+        release.notes =
+            "### Tiếng Việt\n\nTóm tắt.\n\n- Đường dẫn C:\\new\\n\t- Mục \\\\ hai\r\n".to_owned();
+        let status = Status {
+            checked: Some(7),
+            release: Some(release),
+            notified: None,
+            installed: Some("0.2.21".to_owned()),
+        };
+        let rendered = status.render();
+        assert_eq!(rendered.lines().count(), 9);
+        let parsed = Status::parse(&rendered, "0.2.21");
+        assert_eq!(parsed.installed.as_deref(), Some("0.2.21"));
+        assert_eq!(
+            parsed.release.unwrap().notes,
+            "### Tiếng Việt\n\nTóm tắt.\n\n- Đường dẫn C:\\new\\n - Mục \\\\ hai"
+        );
+        assert_eq!(unescape_value("a\\qb\\"), "a\\qb\\");
+    }
+
+    #[test]
+    fn detects_the_first_launch_after_an_upgrade() {
+        let mut fresh = Status::default();
+        assert!(!fresh.launched("0.2.21"));
+        assert_eq!(fresh.installed.as_deref(), Some("0.2.21"));
+        assert!(!fresh.launched("0.2.21"));
+        let mut legacy = Status {
+            checked: Some(1),
+            ..Status::default()
+        };
+        assert!(legacy.launched("0.2.21"));
+        let mut upgraded = Status {
+            installed: Some("0.2.21".to_owned()),
+            ..Status::default()
+        };
+        assert!(upgraded.launched("0.2.22"));
+        let mut downgraded = Status {
+            installed: Some("0.2.22".to_owned()),
+            ..Status::default()
+        };
+        assert!(!downgraded.launched("0.2.21"));
+        assert_eq!(
+            release_page("0.2.21"),
+            "https://github.com/qivarnq3g/gonavo/releases/tag/v0.2.21"
+        );
     }
 
     #[test]
@@ -1173,6 +1346,7 @@ mod tests {
             checked: Some(1_765_000_000),
             release: Some(sample_release("0.3.0")),
             notified: Some("0.3.0".to_owned()),
+            installed: None,
         };
         assert_eq!(Status::parse(&status.render(), "0.2.18"), status);
         let empty = Status::default();
@@ -1186,6 +1360,7 @@ mod tests {
             checked: Some(42),
             release: Some(sample_release("0.3.0")),
             notified: None,
+            installed: None,
         };
         let text = status.render();
         assert_eq!(Status::parse(&text, "0.3.0").release, None);
@@ -1208,6 +1383,7 @@ mod tests {
             checked: None,
             release: Some(broken),
             notified: None,
+            installed: None,
         }
         .render();
         assert!(!rendered.contains("checked="));

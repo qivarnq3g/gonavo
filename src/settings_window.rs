@@ -1,12 +1,13 @@
 use crate::broker::fixed_drives;
 use crate::i18n::{
-    ALL_SETTINGS, CheckedDay, Language, format_drive, format_update_available,
-    format_update_last_checked, strings,
+    ALL_SETTINGS, CheckedDay, Language, format_drive, format_update_available, format_update_done,
+    format_update_last_checked, format_whats_new, strings,
 };
+use crate::notes::{self, Notes};
 use crate::pipe::wide;
 use crate::settings::{self, ALL_GLASS_STYLES, HOTKEYS, Settings};
 use crate::update::{self, Release};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
@@ -51,6 +52,11 @@ const UPDATE_DONE: u32 = WM_APP + 7;
 const CLASS: &str = "GonavoSettingsWindow";
 const STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
 const ANIMATION_TIMER: usize = 1;
+const COPY_TIMER: usize = 2;
+const COPY_MS: u32 = 1800;
+const WHEEL_STEP: f32 = 48.0;
+const PAGE_UPDATES: usize = 2;
+const PAGE_ABOUT: usize = 3;
 const WIDTH: f32 = 700.0;
 const HEIGHT: f32 = 500.0;
 const SIDE_W: f32 = 231.0;
@@ -62,7 +68,12 @@ const ICON_ROW_H: f32 = 46.0;
 const GROUP_R: f32 = 12.0;
 const CONTENT_TOP: f32 = 62.0;
 const TOGGLE_MS: f32 = 160.0;
-const PAGE_ICONS: [(u16, u32); 3] = [(0xE713, 0x6366F1), (0xE721, 0x0A84FF), (0xE946, 0x32ADE6)];
+const PAGE_ICONS: [(u16, u32); 4] = [
+    (0xE713, 0x6366F1),
+    (0xE721, 0x0A84FF),
+    (0xE895, 0x34C759),
+    (0xE946, 0x32ADE6),
+];
 const FAMILIES: [&str; 4] = ["SF Pro Text", "Inter", "Segoe UI Variable Text", "Segoe UI"];
 const ICON_FAMILIES: [&str; 2] = ["Segoe Fluent Icons", "Segoe MDL2 Assets"];
 const AUTHOR_NAME: &str = "Hoàng Việt Quang (@qivarnq3g)";
@@ -91,6 +102,7 @@ enum Hit {
     OpenAuthor,
     OpenFeedback,
     OpenEmail,
+    CopyEmail,
 }
 
 #[derive(Clone)]
@@ -120,6 +132,15 @@ impl UpdateState {
             self,
             Self::Idle | Self::UpToDate | Self::Available(_) | Self::CheckFailed
         )
+    }
+
+    fn release(&self) -> Option<&Release> {
+        match self {
+            Self::Available(release)
+            | Self::Downloading(release)
+            | Self::InstallFailed(release) => Some(release),
+            _ => None,
+        }
     }
 }
 
@@ -151,6 +172,9 @@ struct Fonts {
     body: IDWriteTextFormat,
     value: IDWriteTextFormat,
     bold: IDWriteTextFormat,
+    strong: IDWriteTextFormat,
+    paragraph: IDWriteTextFormat,
+    note: IDWriteTextFormat,
     small: IDWriteTextFormat,
     title: IDWriteTextFormat,
     hero: IDWriteTextFormat,
@@ -187,6 +211,11 @@ struct Window {
     update_checked: Option<u64>,
     update_tx: Sender<UpdateEvent>,
     update_rx: Receiver<UpdateEvent>,
+    just_updated: bool,
+    copied: Option<Instant>,
+    notes_scroll: Cell<f32>,
+    notes_max: Cell<f32>,
+    notes_key: RefCell<String>,
 }
 
 thread_local! {
@@ -208,7 +237,7 @@ pub fn open(owner: HWND) {
 }
 
 pub fn open_updates(owner: HWND) {
-    open_page(owner, 2);
+    open_page(owner, PAGE_UPDATES);
 }
 
 pub fn refresh_update() {
@@ -219,7 +248,7 @@ fn open_page(owner: HWND, page: usize) {
     let existing = current();
     if !existing.is_null() {
         with(|window| {
-            window.page = page.min(2);
+            window.page = page.min(PAGE_ABOUT);
             window.sync_update();
         });
         unsafe {
@@ -230,7 +259,7 @@ fn open_page(owner: HWND, page: usize) {
     }
     let settings = Settings::load();
     let lang = settings.resolved_language();
-    let Ok(window) = Window::new(owner, page.min(2), settings) else {
+    let Ok(window) = Window::new(owner, page.min(PAGE_ABOUT), settings) else {
         crate::launcher_window::alert(strings(lang).settings_open_error);
         return;
     };
@@ -464,6 +493,9 @@ impl Fonts {
             body: make(&text, 13.0, regular, lead, false)?,
             value: make(&text, 13.0, regular, DWRITE_TEXT_ALIGNMENT_TRAILING, false)?,
             bold: make(&text, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, lead, false)?,
+            strong: make(&text, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, lead, true)?,
+            paragraph: make(&text, 13.0, regular, lead, true)?,
+            note: make(&text, 12.0, regular, lead, true)?,
             small: make(&text, 11.0, regular, lead, true)?,
             title: make(&display, 15.0, DWRITE_FONT_WEIGHT_BOLD, lead, false)?,
             hero: make(&display, 22.0, DWRITE_FONT_WEIGHT_BOLD, center, false)?,
@@ -482,6 +514,19 @@ impl Fonts {
                 unsafe { layout.GetMetrics(&mut metrics) }.map(|()| metrics)
             })
             .map_or(0.0, |metrics| metrics.widthIncludingTrailingWhitespace)
+    }
+
+    fn height(&self, text: &str, format: &IDWriteTextFormat, width: f32) -> f32 {
+        let text: Vec<u16> = text.encode_utf16().collect();
+        unsafe {
+            self.factory
+                .CreateTextLayout(&text, format, width.max(1.0), 10_000.0)
+        }
+        .and_then(|layout| {
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            unsafe { layout.GetMetrics(&mut metrics) }.map(|()| metrics)
+        })
+        .map_or(0.0, |metrics| metrics.height)
     }
 }
 
@@ -520,6 +565,11 @@ impl Window {
             update_checked: status.checked,
             update_tx,
             update_rx,
+            just_updated: update::just_updated(),
+            copied: None,
+            notes_scroll: Cell::new(0.0),
+            notes_max: Cell::new(0.0),
+            notes_key: RefCell::new(String::new()),
         })
     }
 
@@ -532,6 +582,7 @@ impl Window {
         match index {
             0 => text.page_general,
             1 => text.page_search,
+            PAGE_UPDATES => text.update_section,
             _ => text.page_about,
         }
     }
@@ -645,30 +696,13 @@ impl Window {
             target.BeginDraw();
             target.Clear(Some(&pal.content));
         }
-        let side = rect(10.0, 10.0, SIDE_W - 6.0, HEIGHT - 10.0);
-        painter.round(side, 14.0, pal.side);
-        painter.outline(side, 14.0, pal.border, 1.0);
-        self.sidebar(&painter, &pal, logo.as_ref(), &mut hits);
-        let x0 = SIDE_W + 14.0;
-        let x1 = WIDTH - 20.0;
-        painter.text(
-            self.page_name(self.page),
-            &self.fonts.title,
-            rect(x0, 2.0, x1, TOOL_H),
-            pal.text,
+        self.draw(
+            &painter,
+            &pal,
+            logo.as_ref(),
+            logo_large.as_ref(),
+            &mut hits,
         );
-        match self.page {
-            0 => self.general(&painter, &pal, x0, x1, &mut hits),
-            1 => self.search(&painter, &pal, x0, x1, &mut hits),
-            _ => self.about(
-                &painter,
-                &pal,
-                logo_large.as_ref().or(logo.as_ref()),
-                x0,
-                x1,
-                &mut hits,
-            ),
-        }
         let result = unsafe { target.EndDraw(None, None) };
         if result.is_err() {
             self.surface = None;
@@ -681,6 +715,34 @@ impl Window {
         if !animating {
             self.toggles.clear();
             unsafe { KillTimer(self.hwnd, ANIMATION_TIMER) };
+        }
+    }
+
+    fn draw(
+        &self,
+        painter: &Painter,
+        pal: &Palette,
+        logo: Option<&ID2D1Bitmap>,
+        logo_large: Option<&ID2D1Bitmap>,
+        hits: &mut Vec<(Hit, D2D_RECT_F)>,
+    ) {
+        let side = rect(10.0, 10.0, SIDE_W - 6.0, HEIGHT - 10.0);
+        painter.round(side, 14.0, pal.side);
+        painter.outline(side, 14.0, pal.border, 1.0);
+        self.sidebar(painter, pal, logo, hits);
+        let x0 = SIDE_W + 14.0;
+        let x1 = WIDTH - 20.0;
+        painter.text(
+            self.page_name(self.page),
+            &self.fonts.title,
+            rect(x0, 2.0, x1, TOOL_H),
+            pal.text,
+        );
+        match self.page {
+            0 => self.general(painter, pal, x0, x1, hits),
+            1 => self.search(painter, pal, x0, x1, hits),
+            PAGE_UPDATES => self.updates(painter, pal, x0, x1, hits),
+            _ => self.about(painter, pal, logo_large.or(logo), x0, x1, hits),
         }
     }
 
@@ -720,12 +782,30 @@ impl Window {
             }
             let tile_top = y + (SIDE_ROW - 20.0) / 2.0;
             painter.tile(rect(24.0, tile_top, 44.0, tile_top + 20.0), *glyph, *tint);
+            let badge = index == PAGE_UPDATES && self.update_state.release().is_some();
             painter.text(
                 self.page_name(index),
                 &self.fonts.body,
-                rect(52.0, y, SIDE_W - 20.0, y + SIDE_ROW),
+                rect(
+                    52.0,
+                    y,
+                    SIDE_W - if badge { 40.0 } else { 20.0 },
+                    y + SIDE_ROW,
+                ),
                 if selected { white(1.0) } else { pal.text },
             );
+            if badge {
+                painter.circle(
+                    SIDE_W - 29.0,
+                    y + SIDE_ROW / 2.0,
+                    4.0,
+                    if selected {
+                        white(1.0)
+                    } else {
+                        color(0xFF3B30, 1.0)
+                    },
+                );
+            }
             hits.push((Hit::Page(index), area));
             y += SIDE_ROW + 3.0;
         }
@@ -982,6 +1062,11 @@ impl Window {
         }
     }
 
+    fn copied(&self) -> bool {
+        self.copied
+            .is_some_and(|at| at.elapsed().as_millis() < u128::from(COPY_MS))
+    }
+
     fn about(
         &self,
         painter: &Painter,
@@ -994,7 +1079,7 @@ impl Window {
         let lang = self.lang();
         let text = strings(lang);
         let middle = (x0 + x1) / 2.0;
-        let top = 38.0;
+        let top = 58.0;
         if let Some(logo) = logo {
             painter.bitmap(logo, rect(middle - 36.0, top, middle + 36.0, top + 72.0));
         }
@@ -1020,158 +1105,11 @@ impl Window {
             rect(middle - 180.0, top + 134.0, middle + 180.0, top + 168.0),
             pal.text2,
         );
-        let card_top = top + 174.0;
-        let first_row = 64.0;
-        let row_h = 38.0;
-        let updates_bottom = self.group(painter, pal, x0, x1, card_top, &[first_row, row_h, row_h]);
-        let status_text = match &self.update_state {
-            UpdateState::Idle => text.update_idle.to_owned(),
-            UpdateState::Checking => text.update_checking.to_owned(),
-            UpdateState::UpToDate => text.update_uptodate.to_owned(),
-            UpdateState::Available(release) => format_update_available(lang, &release.version),
-            UpdateState::Downloading(_) => text.update_downloading.to_owned(),
-            UpdateState::Launched => text.update_launched.to_owned(),
-            UpdateState::CheckFailed => text.update_failed.to_owned(),
-            UpdateState::InstallFailed(_) => text.update_install_failed.to_owned(),
-        };
-        let checked_text = match self.update_state {
-            UpdateState::UpToDate | UpdateState::Available(_) => self
-                .update_checked
-                .and_then(|unix| last_checked(lang, unix)),
-            _ => None,
-        };
-        let (btn_label, btn_primary, btn_enabled) = match &self.update_state {
-            UpdateState::Available(_) | UpdateState::InstallFailed(_) => {
-                (text.update_btn_install, true, true)
-            }
-            UpdateState::Checking | UpdateState::Downloading(_) => {
-                (text.update_btn_check, false, false)
-            }
-            _ => (text.update_btn_check, false, true),
-        };
-        let btn_w = (self.fonts.width(btn_label, &self.fonts.body) + 26.0).clamp(112.0, 170.0);
-        let btn_rect = rect(
-            x1 - 12.0 - btn_w,
-            card_top + 18.0,
-            x1 - 12.0,
-            card_top + 46.0,
-        );
-        painter.text(
-            text.update_section,
-            &self.fonts.bold,
-            rect(
-                x0 + 12.0,
-                card_top + 8.0,
-                btn_rect.left - 12.0,
-                card_top + 26.0,
-            ),
-            pal.text,
-        );
-        let status_bottom = if checked_text.is_some() {
-            card_top + 42.0
-        } else {
-            card_top + first_row - 4.0
-        };
-        painter.text(
-            &status_text,
-            &self.fonts.small,
-            rect(
-                x0 + 12.0,
-                card_top + 27.0,
-                btn_rect.left - 12.0,
-                status_bottom,
-            ),
-            pal.text2,
-        );
-        if let Some(checked_text) = &checked_text {
-            painter.text(
-                checked_text,
-                &self.fonts.small,
-                rect(
-                    x0 + 12.0,
-                    card_top + 42.0,
-                    btn_rect.left - 12.0,
-                    card_top + first_row - 4.0,
-                ),
-                pal.text2,
-            );
-        }
-        let btn_hover = btn_enabled && self.hovered == Some(Hit::UpdateAction);
-        let btn_fill = if btn_primary {
-            if btn_hover {
-                pal.accent_hover
-            } else {
-                pal.accent
-            }
-        } else if btn_hover {
-            pal.control_hover
-        } else {
-            pal.control
-        };
-        let btn_fg = if btn_primary {
-            white(1.0)
-        } else if btn_enabled {
-            pal.text
-        } else {
-            pal.text2
-        };
-        painter.round(btn_rect, 8.0, btn_fill);
-        if !btn_primary {
-            painter.outline(btn_rect, 8.0, pal.border, 1.0);
-        }
-        painter.text(btn_label, &self.fonts.centered, btn_rect, btn_fg);
-        if btn_enabled {
-            hits.push((Hit::UpdateAction, btn_rect));
-        }
-        let auto_row = rect(x0, card_top + first_row, x1, card_top + first_row + row_h);
-        painter.text(
-            text.update_auto,
-            &self.fonts.body,
-            rect(x0 + 12.0, auto_row.top, x1 - 60.0, auto_row.bottom),
-            pal.text,
-        );
-        let area = self.toggle(
-            painter,
-            pal,
-            auto_row,
-            Switch::UpdateCheck,
-            self.settings.update_check,
-        );
-        hits.push((Hit::Toggle(Switch::UpdateCheck), area));
-        let row2 = rect(x0, auto_row.bottom, x1, updates_bottom);
-        if self.hovered == Some(Hit::OpenReleases) {
-            painter.round(
-                rect(
-                    row2.left + 4.0,
-                    row2.top + 3.0,
-                    row2.right - 4.0,
-                    row2.bottom - 3.0,
-                ),
-                8.0,
-                pal.hover,
-            );
-        }
-        painter.text(
-            text.update_btn_releases,
-            &self.fonts.body,
-            rect(x0 + 12.0, row2.top, x1 - 60.0, row2.bottom),
-            pal.accent,
-        );
-        painter.text(
-            "\u{2197}",
-            &self.fonts.value,
-            rect(x1 - 40.0, row2.top, x1 - 12.0, row2.bottom),
-            if self.hovered == Some(Hit::OpenReleases) {
-                pal.accent
-            } else {
-                pal.text2
-            },
-        );
-        hits.push((Hit::OpenReleases, row2));
-        let contact_top = updates_bottom + 12.0;
-        let card_bottom = self.group(painter, pal, x0, x1, contact_top, &[row_h, row_h, row_h]);
-        let author_row = rect(x0, contact_top, x1, contact_top + row_h);
-        if self.hovered == Some(Hit::OpenAuthor) {
+        let card_top = top + 184.0;
+        let card_bottom = self.group(painter, pal, x0, x1, card_top, &[ROW_H, ROW_H, ROW_H]);
+        let author_row = rect(x0, card_top, x1, card_top + ROW_H);
+        let author_hovered = self.hovered == Some(Hit::OpenAuthor);
+        if author_hovered {
             painter.round(
                 rect(
                     author_row.left + 4.0,
@@ -1201,21 +1139,21 @@ impl Window {
             &author_value,
             &self.fonts.value,
             rect(author_left, author_row.top, x1 - 12.0, author_row.bottom),
-            if self.hovered == Some(Hit::OpenAuthor) {
+            if author_hovered {
                 pal.accent
             } else {
                 pal.text2
             },
         );
         hits.push((Hit::OpenAuthor, author_row));
-        let row3 = rect(x0, author_row.bottom, x1, author_row.bottom + row_h);
+        let feedback_row = rect(x0, author_row.bottom, x1, author_row.bottom + ROW_H);
         if self.hovered == Some(Hit::OpenFeedback) {
             painter.round(
                 rect(
-                    row3.left + 4.0,
-                    row3.top + 3.0,
-                    row3.right - 4.0,
-                    row3.bottom - 3.0,
+                    feedback_row.left + 4.0,
+                    feedback_row.top + 3.0,
+                    feedback_row.right - 4.0,
+                    feedback_row.bottom - 3.0,
                 ),
                 8.0,
                 pal.hover,
@@ -1224,53 +1162,427 @@ impl Window {
         painter.text(
             text.about_feedback,
             &self.fonts.body,
-            rect(x0 + 12.0, row3.top, x1 - 60.0, row3.bottom),
+            rect(x0 + 12.0, feedback_row.top, x1 - 60.0, feedback_row.bottom),
             pal.accent,
         );
         painter.text(
             "\u{2197}",
             &self.fonts.value,
-            rect(x1 - 40.0, row3.top, x1 - 12.0, row3.bottom),
+            rect(x1 - 40.0, feedback_row.top, x1 - 12.0, feedback_row.bottom),
             if self.hovered == Some(Hit::OpenFeedback) {
                 pal.accent
             } else {
                 pal.text2
             },
         );
-        hits.push((Hit::OpenFeedback, row3));
-        let row4 = rect(x0, row3.bottom, x1, card_bottom);
-        if self.hovered == Some(Hit::OpenEmail) {
+        hits.push((Hit::OpenFeedback, feedback_row));
+        let email_row = rect(x0, feedback_row.bottom, x1, card_bottom);
+        self.email_row(painter, pal, email_row, hits);
+    }
+
+    fn email_row(
+        &self,
+        painter: &Painter,
+        pal: &Palette,
+        row: D2D_RECT_F,
+        hits: &mut Vec<(Hit, D2D_RECT_F)>,
+    ) {
+        let text = strings(self.lang());
+        let copied = self.copied();
+        let label = if copied {
+            text.about_copied
+        } else {
+            text.about_copy
+        };
+        let label_w = self
+            .fonts
+            .width(text.about_copy, &self.fonts.body)
+            .max(self.fonts.width(text.about_copied, &self.fonts.body));
+        let pill_w = label_w + 46.0;
+        let middle = (row.top + row.bottom) / 2.0;
+        let pill = rect(
+            row.right - 10.0 - pill_w,
+            middle - 13.0,
+            row.right - 10.0,
+            middle + 13.0,
+        );
+        let link = rect(row.left, row.top, pill.left - 4.0, row.bottom);
+        let link_hovered = self.hovered == Some(Hit::OpenEmail);
+        if link_hovered {
             painter.round(
                 rect(
-                    row4.left + 4.0,
-                    row4.top + 3.0,
-                    row4.right - 4.0,
-                    row4.bottom - 3.0,
+                    link.left + 4.0,
+                    link.top + 3.0,
+                    link.right - 2.0,
+                    link.bottom - 3.0,
                 ),
                 8.0,
                 pal.hover,
             );
         }
-        let email_value = format!("{EMAIL_ADDRESS} \u{2197}");
-        let email_w = self.fonts.width(&email_value, &self.fonts.value);
-        let email_left = (x1 - 12.0 - email_w - 6.0).max(x0 + 150.0);
+        let address_w = self.fonts.width(EMAIL_ADDRESS, &self.fonts.value);
+        let address_right = pill.left - 12.0;
+        let address_left = (address_right - address_w).max(row.left + 110.0);
         painter.text(
             text.about_email,
             &self.fonts.body,
-            rect(x0 + 12.0, row4.top, email_left - 10.0, row4.bottom),
+            rect(row.left + 12.0, row.top, address_left - 10.0, row.bottom),
             pal.accent,
         );
         painter.text(
-            &email_value,
+            EMAIL_ADDRESS,
             &self.fonts.value,
-            rect(email_left, row4.top, x1 - 12.0, row4.bottom),
-            if self.hovered == Some(Hit::OpenEmail) {
-                pal.accent
+            rect(address_left, row.top, address_right, row.bottom),
+            if link_hovered { pal.accent } else { pal.text2 },
+        );
+        let success = if self.dark {
+            color(0x30D158, 1.0)
+        } else {
+            color(0x248A3D, 1.0)
+        };
+        if copied {
+            painter.round(
+                pill,
+                7.0,
+                color(0x34C759, if self.dark { 0.20 } else { 0.14 }),
+            );
+        } else {
+            painter.round(
+                pill,
+                7.0,
+                if self.hovered == Some(Hit::CopyEmail) {
+                    pal.control_hover
+                } else {
+                    pal.control
+                },
+            );
+            painter.outline(pill, 7.0, pal.border, 1.0);
+        }
+        let foreground = if copied { success } else { pal.text };
+        let content_w = 20.0 + self.fonts.width(label, &self.fonts.body);
+        let start = (pill.left + pill.right - content_w) / 2.0;
+        let glyph = if copied { 0xE73E } else { 0xE8C8 };
+        painter.text(
+            &String::from_utf16_lossy(&[glyph]),
+            &self.fonts.glyph,
+            rect(start, pill.top, start + 14.0, pill.bottom),
+            foreground,
+        );
+        painter.text(
+            label,
+            &self.fonts.body,
+            rect(start + 20.0, pill.top, pill.right - 4.0, pill.bottom),
+            foreground,
+        );
+        hits.push((Hit::CopyEmail, pill));
+        hits.push((Hit::OpenEmail, link));
+    }
+
+    fn update_status(&self, lang: Language) -> (String, u32, u16) {
+        let text = strings(lang);
+        let (message, tint, glyph) = match &self.update_state {
+            UpdateState::Idle | UpdateState::UpToDate if self.just_updated => (
+                format_update_done(lang, update::CURRENT_VERSION),
+                0x34C759,
+                0xE73E,
+            ),
+            UpdateState::Idle => (text.update_idle.to_owned(), 0x8E8E93, 0xE895),
+            UpdateState::Checking => (text.update_checking.to_owned(), 0x8E8E93, 0xE895),
+            UpdateState::UpToDate => (text.update_uptodate.to_owned(), 0x34C759, 0xE73E),
+            UpdateState::Available(release) => (
+                format_update_available(lang, &release.version),
+                0x0A84FF,
+                0xE896,
+            ),
+            UpdateState::Downloading(_) => (text.update_downloading.to_owned(), 0x0A84FF, 0xE896),
+            UpdateState::Launched => (text.update_launched.to_owned(), 0x0A84FF, 0xE896),
+            UpdateState::CheckFailed => (text.update_failed.to_owned(), 0xFF9500, 0xE7BA),
+            UpdateState::InstallFailed(_) => {
+                (text.update_install_failed.to_owned(), 0xFF9500, 0xE7BA)
+            }
+        };
+        (
+            message.trim_end_matches(['.', '\u{3002}']).to_owned(),
+            tint,
+            glyph,
+        )
+    }
+
+    fn notes_target(&self) -> (String, String, Notes) {
+        let lang = self.lang();
+        match self.update_state.release() {
+            Some(release) => (
+                release.version.clone(),
+                release.html_url.clone(),
+                notes::for_language(&release.notes, lang),
+            ),
+            None => (
+                update::CURRENT_VERSION.to_owned(),
+                update::release_page(update::CURRENT_VERSION),
+                notes::current(lang),
+            ),
+        }
+    }
+
+    fn updates(
+        &self,
+        painter: &Painter,
+        pal: &Palette,
+        x0: f32,
+        x1: f32,
+        hits: &mut Vec<(Hit, D2D_RECT_F)>,
+    ) {
+        let lang = self.lang();
+        let text = strings(lang);
+        let (status_text, tint, glyph) = self.update_status(lang);
+        let checked_text = match self.update_state {
+            UpdateState::UpToDate | UpdateState::Available(_) => self
+                .update_checked
+                .and_then(|unix| last_checked(lang, unix)),
+            _ => None,
+        };
+        let (btn_label, btn_primary, btn_enabled) = match &self.update_state {
+            UpdateState::Available(_) | UpdateState::InstallFailed(_) => {
+                (text.update_btn_install, true, true)
+            }
+            UpdateState::Checking | UpdateState::Downloading(_) => {
+                (text.update_btn_check, false, false)
+            }
+            _ => (text.update_btn_check, false, true),
+        };
+        let btn_w = (self.fonts.width(btn_label, &self.fonts.body) + 26.0).clamp(112.0, 170.0);
+        let text_left = x0 + 52.0;
+        let text_right = x1 - 12.0 - btn_w - 14.0;
+        let title_h = self
+            .fonts
+            .height(&status_text, &self.fonts.strong, text_right - text_left);
+        let small_h = checked_text.as_deref().map_or(0.0, |checked| {
+            self.fonts
+                .height(checked, &self.fonts.small, text_right - text_left)
+                + 2.0
+        });
+        let block_h = title_h + small_h;
+        let first_row = (block_h + 22.0).max(64.0);
+        let top = CONTENT_TOP;
+        let card_bottom = self.group(painter, pal, x0, x1, top, &[first_row, ROW_H]);
+        let middle = top + first_row / 2.0;
+        painter.tile(
+            rect(x0 + 12.0, middle - 14.0, x0 + 40.0, middle + 14.0),
+            glyph,
+            tint,
+        );
+        let text_top = middle - block_h / 2.0;
+        painter.text(
+            &status_text,
+            &self.fonts.strong,
+            rect(text_left, text_top, text_right, text_top + title_h + 2.0),
+            pal.text,
+        );
+        if let Some(checked_text) = &checked_text {
+            painter.text(
+                checked_text,
+                &self.fonts.small,
+                rect(
+                    text_left,
+                    text_top + title_h,
+                    text_right,
+                    text_top + block_h + 2.0,
+                ),
+                pal.text2,
+            );
+        }
+        let btn_rect = rect(x1 - 12.0 - btn_w, middle - 14.0, x1 - 12.0, middle + 14.0);
+        let btn_hover = btn_enabled && self.hovered == Some(Hit::UpdateAction);
+        let btn_fill = if btn_primary {
+            if btn_hover {
+                pal.accent_hover
             } else {
-                pal.text2
+                pal.accent
+            }
+        } else if btn_hover {
+            pal.control_hover
+        } else {
+            pal.control
+        };
+        let btn_fg = if btn_primary {
+            white(1.0)
+        } else if btn_enabled {
+            pal.text
+        } else {
+            pal.text2
+        };
+        painter.round(btn_rect, 8.0, btn_fill);
+        if !btn_primary {
+            painter.outline(btn_rect, 8.0, pal.border, 1.0);
+        }
+        painter.text(btn_label, &self.fonts.centered, btn_rect, btn_fg);
+        if btn_enabled {
+            hits.push((Hit::UpdateAction, btn_rect));
+        }
+        let auto_row = rect(x0, top + first_row, x1, card_bottom);
+        painter.text(
+            text.update_auto,
+            &self.fonts.body,
+            rect(x0 + 12.0, auto_row.top, x1 - 60.0, auto_row.bottom),
+            pal.text,
+        );
+        let area = self.toggle(
+            painter,
+            pal,
+            auto_row,
+            Switch::UpdateCheck,
+            self.settings.update_check,
+        );
+        hits.push((Hit::Toggle(Switch::UpdateCheck), area));
+        let (version, _, notes) = self.notes_target();
+        let heading_top = card_bottom + 16.0;
+        let link = format!("{} \u{2197}", text.update_btn_releases);
+        let link_w = self.fonts.width(&link, &self.fonts.body) + 16.0;
+        let link_rect = rect(x1 - link_w, heading_top - 4.0, x1, heading_top + 22.0);
+        let link_hovered = self.hovered == Some(Hit::OpenReleases);
+        if link_hovered {
+            painter.round(link_rect, 7.0, pal.hover);
+        }
+        painter.text(
+            &format_whats_new(lang, &version),
+            &self.fonts.bold,
+            rect(
+                x0 + 10.0,
+                heading_top,
+                link_rect.left - 8.0,
+                heading_top + 18.0,
+            ),
+            pal.text,
+        );
+        painter.text(
+            &link,
+            &self.fonts.body,
+            rect(
+                link_rect.left + 8.0,
+                link_rect.top,
+                link_rect.right,
+                link_rect.bottom,
+            ),
+            if link_hovered {
+                pal.accent_hover
+            } else {
+                pal.accent
             },
         );
-        hits.push((Hit::OpenEmail, row4));
+        hits.push((Hit::OpenReleases, link_rect));
+        let card = rect(x0, heading_top + 28.0, x1, HEIGHT - 14.0);
+        painter.round(card, GROUP_R, pal.group);
+        painter.outline(card, GROUP_R, pal.border, 1.0);
+        self.release_notes(painter, pal, card, &version, &notes, text.whats_new_empty);
+    }
+
+    fn release_notes(
+        &self,
+        painter: &Painter,
+        pal: &Palette,
+        card: D2D_RECT_F,
+        key: &str,
+        notes: &Notes,
+        empty: &str,
+    ) {
+        if *self.notes_key.borrow() != key {
+            self.notes_key.replace(key.to_owned());
+            self.notes_scroll.set(0.0);
+        }
+        if notes.is_empty() {
+            self.notes_max.set(0.0);
+            painter.text(empty, &self.fonts.centered, card, pal.text2);
+            return;
+        }
+        let (pad_x, pad_y, bullet_w, item_gap) = (16.0, 14.0, 14.0, 7.0);
+        let left = card.left + pad_x;
+        let right = card.right - pad_x;
+        let width = right - left;
+        let summary_h = if notes.summary.is_empty() {
+            0.0
+        } else {
+            self.fonts
+                .height(&notes.summary, &self.fonts.paragraph, width)
+        };
+        let heights: Vec<f32> = notes
+            .details
+            .iter()
+            .map(|detail| {
+                self.fonts
+                    .height(detail, &self.fonts.note, width - bullet_w)
+            })
+            .collect();
+        let summary_gap = if summary_h > 0.0 && !heights.is_empty() {
+            12.0
+        } else {
+            0.0
+        };
+        let content_h = summary_h
+            + summary_gap
+            + heights.iter().sum::<f32>()
+            + item_gap * heights.len().saturating_sub(1) as f32;
+        let visible_h = card.bottom - card.top - pad_y * 2.0;
+        let max = (content_h - visible_h).max(0.0);
+        self.notes_max.set(max);
+        let scroll = self.notes_scroll.get().clamp(0.0, max);
+        self.notes_scroll.set(scroll);
+        let line_h = self.fonts.height("A", &self.fonts.note, 100.0);
+        painter.clip(rect(
+            card.left + 1.0,
+            card.top + pad_y / 2.0,
+            card.right - 1.0,
+            card.bottom - pad_y / 2.0,
+        ));
+        let mut y = card.top + pad_y - scroll;
+        if summary_h > 0.0 {
+            painter.text(
+                &notes.summary,
+                &self.fonts.paragraph,
+                rect(left, y, right, y + summary_h + 2.0),
+                pal.text,
+            );
+            y += summary_h + summary_gap;
+        }
+        for (detail, height) in notes.details.iter().zip(&heights) {
+            painter.circle(left + 3.5, y + line_h / 2.0 + 0.5, 2.2, pal.text2);
+            painter.text(
+                detail,
+                &self.fonts.note,
+                rect(left + bullet_w, y, right, y + height + 2.0),
+                pal.text,
+            );
+            y += height + item_gap;
+        }
+        painter.unclip();
+        if max > 0.0 {
+            let track_top = card.top + 8.0;
+            let track_h = card.bottom - 8.0 - track_top;
+            let thumb_h = (track_h * visible_h / content_h).max(24.0);
+            let thumb_top = track_top + (track_h - thumb_h) * (scroll / max);
+            painter.round(
+                rect(
+                    card.right - 7.0,
+                    thumb_top,
+                    card.right - 4.0,
+                    thumb_top + thumb_h,
+                ),
+                1.5,
+                pal.off,
+            );
+        }
+    }
+
+    fn wheel(&mut self, delta: f32) {
+        let max = self.notes_max.get();
+        if self.page != PAGE_UPDATES || max <= 0.0 {
+            return;
+        }
+        let current = self.notes_scroll.get();
+        let next = (current - delta / 120.0 * WHEEL_STEP).clamp(0.0, max);
+        if (next - current).abs() > f32::EPSILON {
+            self.notes_scroll.set(next);
+            self.invalidate();
+        }
     }
 
     fn toggle(
@@ -1407,7 +1719,9 @@ impl Window {
     }
 
     fn invalidate(&self) {
-        unsafe { InvalidateRect(self.hwnd, null(), 0) };
+        if !self.hwnd.is_null() {
+            unsafe { InvalidateRect(self.hwnd, null(), 0) };
+        }
     }
 
     fn animate(&mut self, key: Switch) {
@@ -1577,6 +1891,17 @@ impl Painter<'_> {
         self.text(&symbol, &self.fonts.glyph, area, white(1.0));
     }
 
+    fn clip(&self, area: D2D_RECT_F) {
+        unsafe {
+            self.target
+                .PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_ALIASED)
+        };
+    }
+
+    fn unclip(&self) {
+        unsafe { self.target.PopAxisAlignedClip() };
+    }
+
     fn bitmap(&self, bitmap: &ID2D1Bitmap, area: D2D_RECT_F) {
         unsafe {
             self.target.DrawBitmap(
@@ -1692,7 +2017,25 @@ fn click(hwnd: HWND, x: i32, y: i32) {
         Hit::OpenAuthor => open_url(AUTHOR_URL),
         Hit::OpenFeedback => open_url(FEEDBACK_URL),
         Hit::OpenEmail => open_url(EMAIL_URL),
+        Hit::CopyEmail => copy_email(hwnd),
     }
+}
+
+fn copy_email(hwnd: HWND) {
+    let copied = (0..5).any(|attempt| {
+        if attempt > 0 {
+            thread::sleep(std::time::Duration::from_millis(25));
+        }
+        crate::launcher_window::copy_to_clipboard(hwnd, EMAIL_ADDRESS)
+    });
+    if !copied {
+        return;
+    }
+    with(|window| {
+        window.copied = Some(Instant::now());
+        unsafe { SetTimer(window.hwnd, COPY_TIMER, COPY_MS, None) };
+        window.invalidate();
+    });
 }
 
 fn local_system_time(unix: u64) -> Option<SYSTEMTIME> {
@@ -1800,8 +2143,10 @@ fn trigger_update_action() {
         }
         UpdateState::Checking | UpdateState::Downloading(_) => {}
         _ => {
+            update::clear_just_updated();
             with(|window| {
                 window.update_state = UpdateState::Checking;
+                window.just_updated = false;
                 window.invalidate();
             });
             thread::spawn(move || {
@@ -1819,11 +2164,9 @@ fn trigger_update_action() {
 }
 
 fn open_releases_page() {
-    let url = with(|window| match &window.update_state {
-        UpdateState::Available(release)
-        | UpdateState::Downloading(release)
-        | UpdateState::InstallFailed(release) => release.html_url.clone(),
-        _ => update::RELEASES_URL.to_owned(),
+    let url = with(|window| match window.update_state.release() {
+        Some(release) => release.html_url.clone(),
+        None => update::release_page(update::CURRENT_VERSION),
     })
     .unwrap_or_else(|| update::RELEASES_URL.to_owned());
     open_url(&url);
@@ -2038,6 +2381,19 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
             with(|window| window.invalidate());
             0
         }
+        WM_TIMER if w == COPY_TIMER => {
+            unsafe { KillTimer(hwnd, COPY_TIMER) };
+            with(|window| {
+                window.copied = None;
+                window.invalidate();
+            });
+            0
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((w >> 16) & 0xffff) as u16 as i16 as f32;
+            with(|window| window.wheel(delta));
+            0
+        }
         UPDATE_DONE => {
             with(|window| window.receive_updates());
             0
@@ -2170,8 +2526,24 @@ mod tests {
         }
     }
 
+    fn sample_release(notes: &str) -> Release {
+        Release {
+            tag: "v9.9.9".to_owned(),
+            version: "9.9.9".to_owned(),
+            html_url: update::release_page("9.9.9"),
+            asset_url: None,
+            asset_name: None,
+            checksums_url: None,
+            notes: notes.to_owned(),
+        }
+    }
+
+    fn overlaps(a: &D2D_RECT_F, b: &D2D_RECT_F) -> bool {
+        a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+    }
+
     #[test]
-    fn about_page_hit_bounds_stay_inside_window_across_languages() {
+    fn settings_pages_stay_inside_the_window_in_every_language_and_state() {
         use windows::Win32::Foundation::RECT as WinRect;
         use windows::Win32::Graphics::Gdi::HDC as WinHdc;
         use windows_sys::Win32::Graphics::Gdi::{
@@ -2217,41 +2589,119 @@ mod tests {
             bottom: px_h,
         };
 
+        let long_notes = format!(
+            "### English\n\nA long summary that wraps across several lines of the notes card so the layout has to handle more than one line of text.\n\n{}",
+            (1..=24)
+                .map(|n| format!(
+                    "- Change number {n} has enough words to wrap onto a second line inside the card.\n"
+                ))
+                .collect::<String>()
+        );
+        let cases = [
+            (PAGE_ABOUT, UpdateState::Idle, false, false),
+            (PAGE_ABOUT, UpdateState::Idle, false, true),
+            (PAGE_UPDATES, UpdateState::Idle, false, false),
+            (PAGE_UPDATES, UpdateState::UpToDate, true, false),
+            (PAGE_UPDATES, UpdateState::UpToDate, false, false),
+            (
+                PAGE_UPDATES,
+                UpdateState::Available(sample_release(&long_notes)),
+                false,
+                false,
+            ),
+            (
+                PAGE_UPDATES,
+                UpdateState::Available(sample_release("")),
+                false,
+                false,
+            ),
+            (PAGE_UPDATES, UpdateState::Checking, false, false),
+            (PAGE_UPDATES, UpdateState::CheckFailed, false, false),
+            (
+                PAGE_UPDATES,
+                UpdateState::InstallFailed(sample_release(&long_notes)),
+                false,
+                false,
+            ),
+            (
+                PAGE_ABOUT,
+                UpdateState::Available(sample_release(&long_notes)),
+                false,
+                false,
+            ),
+        ];
+
         for language in ALL_SETTINGS {
             let settings = Settings {
                 language,
                 ..Settings::default()
             };
-            let mut window = Window::new(null_mut(), 2, settings).unwrap();
+            let mut window = Window::new(null_mut(), PAGE_ABOUT, settings).unwrap();
             window.update_checked = Some(update::now());
             let dc_target = unsafe { window.factory.CreateDCRenderTarget(&props) }.unwrap();
             unsafe { dc_target.BindDC(WinHdc(hdc), &sub) }.unwrap();
             let target: ID2D1RenderTarget = windows::core::Interface::cast(&dc_target).unwrap();
             let brush = unsafe { target.CreateSolidColorBrush(&white(1.0), None) }.unwrap();
-            let pal = palette(window.dark);
-            let painter = Painter {
-                target: &target,
-                brush: &brush,
-                fonts: &window.fonts,
-            };
-            let mut hits = Vec::new();
-            unsafe {
-                target.BeginDraw();
-                target.Clear(Some(&pal.content));
-            }
-            window.about(&painter, &pal, None, SIDE_W + 14.0, WIDTH - 20.0, &mut hits);
-            unsafe { target.EndDraw(None, None) }.unwrap();
+            for (page, state, just_updated, copied) in &cases {
+                window.page = *page;
+                window.update_state = state.clone();
+                window.just_updated = *just_updated;
+                window.copied = copied.then(Instant::now);
+                window.notes_key.replace(String::new());
+                let pal = palette(window.dark);
+                let painter = Painter {
+                    target: &target,
+                    brush: &brush,
+                    fonts: &window.fonts,
+                };
+                let mut hits = Vec::new();
+                unsafe {
+                    target.BeginDraw();
+                    target.Clear(Some(&pal.content));
+                }
+                window.draw(&painter, &pal, None, None, &mut hits);
+                unsafe { target.EndDraw(None, None) }.unwrap();
 
-            assert!(hits.iter().any(|(hit, _)| *hit == Hit::OpenAuthor));
-            for (_, area) in &hits {
-                assert!(
-                    area.left >= 0.0
-                        && area.top >= 0.0
-                        && area.right <= WIDTH
-                        && area.bottom <= HEIGHT
-                        && area.right > area.left
-                        && area.bottom > area.top
+                for (_, area) in &hits {
+                    assert!(
+                        area.left >= 0.0
+                            && area.top >= 0.0
+                            && area.right <= WIDTH
+                            && area.bottom <= HEIGHT
+                            && area.right > area.left
+                            && area.bottom > area.top
+                    );
+                }
+                let find = |wanted: Hit| {
+                    hits.iter()
+                        .find(|(hit, _)| *hit == wanted)
+                        .map(|(_, area)| *area)
+                };
+                assert_eq!(
+                    hits.iter()
+                        .filter(|(hit, _)| matches!(hit, Hit::Page(_)))
+                        .count(),
+                    PAGE_ICONS.len()
                 );
+                if *page == PAGE_ABOUT {
+                    let copy = find(Hit::CopyEmail).unwrap();
+                    let email = find(Hit::OpenEmail).unwrap();
+                    assert!(find(Hit::OpenAuthor).is_some());
+                    assert!(!overlaps(&copy, &email));
+                    continue;
+                }
+                assert!(find(Hit::OpenReleases).is_some());
+                assert!(find(Hit::Toggle(Switch::UpdateCheck)).is_some());
+                let long = state
+                    .release()
+                    .is_some_and(|release| !release.notes.is_empty());
+                if long {
+                    assert!(window.notes_max.get() > 0.0);
+                    window.wheel(-120.0 * 100.0);
+                    assert_eq!(window.notes_scroll.get(), window.notes_max.get());
+                    window.wheel(120.0 * 100.0);
+                    assert_eq!(window.notes_scroll.get(), 0.0);
+                }
             }
         }
 
