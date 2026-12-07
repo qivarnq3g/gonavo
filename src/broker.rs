@@ -54,6 +54,62 @@ struct Drive {
     state: Option<(Catalog, SearchIndex)>,
 }
 
+struct Found {
+    response: Vec<u8>,
+    journal: Duration,
+    access: Duration,
+    root: Option<Root>,
+}
+
+impl Found {
+    fn new(journal: Duration) -> Self {
+        Self {
+            response: Vec::new(),
+            journal,
+            access: Duration::ZERO,
+            root: None,
+        }
+    }
+
+    fn collect(
+        self,
+        response: &mut Vec<u8>,
+        journal: &mut Duration,
+        access: &mut Duration,
+        roots: &mut Vec<Root>,
+    ) {
+        response.extend_from_slice(&self.response);
+        *journal += self.journal;
+        *access += self.access;
+        roots.extend(self.root);
+    }
+}
+
+fn each_drive<T: Send>(drives: &mut [Drive], work: impl Fn(&mut Drive) -> T + Sync) -> Vec<T> {
+    let Some((first, rest)) = drives.split_first_mut() else {
+        return Vec::new();
+    };
+    if rest.is_empty() {
+        return vec![work(first)];
+    }
+    let work = &work;
+    std::thread::scope(|scope| {
+        let others: Vec<_> = rest
+            .iter_mut()
+            .map(|drive| scope.spawn(move || work(drive)))
+            .collect();
+        let mut out = vec![work(first)];
+        for other in others {
+            out.push(
+                other
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            );
+        }
+        out
+    })
+}
+
 impl Drive {
     fn name(&self) -> String {
         format!("{}:", self.letter as char)
@@ -179,17 +235,19 @@ pub fn serve(log: bool) -> io::Result<()> {
                 read_frame(pipe, 0)?;
                 return Ok(());
             }
-            for drive in drives.iter_mut() {
+            let measure = trace.is_some();
+            let client = &*pipe;
+            let ranked = each_drive(&mut drives, |drive| -> io::Result<Found> {
                 let began = Instant::now();
                 let refreshed = refresh(drive);
-                journal += began.elapsed();
+                let mut found = Found::new(began.elapsed());
                 if refreshed.is_err() {
-                    continue;
+                    return Ok(found);
                 }
                 let Some((catalog, index)) = drive.state.as_ref() else {
-                    continue;
+                    return Ok(found);
                 };
-                let _identity = endpoint.impersonate(pipe)?;
+                let _identity = endpoint.impersonate(client)?;
                 if let Ok(mut root) = Root::open(&drive.volume.key) {
                     visible_response(
                         &mut root,
@@ -197,25 +255,32 @@ pub fn serve(log: bool) -> io::Result<()> {
                         &index.ranked_ids(catalog, query, RESULT_LIMIT * 6),
                         &format!("{}\\", drive.name()),
                         deadline,
-                        trace.is_some(),
-                        &mut access_time,
-                        &mut response,
+                        measure,
+                        &mut found.access,
+                        &mut found.response,
                     );
+                    found.root = Some(root);
                 }
+                Ok(found)
+            });
+            let mut roots = Vec::new();
+            for found in ranked {
+                found?.collect(&mut response, &mut journal, &mut access_time, &mut roots);
             }
             if response.is_empty() && Instant::now() < deadline {
-                for drive in drives.iter() {
+                let fuzzy = each_drive(&mut drives, |drive| -> io::Result<Found> {
+                    let mut found = Found::new(Duration::ZERO);
                     if Instant::now() >= deadline {
-                        break;
+                        return Ok(found);
                     }
                     let Some((catalog, index)) = drive.state.as_ref() else {
-                        continue;
+                        return Ok(found);
                     };
                     let slots = index.fuzzy_ids(catalog, query, RESULT_LIMIT * 4);
                     if slots.is_empty() {
-                        continue;
+                        return Ok(found);
                     }
-                    let _identity = endpoint.impersonate(pipe)?;
+                    let _identity = endpoint.impersonate(client)?;
                     if let Ok(mut root) = Root::open(&drive.volume.key) {
                         visible_response(
                             &mut root,
@@ -223,15 +288,21 @@ pub fn serve(log: bool) -> io::Result<()> {
                             &slots,
                             &format!("{}\\", drive.name()),
                             deadline,
-                            trace.is_some(),
-                            &mut access_time,
-                            &mut response,
+                            measure,
+                            &mut found.access,
+                            &mut found.response,
                         );
+                        found.root = Some(root);
                     }
+                    Ok(found)
+                });
+                for found in fuzzy {
+                    found?.collect(&mut response, &mut journal, &mut access_time, &mut roots);
                 }
             }
             let searched = start.elapsed();
             write_frame(pipe, &response)?;
+            drop(roots);
             read_frame(pipe, 0)?;
             if let Some(trace) = trace.as_mut() {
                 let _ = writeln!(

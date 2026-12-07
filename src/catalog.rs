@@ -64,6 +64,8 @@ const MARK: usize = 64;
 const JUMP_BYTES: usize = 2048;
 const PARALLEL_BYTES: usize = 4 << 20;
 const MAX_WORKERS: usize = 4;
+const GRAM_BITS: usize = 1024;
+const GRAM_WORDS: usize = GRAM_BITS / 64;
 
 pub struct Catalog {
     pub journal_id: u64,
@@ -78,6 +80,8 @@ pub struct Catalog {
     rows: usize,
     text: usize,
     marks: Vec<u32>,
+    grams: Vec<u64>,
+    lengths: Vec<u8>,
     settled: bool,
     stale: bool,
 }
@@ -98,6 +102,96 @@ fn prefix_key(folded: &[u8]) -> u64 {
     let take = folded.len().min(8);
     bytes[..take].copy_from_slice(&folded[..take]);
     u64::from_be_bytes(bytes)
+}
+
+fn gram_bit(first: u8, second: u8) -> usize {
+    ((u32::from(first) << 8 | u32::from(second)).wrapping_mul(0x9E37_79B1)
+        >> (32 - GRAM_BITS.trailing_zeros())) as usize
+}
+
+fn block_grams(text: &[u8], marks: &[u32]) -> Vec<u64> {
+    let blocks = marks.len();
+    let mut grams = vec![0u64; blocks * GRAM_WORDS];
+    for (block, &mark) in marks.iter().enumerate() {
+        let start = mark as usize;
+        let end = marks
+            .get(block + 1)
+            .map_or(text.len(), |&next| next as usize);
+        let mut words = [0u64; GRAM_WORDS];
+        for pair in text[start..end].windows(2) {
+            if pair[0] != 0 && pair[1] != 0 {
+                let bit = gram_bit(pair[0], pair[1]);
+                words[bit / 64] |= 1 << (bit % 64);
+            }
+        }
+        for (word, bits) in words.into_iter().enumerate() {
+            grams[word * blocks + block] = bits;
+        }
+    }
+    grams
+}
+
+fn block_lengths(text: &[u8], marks: &[u32]) -> Vec<u8> {
+    marks
+        .iter()
+        .enumerate()
+        .map(|(block, &mark)| {
+            let end = marks
+                .get(block + 1)
+                .map_or(text.len(), |&next| next as usize);
+            let mut least = usize::from(u8::MAX);
+            let mut start = mark as usize;
+            while start < end {
+                let stop = start + memchr::memchr(0, &text[start..end]).unwrap_or(end - start);
+                least = least.min(stop - start);
+                start = stop + 1;
+            }
+            least as u8
+        })
+        .collect()
+}
+
+fn by_length(pieces: Vec<(u8, Segment)>) -> Vec<(u8, Segment)> {
+    let mut counts = [0usize; 257];
+    for &(length, _) in &pieces {
+        counts[usize::from(length) + 1] += 1;
+    }
+    for index in 1..counts.len() {
+        counts[index] += counts[index - 1];
+    }
+    let mut ordered = vec![(0, (0, 0, 0)); pieces.len()];
+    for piece in pieces {
+        let slot = &mut counts[usize::from(piece.0)];
+        ordered[*slot] = piece;
+        *slot += 1;
+    }
+    ordered
+}
+
+fn gram_mask(parts: &[&[u8]]) -> Vec<(usize, u64)> {
+    let mut words = [0u64; GRAM_WORDS];
+    for part in parts {
+        for pair in part.windows(2) {
+            let bit = gram_bit(pair[0], pair[1]);
+            words[bit / 64] |= 1 << (bit % 64);
+        }
+    }
+    words
+        .into_iter()
+        .enumerate()
+        .filter(|&(_, bits)| bits != 0)
+        .collect()
+}
+
+fn successor(pattern: &[u8]) -> Option<Vec<u8>> {
+    let mut next = pattern.to_vec();
+    while let Some(last) = next.pop() {
+        if last < u8::MAX {
+            next.push(last + 1);
+            return Some(next);
+        }
+    }
+    None
 }
 
 fn tier_of(folded: &[u8], needle: &[u8], directory: bool) -> u8 {
@@ -446,6 +540,8 @@ impl Catalog {
             rows: 0,
             text: 0,
             marks: Vec::new(),
+            grams: Vec::new(),
+            lengths: Vec::new(),
             settled: false,
             stale: true,
         }
@@ -1091,6 +1187,8 @@ impl Catalog {
             names.extend_from_slice(&folded[start..=end]);
         }
         debug_assert_eq!(names.len(), text);
+        let grams = block_grams(&names, &marks);
+        let lengths = block_lengths(&names, &marks);
         let mut scan = 0usize;
         for item in rows.iter_mut() {
             let (key, raw) = split(
@@ -1148,6 +1246,8 @@ impl Catalog {
         self.rows = self.entries.len();
         self.text = text;
         self.marks = marks;
+        self.grams = grams;
+        self.lengths = lengths;
         self.settled = true;
         if self.stale {
             self.assign_noise();
@@ -1321,9 +1421,46 @@ impl Catalog {
         (row, start)
     }
 
-    fn segments(&self, ranges: &[(usize, usize, usize)], solo: bool) -> Vec<(usize, usize, usize)> {
+    fn pieces(&self, ranges: &[Segment], mask: &[(usize, u64)]) -> Vec<(u8, Segment)> {
+        let blocks = self.marks.len();
+        let filtered = !mask.is_empty() && self.grams.len() == blocks * GRAM_WORDS;
+        let mut out = Vec::new();
+        for &(from, first, to) in ranges {
+            if from >= to {
+                continue;
+            }
+            let mut block = self
+                .marks
+                .partition_point(|&offset| offset as usize <= from)
+                .saturating_sub(1);
+            while block < blocks {
+                let begin = (self.marks[block] as usize).max(from);
+                if begin >= to {
+                    break;
+                }
+                let end = self
+                    .marks
+                    .get(block + 1)
+                    .map_or(self.text, |&next| next as usize)
+                    .min(to);
+                if !filtered
+                    || mask
+                        .iter()
+                        .all(|&(word, bits)| self.grams[word * blocks + block] & bits == bits)
+                {
+                    let row = if begin == from { first } else { block * MARK };
+                    let length = self.lengths.get(block).copied().unwrap_or(0);
+                    out.push((length, (begin, row, end)));
+                }
+                block += 1;
+            }
+        }
+        by_length(out)
+    }
+
+    fn shares(&self, ranges: &[Segment], solo: bool, threshold: usize) -> Vec<Vec<Segment>> {
         let bytes: usize = ranges.iter().map(|&(from, _, to)| to - from).sum();
-        let workers = if !solo || bytes < PARALLEL_BYTES {
+        let workers = if !solo || bytes < threshold {
             1
         } else {
             std::thread::available_parallelism()
@@ -1331,30 +1468,43 @@ impl Catalog {
                 .clamp(1, MAX_WORKERS)
         };
         let share = bytes.div_ceil(workers).max(1);
-        let mut out = Vec::new();
-        for &(from, row, to) in ranges {
-            let (mut start, mut first) = (from, row);
-            while to - start > share + share / 4 {
-                let target = start + share;
+        let mut groups = vec![Vec::new()];
+        let mut room = share;
+        for &(mut from, mut row, to) in ranges {
+            while from < to {
+                if groups.len() == workers || to - from <= room {
+                    groups.last_mut().unwrap().push((from, row, to));
+                    room = room.saturating_sub(to - from);
+                    break;
+                }
+                let target = from + room;
                 let mark = self
                     .marks
                     .partition_point(|&offset| (offset as usize) < target);
-                let Some(&offset) = self.marks.get(mark) else {
-                    break;
-                };
-                let offset = offset as usize;
-                if offset <= start || offset >= to {
-                    break;
+                match self.marks.get(mark) {
+                    Some(&offset) if (offset as usize) > from && (offset as usize) < to => {
+                        groups
+                            .last_mut()
+                            .unwrap()
+                            .push((from, row, offset as usize));
+                        from = offset as usize;
+                        row = mark * MARK;
+                    }
+                    _ => {
+                        groups.last_mut().unwrap().push((from, row, to));
+                        from = to;
+                    }
                 }
-                out.push((start, first, offset));
-                start = offset;
-                first = mark * MARK;
+                groups.push(Vec::new());
+                room = share;
             }
-            if start < to {
-                out.push((start, first, to));
+            if room == 0 && groups.len() < workers {
+                groups.push(Vec::new());
+                room = share;
             }
         }
-        out
+        groups.retain(|group| !group.is_empty());
+        groups
     }
 
     pub fn read(file: std::fs::File) -> io::Result<Self> {
@@ -1552,6 +1702,35 @@ impl<'a> Ranker<'a> {
         }
     }
 
+    fn walk(&mut self, (from, first, to): Segment) {
+        let catalog = self.catalog;
+        let names = &catalog.names;
+        let (mut row, mut start) = (first, from);
+        while start < to {
+            let end = catalog.row_end(start);
+            if !catalog.is_dirty(row) {
+                self.consider(&names[start..end], row as u32);
+            }
+            row += 1;
+            start = end + 1;
+        }
+    }
+
+    fn sweep(&mut self, pieces: &[(u8, Segment)], tier: u8, finder: Option<&Finder<'_>>) {
+        for &(length, segment) in pieces {
+            if self.heap.len() == self.limit
+                && let Some(&(noise, worst, longest, _)) = self.heap.peek()
+                && (0, tier, u16::from(length)) > (noise, worst, longest)
+            {
+                break;
+            }
+            match finder {
+                Some(finder) => self.scan(finder, segment),
+                None => self.walk(segment),
+            }
+        }
+    }
+
     fn finish(self) -> Vec<Slot> {
         let catalog = self.catalog;
         let mut ranked = self.heap.into_vec();
@@ -1742,25 +1921,6 @@ impl SearchIndex {
         }
         let single = pattern.len() == 1 && parsed.extensions.is_empty();
         let mut ranker = Ranker::new(catalog, &parsed, limit);
-        let mut ranges = vec![(0, 0, catalog.text)];
-        if single || !parsed.text.is_empty() {
-            let text = catalog.text();
-            let (low, low_start) = catalog.first_row_at_least(&pattern);
-            let (mut row, mut start) = (low, low_start);
-            while row < catalog.rows {
-                let end = catalog.row_end(start);
-                let name = &text[start..end];
-                if !name.starts_with(&pattern) {
-                    break;
-                }
-                if !catalog.is_dirty(row) {
-                    ranker.consider(name, row as u32);
-                }
-                row += 1;
-                start = end + 1;
-            }
-            ranges = vec![(0, 0, low_start), (start, row, catalog.text)];
-        }
         let finder = Finder::new(&pattern);
         for &(slot, start, end) in &self.delta {
             let name = &self.delta_names[start as usize..end as usize];
@@ -1768,38 +1928,47 @@ impl SearchIndex {
                 ranker.consider(name, slot);
             }
         }
+        let mut ranges = vec![(0, 0, catalog.text)];
+        if single || !parsed.text.is_empty() {
+            let (low, low_start) = catalog.first_row_at_least(&pattern);
+            let (high, high_start) = match successor(&pattern) {
+                Some(next) => catalog.first_row_at_least(&next),
+                None => (catalog.rows, catalog.text),
+            };
+            if parsed.text.as_bytes() == pattern.as_slice() {
+                let bound = |byte: u8| {
+                    let mut probe = pattern.clone();
+                    probe.push(byte);
+                    catalog.first_row_at_least(&probe)
+                };
+                let (near, near_start) = bound(b'/');
+                let (under, under_start) = bound(b'_');
+                let (past, past_start) = bound(b'`');
+                ranker.walk((low_start, low, near_start));
+                ranker.walk((under_start, under, past_start));
+                let rest = catalog.pieces(
+                    &[
+                        (near_start, near, under_start),
+                        (past_start, past, high_start),
+                    ],
+                    &[],
+                );
+                ranker.sweep(&rest, 2, None);
+            } else {
+                ranker.walk((low_start, low, high_start));
+            }
+            ranges = vec![(0, 0, low_start), (high_start, high, catalog.text)];
+        }
         if single || ranker.settled() {
             return ranker.finish();
         }
-        let solo = Solo::enter();
-        let segments = catalog.segments(&ranges, solo.0);
-        if segments.len() <= 1 {
-            for &segment in &segments {
-                ranker.scan(&finder, segment);
-            }
-            return ranker.finish();
+        let mut parts = vec![pattern.as_slice()];
+        if let [extension] = parsed.extensions.as_slice() {
+            parts.push(extension.as_bytes());
         }
-        let (finder, parsed) = (&finder, &parsed);
-        let found: Vec<Vec<RankKey>> = std::thread::scope(|scope| {
-            let workers: Vec<_> = segments[1..]
-                .iter()
-                .map(|&segment| {
-                    scope.spawn(move || {
-                        let mut local = Ranker::new(catalog, parsed, limit);
-                        local.scan(finder, segment);
-                        local.heap.into_vec()
-                    })
-                })
-                .collect();
-            ranker.scan(finder, segments[0]);
-            workers
-                .into_iter()
-                .map(|worker| worker.join().unwrap_or_default())
-                .collect()
-        });
-        for key in found.into_iter().flatten() {
-            ranker.offer(key);
-        }
+        let pieces = catalog.pieces(&ranges, &gram_mask(&parts));
+        let tier = if parsed.text.is_empty() { 1 } else { 3 };
+        ranker.sweep(&pieces, tier, Some(&finder));
         ranker.finish()
     }
 
@@ -1817,25 +1986,29 @@ impl SearchIndex {
         let token = tokens[0];
         let mut fuzzer = Fuzzer::new(catalog, &query, token, limit);
         let solo = Solo::enter();
-        let segments = catalog.segments(&[(0, 0, catalog.text)], solo.0);
-        if segments.len() <= 1 {
-            for &segment in &segments {
+        let groups = catalog.shares(&[(0, 0, catalog.text)], solo.0, PARALLEL_BYTES);
+        if groups.len() <= 1 {
+            for &segment in groups.iter().flatten() {
                 fuzzer.scan(segment);
             }
         } else {
             let query = &query;
             let found: Vec<Vec<FuzzyKey>> = std::thread::scope(|scope| {
-                let workers: Vec<_> = segments[1..]
+                let workers: Vec<_> = groups[1..]
                     .iter()
-                    .map(|&segment| {
+                    .map(|group| {
                         scope.spawn(move || {
                             let mut local = Fuzzer::new(catalog, query, token, limit);
-                            local.scan(segment);
+                            for &segment in group {
+                                local.scan(segment);
+                            }
                             local.heap.into_vec()
                         })
                     })
                     .collect();
-                fuzzer.scan(segments[0]);
+                for &segment in &groups[0] {
+                    fuzzer.scan(segment);
+                }
                 workers
                     .into_iter()
                     .map(|worker| worker.join().unwrap_or_default())

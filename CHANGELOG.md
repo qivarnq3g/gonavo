@@ -2,6 +2,71 @@
 
 Each version starts with a short summary, followed by a list of changes, written in every interface language: Vietnamese, English, Simplified Chinese, Japanese, Russian, Korean, Spanish, French and German. Gonavo shows the section that matches its interface language in Settings > Updates, and the release workflow publishes the same section on GitHub Releases.
 
+## v0.2.27
+
+### Tiếng Việt
+
+Tìm tệp nhanh hơn, kết quả giữ nguyên.
+
+- Khi xếp hạng kết quả, Gonavo bỏ qua sớm những nhóm tên tệp không thể khớp với từ khóa. Trong phép đo trên một triệu tên tệp thật, bước này chỉ còn khoảng một phần chín thời gian so với trước và trả về đúng các kết quả như bản cũ. Đổi lại, chỉ mục dùng thêm khoảng 2 byte bộ nhớ cho mỗi tệp.
+- Trên máy có từ hai ổ đĩa trở lên, việc kiểm tra quyền truy cập tệp chạy trên các ổ cùng lúc thay vì lần lượt từng ổ.
+
+### English
+
+File search is faster, with the same results.
+
+- When ranking results, Gonavo now skips early over groups of file names that cannot match the query. Measured on one million real file names, this step takes about a ninth of the time it used to and returns exactly the same results as before. In exchange, the index uses about 2 more bytes of memory per file.
+- On computers with two or more drives, file access checks now run on all drives at once instead of one drive after another.
+
+### 简体中文
+
+文件搜索更快，结果不变。
+
+- 对结果排序时，Gonavo 现在会提前跳过不可能匹配查询的文件名组。在一百万个真实文件名上测量，这一步只需原来约九分之一的时间，返回的结果与旧版本完全相同。作为代价，索引为每个文件多占用约 2 字节内存。
+- 在有两个或更多驱动器的电脑上，文件访问权限检查现在在所有驱动器上同时进行，而不是逐个驱动器进行。
+
+### 日本語
+
+ファイル検索が速くなり、結果は変わりません。
+
+- 結果の順位付けで、検索語に一致しえないファイル名のまとまりを早い段階で飛ばすようになりました。実在する 100 万件のファイル名で測定したところ、この処理にかかる時間は以前の約 9 分の 1 になり、結果は以前とまったく同じでした。その代わり、インデックスのメモリ使用量がファイル 1 件あたり約 2 バイト増えます。
+- ドライブが 2 台以上あるコンピューターでは、ファイルのアクセス権の確認をドライブごとに順番に行うのではなく、すべてのドライブで同時に行います。
+
+### Русский
+
+Поиск файлов стал быстрее, результаты прежние.
+
+- При ранжировании результатов Gonavo теперь заранее пропускает группы имён файлов, которые не могут совпасть с запросом. В замерах на миллионе реальных имён файлов этот шаг занимает около девятой части прежнего времени и возвращает те же результаты, что и раньше. Взамен индекс расходует примерно на 2 байта памяти больше на каждый файл.
+- На компьютерах с двумя и более дисками права доступа к файлам теперь проверяются на всех дисках одновременно, а не на одном диске за другим.
+
+### 한국어
+
+파일 검색이 더 빨라졌고 결과는 그대로입니다.
+
+- 결과의 순위를 매길 때 Gonavo는 이제 검색어와 일치할 수 없는 파일 이름 묶음을 미리 건너뜁니다. 실제 파일 이름 100만 개로 측정한 결과, 이 단계에 걸리는 시간이 이전의 약 9분의 1로 줄었고 결과는 이전 버전과 똑같았습니다. 그 대신 인덱스가 파일 하나당 약 2바이트의 메모리를 더 사용합니다.
+- 드라이브가 두 개 이상인 컴퓨터에서는 파일 접근 권한 확인을 드라이브마다 차례로 하지 않고 모든 드라이브에서 동시에 합니다.
+
+### Español
+
+La búsqueda de archivos es más rápida y los resultados no cambian.
+
+- Al ordenar los resultados, Gonavo ahora descarta de antemano los grupos de nombres de archivo que no pueden coincidir con la búsqueda. En mediciones con un millón de nombres de archivo reales, este paso tarda alrededor de una novena parte del tiempo anterior y devuelve exactamente los mismos resultados que antes. A cambio, el índice usa unos 2 bytes más de memoria por archivo.
+- En equipos con dos o más unidades, la comprobación de permisos de acceso a los archivos se hace ahora en todas las unidades a la vez, en lugar de una unidad tras otra.
+
+### Français
+
+La recherche de fichiers est plus rapide, avec les mêmes résultats.
+
+- Lors du classement des résultats, Gonavo écarte désormais d’emblée les groupes de noms de fichiers qui ne peuvent pas correspondre à la recherche. Mesurée sur un million de noms de fichiers réels, cette étape prend environ un neuvième du temps d’avant et renvoie exactement les mêmes résultats qu’auparavant. En contrepartie, l’index utilise environ 2 octets de mémoire de plus par fichier.
+- Sur les ordinateurs dotés de deux lecteurs ou plus, la vérification des droits d’accès aux fichiers s’effectue désormais sur tous les lecteurs en même temps, et non plus un lecteur après l’autre.
+
+### Deutsch
+
+Die Dateisuche ist schneller, die Ergebnisse bleiben gleich.
+
+- Beim Sortieren der Ergebnisse nach Relevanz überspringt Gonavo jetzt frühzeitig Gruppen von Dateinamen, die nicht zur Suchanfrage passen können. Gemessen an einer Million echter Dateinamen braucht dieser Schritt etwa ein Neuntel der bisherigen Zeit und liefert genau dieselben Ergebnisse wie zuvor. Dafür belegt der Index pro Datei etwa 2 Byte mehr Arbeitsspeicher.
+- Auf Computern mit zwei oder mehr Laufwerken werden die Zugriffsrechte auf Dateien jetzt auf allen Laufwerken gleichzeitig geprüft statt nacheinander.
+
 ## v0.2.26
 
 ### Tiếng Việt

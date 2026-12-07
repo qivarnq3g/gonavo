@@ -486,6 +486,70 @@ mod tests {
     }
 
     #[test]
+    fn two_threads_impersonate_one_client_at_the_same_time() {
+        let (mut server, name) = listener();
+        let peer = std::thread::spawn(move || {
+            let mut client = dial(&name);
+            write_frame(&mut client, b"query").unwrap();
+            let answer = read_frame(&mut client, RESPONSE_LIMIT).unwrap();
+            write_frame(&mut client, &[]).unwrap();
+            answer
+        });
+        server
+            .accept(|pipe| {
+                read_frame(pipe, REQUEST_LIMIT)?;
+                let endpoint = Endpoint::new();
+                let shared = &*pipe;
+                let start = std::sync::Barrier::new(2);
+                let outcomes: Vec<io::Result<()>> = std::thread::scope(|scope| {
+                    let workers: Vec<_> = (0..2)
+                        .map(|_| {
+                            scope.spawn(|| {
+                                start.wait();
+                                for _ in 0..200 {
+                                    let identity = endpoint.impersonate(shared)?;
+                                    let mut token = null_mut();
+                                    check(unsafe {
+                                        OpenThreadToken(
+                                            GetCurrentThread(),
+                                            TOKEN_QUERY,
+                                            1,
+                                            &mut token,
+                                        )
+                                    })?;
+                                    drop(unsafe { OwnedHandle::from_raw_handle(token) });
+                                    drop(identity);
+                                    let mut after = null_mut();
+                                    let reverted = unsafe {
+                                        OpenThreadToken(
+                                            GetCurrentThread(),
+                                            TOKEN_QUERY,
+                                            1,
+                                            &mut after,
+                                        )
+                                    };
+                                    assert_eq!(reverted, 0);
+                                }
+                                Ok(())
+                            })
+                        })
+                        .collect();
+                    workers
+                        .into_iter()
+                        .map(|worker| worker.join().unwrap())
+                        .collect()
+                });
+                for outcome in outcomes {
+                    outcome?;
+                }
+                write_frame(pipe, b"answer")?;
+                read_frame(pipe, 0).map(drop)
+            })
+            .unwrap();
+        assert_eq!(peer.join().unwrap(), b"answer");
+    }
+
+    #[test]
     fn accept_skips_a_client_that_left_before_sending() {
         let (mut server, name) = listener();
         drop(dial(&name));
