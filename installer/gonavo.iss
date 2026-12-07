@@ -29,6 +29,8 @@ UninstallDisplayIcon={app}\gonavo-launcher.exe
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
+WizardImageFile=images\wizard-large-164.png,images\wizard-large-246.png,images\wizard-large-328.png,images\wizard-large-410.png
+WizardSmallImageFile=images\wizard-small-55.png,images\wizard-small-83.png,images\wizard-small-110.png,images\wizard-small-138.png
 CloseApplications=yes
 
 [Languages]
