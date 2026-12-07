@@ -2,6 +2,71 @@
 
 Each version starts with a short summary, followed by a list of changes, written in every interface language: Vietnamese, English, Simplified Chinese, Japanese, Russian, Korean, Spanish, French and German. Gonavo shows the section that matches its interface language in Settings > Updates, and the release workflow publishes the same section on GitHub Releases.
 
+## v0.2.28
+
+### Tiếng Việt
+
+Kết quả tìm kiếm hiện đường dẫn đầy đủ.
+
+- Dưới tên mỗi tệp và thư mục, Gonavo hiện toàn bộ đường dẫn của thư mục chứa nó, từ ổ đĩa trở xuống, thay vì chỉ tên thư mục cuối. Nhờ vậy dễ phân biệt các tệp và thư mục trùng tên nằm ở những nơi khác nhau.
+- Khi đường dẫn quá dài, phần giữa được rút gọn bằng dấu ba chấm, còn ổ đĩa và hai thư mục cuối luôn hiện đủ.
+
+### English
+
+Search results show the full path.
+
+- Under each file and folder name, Gonavo now shows the complete path of the folder that contains it, starting from the drive, instead of only the last folder name. This makes it easy to tell apart files and folders with the same name in different places.
+- When a path is too long, its middle is shortened with an ellipsis, while the drive and the last two folders always stay visible.
+
+### 简体中文
+
+搜索结果显示完整路径。
+
+- 在每个文件和文件夹名称下方，Gonavo 现在显示其所在文件夹从驱动器开始的完整路径，而不再只显示最后一级文件夹名。这样就能轻松区分位于不同位置的同名文件和文件夹。
+- 路径过长时，中间部分以省略号缩短，驱动器和最后两级文件夹始终完整显示。
+
+### 日本語
+
+検索結果にフル パスを表示します。
+
+- 各ファイルとフォルダーの名前の下に、最後のフォルダー名だけでなく、それを含むフォルダーのドライブからのフル パスを表示するようになりました。別の場所にある同じ名前のファイルやフォルダーを簡単に見分けられます。
+- パスが長すぎる場合は中間部分を省略記号で短縮し、ドライブと最後の 2 つのフォルダーは常に表示します。
+
+### Русский
+
+В результатах поиска отображается полный путь.
+
+- Под именем каждого файла и папки Gonavo теперь показывает полный путь к содержащей его папке, начиная с диска, а не только имя последней папки. Так легко отличить одноимённые файлы и папки, лежащие в разных местах.
+- Если путь слишком длинный, его середина сокращается многоточием, а диск и две последние папки всегда видны.
+
+### 한국어
+
+검색 결과에 전체 경로가 표시됩니다.
+
+- 각 파일과 폴더 이름 아래에 Gonavo는 이제 마지막 폴더 이름만이 아니라 그 항목이 들어 있는 폴더의 드라이브부터 시작하는 전체 경로를 표시합니다. 서로 다른 위치에 있는 같은 이름의 파일과 폴더를 쉽게 구별할 수 있습니다.
+- 경로가 너무 길면 가운데 부분을 말줄임표로 줄이고, 드라이브와 마지막 두 폴더는 항상 표시합니다.
+
+### Español
+
+Los resultados de búsqueda muestran la ruta completa.
+
+- Debajo del nombre de cada archivo y carpeta, Gonavo muestra ahora la ruta completa de la carpeta que lo contiene, desde la unidad, en lugar de solo el nombre de la última carpeta. Así es fácil distinguir archivos y carpetas con el mismo nombre en distintas ubicaciones.
+- Cuando una ruta es demasiado larga, su parte central se acorta con puntos suspensivos y la unidad y las dos últimas carpetas siempre quedan visibles.
+
+### Français
+
+Les résultats de recherche affichent le chemin complet.
+
+- Sous le nom de chaque fichier et dossier, Gonavo affiche désormais le chemin complet du dossier qui le contient, à partir du lecteur, au lieu du seul nom du dernier dossier. Il devient ainsi facile de distinguer des fichiers et dossiers portant le même nom à des emplacements différents.
+- Lorsqu’un chemin est trop long, sa partie centrale est raccourcie par des points de suspension, tandis que le lecteur et les deux derniers dossiers restent toujours visibles.
+
+### Deutsch
+
+Suchergebnisse zeigen den vollständigen Pfad.
+
+- Unter dem Namen jeder Datei und jedes Ordners zeigt Gonavo jetzt den vollständigen Pfad des übergeordneten Ordners ab dem Laufwerk an, statt nur den Namen des letzten Ordners. So lassen sich gleichnamige Dateien und Ordner an verschiedenen Orten leicht unterscheiden.
+- Ist ein Pfad zu lang, wird sein mittlerer Teil durch Auslassungspunkte gekürzt, während das Laufwerk und die letzten beiden Ordner immer sichtbar bleiben.
+
 ## v0.2.27
 
 ### Tiếng Việt
