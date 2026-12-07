@@ -174,6 +174,8 @@ Measured on one Windows 11 laptop with two NVMe SSDs:
 | Initial index of that drive | 1.99 s | 7.47 s |
 | Memory while idle (working set) | 94.7 MiB | 61.9 MiB |
 
+![Gonavo and Everything 1.4 on the same drive: query latency, initial index time and memory](assets/bench-everything.svg)
+
 Gonavo was faster on 899 of the 900 paired queries and returned the same paths in the same order as Everything, which in turn used less memory. The installed service in v0.2.18, indexing 1.64 million items on two drives, answered 1,440 queries with a median of 5.0 ms and a 95th percentile of 14.9 ms, including the permission check. The search index needs about 50 bytes of memory per indexed item. Methods, sample sizes and the full results are in [docs/benchmarks.md](docs/benchmarks.md).
 
 ## How it works
