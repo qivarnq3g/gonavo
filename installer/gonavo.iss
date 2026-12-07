@@ -55,6 +55,7 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [Run]
 Filename: "{app}\gonavo.exe"; Parameters: "install --service-only"; StatusMsg: "Starting Gonavo NTFS indexing service..."; Flags: runhidden waituntilterminated
+Filename: "{app}\gonavo.exe"; Parameters: "disable {code:PrivacyDisables}"; StatusMsg: "Applying your privacy choices..."; Flags: runhidden waituntilterminated runasoriginaluser; Check: HasPrivacyDisables
 Filename: "{app}\gonavo-launcher.exe"; Description: "Launch Gonavo"; Flags: nowait postinstall skipifsilent runasoriginaluser
 Filename: "{app}\gonavo-launcher.exe"; Flags: nowait skipifnotsilent runasoriginaluser
 
@@ -65,6 +66,93 @@ Filename: "{app}\gonavo.exe"; Parameters: "uninstall --service-only"; Flags: run
 Type: files; Name: "{userprograms}\Gonavo.lnk"
 
 [Code]
+var
+  PrivacyPage: TOutputMsgMemoWizardPage;
+  NoWebSuggestions: TNewCheckBox;
+  NoUpdateCheck: TNewCheckBox;
+
+function PrivacyNotice: String;
+begin
+  Result :=
+    'Gonavo has no accounts, telemetry, analytics or crash reporting. Your file index, search history, learned choices and settings stay on your PC.' + #13#10#13#10 +
+    'Gonavo connects to the internet only in these cases:' + #13#10#13#10 +
+    'Web search suggestions (on by default)' + #13#10 +
+    'After a short pause in typing, the text of a plain search is sent to Google''s suggestion service (suggestqueries.google.com). Calculations, paths, extension filters, in: searches and site keywords are never sent.' + #13#10#13#10 +
+    'Update checks (on by default)' + #13#10 +
+    'Once a day, and when you click Check for Updates, Gonavo asks the GitHub API (api.github.com) for the latest release.' + #13#10#13#10 +
+    'Actions you choose' + #13#10 +
+    'Opening a web result passes its address to your default browser. Installing an update downloads it from GitHub Releases.' + #13#10#13#10 +
+    'You can change both settings at any time in Gonavo Settings. Full privacy policy: https://github.com/qivarnq3g/gonavo#privacy';
+end;
+
+function CreatePrivacyCheckBox(const Caption: String; Top: Integer): TNewCheckBox;
+begin
+  Result := TNewCheckBox.Create(PrivacyPage);
+  Result.Parent := PrivacyPage.Surface;
+  Result.Caption := Caption;
+  Result.Left := 0;
+  Result.Top := Top;
+  Result.Width := PrivacyPage.SurfaceWidth;
+  Result.Height := ScaleY(17);
+  Result.Anchors := [akLeft, akRight, akBottom];
+end;
+
+procedure InitializeWizard;
+begin
+  PrivacyPage := CreateOutputMsgMemoPage(wpSelectTasks, 'Privacy',
+    'Please read how Gonavo uses the internet.',
+    'Web search suggestions and update checks are on by default. To turn either off for your Windows account, tick its box below. A clear box keeps the current setting.',
+    PrivacyNotice);
+  NoUpdateCheck := CreatePrivacyCheckBox('Turn off automatic update checks', PrivacyPage.SurfaceHeight - ScaleY(17));
+  NoWebSuggestions := CreatePrivacyCheckBox('Turn off web search suggestions', NoUpdateCheck.Top - ScaleY(24));
+  PrivacyPage.RichEditViewer.Height := NoWebSuggestions.Top - ScaleY(12) - PrivacyPage.RichEditViewer.Top;
+end;
+
+function PrivacyDisables(Param: String): String;
+begin
+  Result := '';
+  if NoWebSuggestions.Checked then
+    Result := Result + ' web-suggestions';
+  if NoUpdateCheck.Checked then
+    Result := Result + ' update-check';
+  Result := Trim(Result);
+end;
+
+function HasPrivacyDisables: Boolean;
+begin
+  Result := PrivacyDisables('') <> '';
+end;
+
+procedure AddMemoSection(var Memo: String; const Section, NewLine: String);
+begin
+  if Section <> '' then
+  begin
+    if Memo <> '' then
+      Memo := Memo + NewLine + NewLine;
+    Memo := Memo + Section;
+  end;
+end;
+
+function UpdateReadyMemo(Space, NewLine, MemoUserInfoInfo, MemoDirInfo, MemoTypeInfo, MemoComponentsInfo, MemoGroupInfo, MemoTasksInfo: String): String;
+var
+  Privacy: String;
+begin
+  Result := '';
+  AddMemoSection(Result, MemoUserInfoInfo, NewLine);
+  AddMemoSection(Result, MemoDirInfo, NewLine);
+  AddMemoSection(Result, MemoTypeInfo, NewLine);
+  AddMemoSection(Result, MemoComponentsInfo, NewLine);
+  AddMemoSection(Result, MemoGroupInfo, NewLine);
+  AddMemoSection(Result, MemoTasksInfo, NewLine);
+  Privacy := '';
+  if NoWebSuggestions.Checked then
+    Privacy := Privacy + NewLine + Space + NoWebSuggestions.Caption;
+  if NoUpdateCheck.Checked then
+    Privacy := Privacy + NewLine + Space + NoUpdateCheck.Caption;
+  if Privacy <> '' then
+    AddMemoSection(Result, 'Privacy:' + Privacy, NewLine);
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;

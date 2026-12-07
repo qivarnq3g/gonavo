@@ -14,6 +14,8 @@ const HELP: &str = "Gonavo tìm và mở ứng dụng, tệp và thư mục bằ
   gonavo install
   gonavo uninstall
   gonavo update
+  gonavo enable <tính năng>...
+  gonavo disable <tính năng>...
   gonavo launch [Alt+Space]
   gonavo query <tên>
   gonavo broker
@@ -22,6 +24,7 @@ const HELP: &str = "Gonavo tìm và mở ứng dụng, tệp và thư mục bằ
   gonavo measure D:
 
 Lệnh install cài dịch vụ lập chỉ mục cho mọi ổ NTFS cố định và cho trình khởi chạy tự mở khi đăng nhập. Lệnh install và uninstall cần quyền quản trị.
+Lệnh enable và disable bật hoặc tắt gợi ý tìm kiếm web (web-suggestions) và kiểm tra cập nhật tự động (update-check) cho tài khoản chạy lệnh.
 Lệnh launch mở trình khởi chạy bằng quyền thường, có thể kèm phím tắt dùng cho lượt chạy đó.
 Lệnh query tìm qua dịch vụ bằng quyền của người gọi. Lệnh broker chạy bộ lập chỉ mục trong cửa sổ hiện tại để chẩn đoán.
 Lệnh index tạo hoặc cập nhật chỉ mục một ổ. Lệnh search cập nhật rồi trả tối đa 20 đường dẫn.
@@ -78,6 +81,24 @@ fn main() -> ExitCode {
             }
             Err(error) => Err(error),
         },
+        ("enable" | "disable", 1..) => {
+            let mut settings = gonavo::settings::Settings::load();
+            for name in &rest {
+                let known = name
+                    .to_str()
+                    .is_some_and(|name| settings.set_feature(name, command == "enable"));
+                if !known {
+                    eprintln!(
+                        "Không có tính năng {}. Dùng web-suggestions hoặc update-check.",
+                        name.to_string_lossy()
+                    );
+                    return ExitCode::from(2);
+                }
+            }
+            settings
+                .save()
+                .map(|()| launcher_window::notify_settings_changed())
+        }
         ("service", 0) => service::run(),
         ("broker", 0) => broker::serve(true),
         ("query", 1) => {

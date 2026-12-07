@@ -41,8 +41,50 @@ fn help_exposes_service_install_and_regular_query() {
     let help = String::from_utf8_lossy(&output.stdout);
     assert!(help.contains("gonavo install"));
     assert!(help.contains("gonavo uninstall"));
+    assert!(help.contains("gonavo disable <"));
+    assert!(help.contains("web-suggestions"));
+    assert!(help.contains("update-check"));
     assert!(help.contains("query <"));
     assert!(help.contains("launch [Alt+Space]"));
+}
+
+#[test]
+fn enable_and_disable_change_only_the_named_network_features() {
+    let appdata = std::env::temp_dir().join(format!("gonavo-cli-features-{}", std::process::id()));
+    let file = appdata.join("Gonavo").join("settings.ini");
+    let gonavo = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_gonavo"))
+            .args(args)
+            .env("APPDATA", &appdata)
+            .output()
+            .unwrap()
+    };
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "hotkey=Ctrl+Space\nlanguage=ru\n").unwrap();
+
+    assert!(
+        gonavo(&["disable", "web-suggestions", "update-check"])
+            .status
+            .success()
+    );
+    let written = std::fs::read_to_string(&file).unwrap();
+    assert!(written.contains("hotkey=Ctrl+Space\n"));
+    assert!(written.contains("language=ru\n"));
+    assert!(written.contains("web_suggestions=0\n"));
+    assert!(written.contains("update_check=0\n"));
+
+    assert!(gonavo(&["enable", "update-check"]).status.success());
+    let written = std::fs::read_to_string(&file).unwrap();
+    assert!(written.contains("web_suggestions=0\n"));
+    assert!(written.contains("update_check=1\n"));
+
+    let rejected = gonavo(&["disable", "update-check", "telemetry"]);
+    assert_eq!(rejected.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("telemetry"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), written);
+    assert_eq!(gonavo(&["disable"]).status.code(), Some(2));
+
+    std::fs::remove_dir_all(&appdata).unwrap();
 }
 
 #[test]

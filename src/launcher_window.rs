@@ -105,6 +105,7 @@ const ICON_DONE: u32 = WM_APP + 2;
 const TRAY_EVENT: u32 = WM_APP + 3;
 const SHOW_LAUNCHER: u32 = WM_APP + 5;
 const OPEN_SETTINGS: u32 = WM_APP + 6;
+const SETTINGS_CHANGED: u32 = WM_APP + 9;
 static SETTINGS_AT_START: AtomicBool = AtomicBool::new(false);
 static UPDATED_AT_START: AtomicBool = AtomicBool::new(false);
 const MENU_OPEN: usize = 1;
@@ -488,6 +489,14 @@ pub fn start(background: bool, settings: bool) -> io::Result<()> {
     SETTINGS_AT_START.store(settings, Ordering::Relaxed);
     UPDATED_AT_START.store(update::record_launch(), Ordering::Relaxed);
     run(None, !background && !settings)
+}
+
+pub fn notify_settings_changed() {
+    let class = wide(CLASS);
+    let existing = unsafe { FindWindowW(class.as_ptr(), null()) };
+    if !existing.is_null() {
+        unsafe { PostMessageW(existing, SETTINGS_CHANGED, crate::settings::path_key(), 0) };
+    }
 }
 
 pub fn run(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
@@ -883,6 +892,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
         SHOW_LAUNCHER => ui.show(true),
         OPEN_SETTINGS => settings_window::open(hwnd),
         settings_window::APPLY => ui.apply_settings(),
+        SETTINGS_CHANGED if w == crate::settings::path_key() => ui.apply_settings(),
         settings_window::UPDATE_CHANGED => ui.sync_update(),
         TRAY_EVENT => match (l & 0xffff) as u32 {
             WM_LBUTTONUP => ui.show(true),

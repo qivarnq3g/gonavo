@@ -77,6 +77,9 @@ function Install-Gonavo {
         }
 
         Write-Host "Gonavo $tag installed successfully. Press Alt+Space to start searching." -ForegroundColor Green
+        Write-Host 'Privacy: Gonavo sends plain searches to Google for web suggestions and checks GitHub for updates once a day.'
+        Write-Host "To turn both off for your account, run: & `"$env:ProgramFiles\Gonavo\gonavo.exe`" disable web-suggestions update-check"
+        Write-Host 'Full privacy policy: https://github.com/qivarnq3g/gonavo#privacy'
     } finally {
         Remove-Item -Path $stage -Recurse -Force -ErrorAction SilentlyContinue
     }

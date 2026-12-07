@@ -167,6 +167,16 @@ impl Settings {
             .map(|letter| letter.to_ascii_uppercase());
         letter.is_none_or(|letter| !self.excluded.contains(letter))
     }
+
+    pub fn set_feature(&mut self, name: &str, enabled: bool) -> bool {
+        let flag = match name {
+            "web-suggestions" => &mut self.web_suggestions,
+            "update-check" => &mut self.update_check,
+            _ => return false,
+        };
+        *flag = enabled;
+        true
+    }
 }
 
 pub fn is_portable() -> bool {
@@ -189,6 +199,19 @@ pub fn data_dir() -> Option<PathBuf> {
 
 fn path() -> Option<PathBuf> {
     data_dir().map(|root| root.join("settings.ini"))
+}
+
+pub fn path_key() -> usize {
+    path()
+        .map(|path| {
+            path.to_string_lossy()
+                .to_lowercase()
+                .bytes()
+                .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+                    (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+                })
+        })
+        .unwrap_or_default() as usize
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -296,6 +319,27 @@ mod tests {
         assert_eq!(
             Settings::parse("glass_style=unknown\n").glass_style,
             GlassStyle::Liquid
+        );
+    }
+
+    #[test]
+    fn switches_network_features_by_their_command_names() {
+        let mut settings = Settings::default();
+        assert!(settings.set_feature("web-suggestions", false));
+        assert!(settings.set_feature("update-check", false));
+        assert!(!settings.web_suggestions);
+        assert!(!settings.update_check);
+        assert!(settings.set_feature("update-check", true));
+        assert!(settings.update_check);
+        assert!(!settings.set_feature("web_suggestions", true));
+        assert!(!settings.set_feature("telemetry", false));
+        assert!(!settings.web_suggestions);
+        assert_eq!(
+            Settings::parse(&settings.render()),
+            Settings {
+                web_suggestions: false,
+                ..Settings::default()
+            }
         );
     }
 }
