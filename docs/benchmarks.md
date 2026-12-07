@@ -1,0 +1,77 @@
+# Gonavo benchmarks
+
+This page holds the measurements behind the [performance summary](../README.md#performance) in the README. Each section states its scope, the Gonavo version and the sample size. Compare numbers only within one table, because the sections used different builds, workloads and machine load.
+
+## Test machine
+
+Windows 11 Pro x64 (build 26300), Intel Core i5-12450HX, 11.8 GB RAM, NVIDIA GeForce RTX 3050 Laptop GPU, and two NVMe SSDs formatted as NTFS (`C:` with 225.6 GB used, `D:` with 192.9 GB used).
+
+Release builds use `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"` and a statically linked C runtime (`+crt-static`).
+
+## 1. Gonavo and Everything on the same drive
+
+Measured on 2026-12-04 and published with v0.2.10; not repeated since. Both tools ran at the same time against the same live NTFS volume (`D:`, about 1.04 million items), in 3 runs of 300 interleaved paired queries (`n = 900`, 15 query patterns shuffled in each round). Timing covers the client request through result retrieval, with no process start and no drawing. Everything 1.4.1.1032 was queried through its official SDK with size and date indexing turned off. Gonavo applied its per-user NTFS permission check to every query. Percentiles use the nearest-rank method `sorted[ceil(p * n) - 1]`.
+
+![Paired benchmark of Gonavo and Everything 1.4](../assets/bench-everything.svg)
+
+| Metric | Scope and sample | Gonavo | Everything 1.4.1.1032 | Notes |
+|---|---|---|---|---|
+| Query latency, median | Median of 3 runs, `n = 900` paired queries | 2.90 ms | 11.82 ms | Same paths in the same order on 900 of 900 pairs |
+| Query latency, 95th percentile | Median of 3 runs, `n = 900` paired queries | 4.85 ms | 15.89 ms | Gonavo faster on 899 of 900 pairs |
+| Initial index ready | One observation (`n = 1`), warm OS cache | 1.99 s | 7.47 s | Fresh MFT scan of about 1.04 million items |
+| Process memory (working set) | Median of 10 idle samples | 94.7 MiB | 61.9 MiB | The Everything figure counts its client process only, not its shared service |
+
+## 2. Search engine scaling and stress
+
+In-process `Catalog` and `SearchIndex` benchmarks from [`tests/extreme_bench.rs`](../tests/extreme_bench.rs), on synthetic corpora that include realistic system and build noise folders (`WinSxS`, `node_modules`, `.cargo`, `target/.fingerprint`). They exclude IPC and permission checks. Percentiles use the nearest-rank method `sorted[floor(p * n)]`. Each figure is the median of three release runs.
+
+![Memory scaling and query latency on one million items](../assets/bench-scale.svg)
+
+| Benchmark | Sample or workload | Result |
+|---|---|---|
+| Memory scaling | 100k, 300k, 600k and 1.0M items | 4.5 MB (84 ms), 14.5 MB (316 ms), 29.1 MB (631 ms), 47.3 MB (1,090 ms); least-squares fit 49.8 bytes per item (`R^2 = 0.9995`) |
+| Query latency on 1,000,016 items | `n = 300` (20 rounds of 15 patterns) | p50 1.16 ms, p95 5.53 ms, p99 6.44 ms, max 6.81 ms, all below one 60 Hz frame (16.67 ms) |
+| USN update storm | 20,000 events (8k create, 6k rename, 6k delete) | 12 ms including `SearchIndex::update` |
+| Parallel reads, 16 threads | `n = 1,600` concurrent queries on 250k items | 131 ms wall time (12,213 queries per second); p50 0.54 ms, p95 3.78 ms, p99 5.38 ms |
+| Index snapshot on disk | 250,000 items written, read back and counted | 13.1 MB (about 55 bytes per item); write 54 ms (about 243 MB/s), read 69 ms (about 190 MB/s) |
+| Input fuzzing | 10,000 random inputs for each of 7 parsers (about 70k calls) | 31 ms in total, no panics, no hangs |
+| Leak check under churn | 50 cycles of 3,000 USN operations (150,000 changes) | 44 ms in total; baseline `(50004, 12)` preserved exactly, no leaked slots |
+
+## 3. Installed service on live drives
+
+### v0.2.18
+
+Measured against the installed `Gonavo` Windows service indexing `C:` and `D:` live (1.64 million items). Query timing uses a persistent named pipe client (no process start) and includes the per-user NTFS permission check. 24 query patterns are shuffled in each round, and percentiles use the nearest-rank method `sorted[ceil(p * n) - 1]`.
+
+| Test | Sample or condition | Result |
+|---|---|---|
+| Service query latency | `n = 1,440` (3 runs of 20 rounds of 24 patterns) | 1,440 of 1,440 succeeded; p50 5.0 ms, p95 14.9 ms |
+| Same index build before the scheduling fix | `n = 1,440`, same day and machine | p50 17.6 ms, p95 55.6 ms; Windows ran the service threads on efficiency cores until the service requested high quality of service (HighQoS) |
+| Service memory after the index build | Idle service after startup | Private 100.5 MiB (v0.2.17: 190.6 MiB), working set 68.5 MiB |
+| Executable sizes | Release builds with `+crt-static` | `gonavo.exe` 2.15 MB, `gonavo-launcher.exe` 2.03 MB |
+
+### v0.2.9
+
+End-to-end tests in which each command-line query timing includes starting `gonavo.exe`, the named pipe round trip and the per-user NTFS permission check.
+
+![Live stress test and 97 percent RAM pressure test](../assets/bench-stress.svg)
+
+| Test | Sample or condition | Result |
+|---|---|---|
+| Executable sizes | Release builds with `+crt-static` | `gonavo.exe` 1.61 MB, `gonavo-launcher.exe` 1.37 MB, no `VCRUNTIME140.dll` imports |
+| Baseline query latency | `n = 30`, normal load (about 86% RAM in use) | 30 of 30 succeeded; p50 39 ms, p95 87 ms, max 88 ms |
+| Sustained sequential burst | `n = 300`, 20 mixed patterns | 300 of 300 succeeded; p50 41 ms, p95 86 ms, p99 119 ms, max 218 ms |
+| Concurrent clients | 20 parallel workers with 10 queries each (`n = 200`) | 200 of 200 succeeded, no broken pipes |
+| 97% RAM in use and 4 threads of CPU load | `n = 50` with 356 MB of physical memory free | 50 of 50 succeeded; p50 75 ms, p95 134 ms, max 155 ms |
+| Memory after a repeated burst | Second `n = 100` burst on a warm service | Working set 142.8 MB before and after, private 208.6 MB before and after, 135 handles before and after |
+| Hard memory cap (Windows job object) | `JOB_OBJECT_LIMIT_PROCESS_MEMORY` | `gonavo query` passes with a 4 MB cap (40 ms); the 100k stress suite passes with a 16 MB cap (167 ms) |
+| Live USN propagation on `D:` | One probe each for create, rename and delete, then a command-line query | Delete 48 ms, create 54 ms, rename 71 ms |
+
+## Reproduce
+
+Run the engine stress suite and regenerate the charts from a PowerShell prompt in the repository root:
+
+```powershell
+cargo test --release --test extreme_bench -- --ignored --nocapture --test-threads=1
+python scripts/plot_benchmarks.py
+```

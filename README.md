@@ -1,213 +1,302 @@
-# Gonavo
+<p align="center">
+  <img src="assets/logo.png" width="128" height="128" alt="Gonavo logo">
+</p>
 
-[![CI](https://github.com/qivarnq3g/gonavo/actions/workflows/ci.yml/badge.svg)](https://github.com/qivarnq3g/gonavo/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/qivarnq3g/gonavo)](https://github.com/qivarnq3g/gonavo/releases/latest)
-[![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
-[![Platform: Windows 10/11 x64](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6.svg)](https://github.com/qivarnq3g/gonavo/releases)
+<h1 align="center">Gonavo</h1>
 
-A fast, lightweight Windows 10 (1809+) and Windows 11 x64 keyboard launcher and real-time NTFS file indexer written in Rust.
+<p align="center">
+  Find and open any app, file or folder on Windows in a few keystrokes.<br>
+  A fast keyboard launcher with a live NTFS file index, written in Rust.
+</p>
 
-Gonavo reads the NTFS Master File Table (MFT) and tracks changes live through the USN Journal in a lightweight Windows service, paired with a native Direct2D / Windows.UI.Composition frosted-glass launcher that stays out of your way until you press `Alt+Space`. Release binaries statically link the C runtime (no Visual C++ Redistributable required) and fall back cleanly to translucent color and software WARP rendering when backdrop blur or hardware GPU acceleration is unavailable.
+<p align="center">
+  <a href="https://github.com/qivarnq3g/gonavo/actions/workflows/ci.yml"><img src="https://github.com/qivarnq3g/gonavo/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
+  <a href="https://github.com/qivarnq3g/gonavo/releases/latest"><img src="https://img.shields.io/github/v/release/qivarnq3g/gonavo" alt="Latest release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-blue" alt="License: GPL-3.0"></a>
+  <a href="#install"><img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20x64-0078D6" alt="Platform: Windows 10 and 11, x64"></a>
+</p>
 
-## Preview
+<p align="center">
+  <a href="https://github.com/qivarnq3g/gonavo/releases/latest">Download</a> ·
+  <a href="#using-gonavo">Usage</a> ·
+  <a href="#keyboard-shortcuts">Shortcuts</a> ·
+  <a href="#privacy">Privacy</a> ·
+  <a href="docs/benchmarks.md">Benchmarks</a> ·
+  <a href="CHANGELOG.md">Release notes</a>
+</p>
 
-| Modes (`Ctrl+1` to `Ctrl+4`) | Offline Calculator | Direct URL & Web Search |
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/qivarnq3g/gonavo/main/assets/modes.png">
+    <img src="assets/demo.webp" width="620" alt="Animated demo: Alt+Space opens Gonavo, typing japan lists matching files, 200 * 15% returns 30, and Enter on yt lofi hip hop opens the YouTube search in the browser">
+  </picture>
+</p>
+
+Press `Alt+Space` anywhere in Windows, type a few letters and press `Enter`. Gonavo searches your installed apps, every file and folder on your NTFS drives, your browser bookmarks and Windows settings from one box, and answers most searches in a few milliseconds.
+
+## Highlights
+
+- Instant file search on every NTFS drive. A small Windows service reads the NTFS Master File Table directly and follows the USN change journal, so new, renamed and deleted files show up within a fraction of a second, with no slow rescans.
+- Forgiving search. Initials and fragments work (`vsc` finds Visual Studio Code, `ae` finds Adobe After Effects), accents are optional (`bao cao` finds "Báo cáo"), a dotted extension filters by file type (`report .pdf`), and Gonavo remembers which result you chose for each search.
+- One box for everyday tasks. Calculate, convert units and number bases, open websites and folders, search YouTube, Google Maps, Wikipedia or GitHub, lock or restart the PC, and search inside documents.
+- Respects Windows permissions. The service checks every result against your account's NTFS permissions, so a standard user only sees files that account is allowed to see.
+- Native and light. Built with Rust on Win32, Direct2D and Windows.UI.Composition: two executables of about 2.5 MB, no .NET or Visual C++ runtime to install, and a Liquid Glass look that falls back to plain colors and software rendering on machines without blur or a GPU.
+- Speaks your language. English, Tiếng Việt, 简体中文, 日本語, Русский, 한국어, Español, Français and Deutsch, following the Windows display language by default.
+
+## Install
+
+Gonavo runs on 64-bit (x64) Windows 11 and Windows 10 version 1809 or later; development and testing happen on Windows 11. File search covers fixed drives formatted as NTFS.
+
+Download one edition from the [latest release](https://github.com/qivarnq3g/gonavo/releases/latest):
+
+| Edition | File | Best for |
 |---|---|---|
-| ![Gonavo Modes](assets/modes.png) | ![Gonavo Calculator](assets/calculator.png) | ![Gonavo Web Search](assets/web.png) |
+| Installer (recommended) | `Gonavo-Setup-<version>-x64.exe` | Everyday use, with instant file search running in the background from sign-in |
+| Portable | `Gonavo-Portable-<version>-x64.zip` | Trying Gonavo, or PCs where you cannot install software |
 
-## Features
+### Installer
 
-- **Real-time NTFS indexing:** Reads the NTFS MFT directly (including all hard links) and updates incrementally via the USN Journal with millisecond query latency and strict per-user ACL visibility checks.
-- **Smart relevance and fuzzy search:** fzf-style subsequence matching (`vsc` -> Visual Studio Code, `ae` -> Adobe After Effects), accent-insensitive matching, extension filters (`report .pdf`, `.docx`), noise demotion for build/crash/cache directories, and per-query choice learning.
-- **Native frosted-glass UI with 4 styles:** Built directly on Win32, Direct2D, DirectWrite, and Windows.UI.Composition with smooth animations, high-DPI support, and high-contrast fallback. Defaults to Liquid Glass (deep fast blur, rich vibrance, top glass sheen, specular edge highlights) and lets you switch live in Settings to Standard Glass, Light Glass, or Lite (no blur for maximum battery and low-GPU machines).
-- **Built-in everyday tools:**
-  - On-demand file content search (`in: keyword`, `content: keyword`, or `nd: keyword`, plus optional `.docx` / `.txt` / `.rs` extension filters) covering plain text, UTF-16, source code, and Office OpenXML (`.docx`, `.xlsx`, `.pptx`) with live matching snippets and zero idle RAM overhead.
-  - Offline inline calculator (`12+34`, `200 * 15%`, `sqrt(144)`, `2 ^ 10`), unit converter (`2.5 gb to mb`, `37 c to f`, `10 km to mi`, `70 kg to lb`), and number-base converter (`0xff`, `255 to hex`, `42 to bin`) with one-key copy to clipboard.
-  - Direct URL (`https://...`, `www....`) and local path opening, including environment variables and the home folder (`D:\Projects\...`, `%appdata%`, `%temp%\logs`, `~\Downloads`).
-  - Windows Actions mode (power/session controls, Settings pages, system tools) and optional Google web search suggestions.
-  - Site search keywords: `yt <query>` searches YouTube, `maps <query>` Google Maps, `wiki <query>` Wikipedia in the interface language, and `gh <query>` GitHub.
-  - Browser bookmarks from Microsoft Edge, Google Chrome, Cốc Cốc, Brave and Vivaldi (every profile) show up in search results, matched by title or address. They are read from the local profile folders when the window opens, never sent anywhere, and dropped from memory 15 seconds after the window closes.
-  - Right-click context menu (and `Shift+F10`) with shortcut hints, Open file location, Copy (the file or folder itself), Copy path, Run as administrator, Pin to Quick Access, and Properties.
-- **Built-in GitHub updater:** Checks GitHub Releases once a day in the background, remembers a newer release across restarts, and announces each new version once with a Windows notification and a tray menu item. The Updates page in Settings shows the result, the last check time and a What's new summary with the list of changes for the pending or installed version, in the interface language. After an update, Gonavo opens that page once to show what changed, and update notifications carry a one-line summary. `gonavo update` works from the command line and prints the same notes. Release notes come from `CHANGELOG.md`, which the release workflow also publishes on GitHub Releases. The download is checked against the release's `SHA256SUMS.txt` before the installer starts; the installer asks for UAC itself and reopens Gonavo without administrator rights. The portable edition replaces its own `Gonavo.exe`.
-- **Multi-language interface (9 languages + Auto):** Automatically follows Windows UI language or lets you switch live in Settings between English, Vietnamese (Tiếng Việt), Simplified Chinese (简体中文), Japanese (日本語), Russian (Русский), Korean (한국어), Spanish (Español), French (Français), and German (Deutsch).
+1. Run `Gonavo-Setup-<version>-x64.exe` and approve the administrator prompt, which Setup needs to register the indexing service.
+2. Press `Alt+Space` and start typing.
 
-## Installation
+Setup installs Gonavo in `C:\Program Files\Gonavo`, registers the `Gonavo` service that indexes your fixed NTFS drives, adds a Start menu shortcut and, unless you untick the option, starts Gonavo when you sign in to Windows. The search window itself runs without administrator rights.
 
-Download from [GitHub Releases](https://github.com/qivarnq3g/gonavo/releases/latest):
-
-### Option 1: Windows Installer (Recommended)
-
-1. Download `Gonavo-Setup-v*-x64.exe` and double-click to install.
-2. Gonavo installs cleanly to `C:\Program Files\Gonavo`, registers the background `Gonavo` NTFS indexing service, adds a Start Menu shortcut, and integrates with Windows Settings -> Apps for one-click uninstall.
-
-> **Windows SmartScreen note:** Release binaries are built publicly from source via GitHub Actions and published with `SHA256SUMS.txt` checksums. While our free open-source code signing certificate application with the SignPath Foundation is in progress, Windows SmartScreen or your browser may display an "Unknown publisher" warning on newly published releases. You can verify the SHA-256 hash against `SHA256SUMS.txt` and choose `More info -> Run anyway` to proceed.
-
-You can also install automatically via PowerShell (downloads the latest Setup, verifies SHA-256, and installs with UAC):
+To install from PowerShell instead, run the [install script](install.ps1). It downloads the latest Setup, checks its SHA-256 hash against the release's `SHA256SUMS.txt`, and runs it silently after the administrator prompt:
 
 ```powershell
 irm https://raw.githubusercontent.com/qivarnq3g/gonavo/main/install.ps1 | iex
 ```
 
-### Option 2: Portable Edition (No Install)
+### Portable
 
-1. Download `Gonavo-Portable-v*-x64.zip`, extract anywhere, and double-click `Gonavo.exe`.
-2. All settings and usage history stay in the local `data\` folder next to `Gonavo.exe` (zero `%APPDATA%` footprint).
-3. Apps, Actions, Calculator, Clipboard, and Web Search work immediately as a standard user. For instant NTFS file search without installing the Windows service, right-click `Gonavo.exe` and choose `Run as administrator`.
+Extract the zip anywhere and run `Gonavo.exe`. Settings and history stay in a `data` folder next to it, and nothing is written to `%APPDATA%`. Apps, actions, the calculator, the clipboard and web search work as a standard user. To search files without installing the service, right-click `Gonavo.exe` and choose Run as administrator.
+
+### Updates
+
+Gonavo checks GitHub Releases once a day, tells you when a new version is ready, and shows what changed in your language. Install the update from Settings > Updates or with the [`update` command](#command-line). Every download is checked against the release's `SHA256SUMS.txt` before it runs.
 
 ### Uninstall
 
-- **Installer edition:** Uninstall normally from `Windows Settings -> Apps -> Installed apps -> Gonavo` (or run `& "C:\Program Files\Gonavo\gonavo.exe" uninstall` in PowerShell as Administrator).
-- **Portable edition:** Quit Gonavo and delete the extracted folder.
+- Installer edition: open Windows Settings > Apps > Installed apps, choose Gonavo and select Uninstall. This removes the service, the program files and the sign-in startup entry.
+- Portable edition: quit Gonavo from its tray icon and delete the folder.
 
-## Keyboard Shortcuts
+## Using Gonavo
+
+Press `Alt+Space`, type, and press `Enter` to open the top result. With an empty search box, Gonavo shows four modes:
+
+| Mode | Shortcut | Shows |
+|---|---|---|
+| Applications | `Ctrl+1` | A grid of your installed apps, including Microsoft Store apps |
+| Files | `Ctrl+2` | Your recently used files |
+| Actions | `Ctrl+3` | Lock, sleep, restart, shut down, sign out, screenshot, Recycle Bin, Windows Settings pages and admin tools |
+| Clipboard | `Ctrl+4` | Windows clipboard history, the same list as `Win+V` |
+
+Restart, shut down and sign out ask for confirmation first. Actions also appear in normal search results.
+
+### What you can type
+
+| Type | Gonavo shows |
+|---|---|
+| `vsc`, `chrome`, `excel` | Apps, matched by name or initials |
+| `invoice`, `report .pdf`, `.docx .xlsx` | Files and folders. A dotted extension keeps only that type, and several extensions mean any of them |
+| `bao cao` | Names with or without Vietnamese accents, such as "Báo cáo" |
+| `in: quarterly budget` | Text inside documents, source code and Office files (`.docx`, `.xlsx`, `.pptx`). `content:`, `text:` and `nd:` work too |
+| `200 * 15%`, `sqrt(144)`, `2 ^ 10` | The calculated result. `Enter` copies it |
+| `2.5 gb to mb`, `37 c to f`, `10 km to mi` | A unit conversion |
+| `0xff`, `255 to hex`, `42 to bin` | A number base conversion |
+| `https://...`, `www.example.com` | The website, ready to open |
+| `D:\Projects`, `%appdata%`, `~\Downloads` | The folder or file at that path |
+| `yt`, `maps`, `wiki` or `gh`, then your text | A search on YouTube, Google Maps, Wikipedia (in your interface language) or GitHub |
+| Part of a bookmark's title or address | Bookmarks from Microsoft Edge, Google Chrome, Cốc Cốc, Brave and Vivaldi, in every profile |
+
+Searching inside files reads them only when you ask, skips Windows, program and build folders, and stops at 20 matches, so it keeps no content index in memory.
+
+<p align="center">
+  <img src="assets/calculator.png" width="32%" alt="Gonavo calculating 200 * 15% = 30">
+  <img src="assets/units.png" width="32%" alt="Gonavo converting 2.5 GB to 2560 MB">
+  <img src="assets/web.png" width="32%" alt="Gonavo offering a YouTube search for lofi hip hop">
+</p>
+
+Right-click a result, or press `Shift+F10`, for Open file location, Copy, Copy path, Run as administrator, Pin to Quick Access and Properties.
+
+## Keyboard shortcuts
 
 | Shortcut | Action |
 |---|---|
-| `Alt+Space` | Show or hide Gonavo (configurable in Settings) |
-| `Ctrl+,` | Open Gonavo Settings |
-| `Enter` | Open selected item, or copy calculator result |
-| `Ctrl+Enter` | Open file location in Explorer (files, folders, desktop apps) |
-| `Ctrl+C` | Copy the selected file or folder itself, ready to paste into Explorer, email or chat apps (web rows copy the URL, calculator rows the result). With text selected in the search box, copies that text as usual |
-| `Ctrl+Shift+C` | Copy full file path or web URL |
-| `Ctrl+Shift+Enter` | Run selected app or executable as Administrator |
-| `Shift+F10` / `Menu` | Open item action menu (same as right-click) |
-| `Tab` | Accept inline autocomplete suggestion |
-| `Ctrl+Backspace` | Delete previous word |
-| `Ctrl+1` | Applications grid (empty search box) |
-| `Ctrl+2` | Recent files (empty search box) |
-| `Ctrl+3` | System Actions (empty search box) |
-| `Ctrl+4` | Windows Clipboard History (empty search box) |
-| `Esc` | Clear query, return to mode list, or hide |
+| `Alt+Space` | Show or hide Gonavo. Change it in Settings > General |
+| `Up` / `Down` | Move the selection. `Left` and `Right` also move through the app grid |
+| `Enter` | Open the selected result, or copy a calculator result |
+| `Ctrl+Enter` | Show the selected file, folder or app in File Explorer |
+| `Ctrl+Shift+Enter` | Run the selected app as administrator |
+| `Ctrl+C` | Copy the selected file or folder, ready to paste into File Explorer, email or chat. Web results copy the address and calculator results copy the value. With text selected in the search box, copies that text |
+| `Ctrl+Shift+C` | Copy the full path or web address |
+| `Shift+F10` or `Menu` | Open the action menu, same as right-click |
+| `Tab` | Accept the inline completion |
+| `Ctrl+Backspace` | Delete the previous word |
+| `Ctrl+1` to `Ctrl+4` | Switch to Applications, Files, Actions or Clipboard |
+| `Ctrl+,` | Open Settings |
+| `Esc` | Clear the search, go back to the modes, or hide Gonavo |
 
-## CLI Commands
+## Settings
 
-```powershell
-gonavo query "report .pdf"   # Query the running Gonavo service as a standard user
-gonavo launch [Ctrl+Shift+J] # Run the launcher directly with a custom hotkey
-gonavo install               # Install service and launcher (Administrator)
-gonavo uninstall             # Remove service, files and autostart (Administrator)
-gonavo update                # Check GitHub Releases and install the latest version
-gonavo index D:              # Build or refresh an index cache (Administrator)
-gonavo search D: "report"    # Diagnostic direct NTFS search (Administrator)
+Open Settings with `Ctrl+,` or from the tray icon.
+
+- General: the shortcut that opens Gonavo, the interface language, the look, and starting at Windows sign-in. The look can be Liquid Glass (the default), Standard Glass, Light Glass, or Lite, which turns blur off for longer battery life and low-end graphics.
+- Search: the drives to search, web search suggestions, and the status of the indexing service.
+- Updates: automatic update checks, the newest release and its release notes.
+
+Settings are stored in `%APPDATA%\Gonavo`, or in the `data` folder of the portable edition. Gonavo also adapts to Windows high-contrast themes and to every display scale.
+
+## Privacy
+
+Gonavo has no accounts, telemetry, analytics or crash reporting. Your file index, search history, learned choices and settings stay on your PC.
+
+Gonavo connects to the internet only in these cases:
+
+| When | What is sent, and where | How to turn it off |
+|---|---|---|
+| Web search suggestions, on by default | After a short pause in typing, the text of a plain search is sent to Google's suggestion service (`suggestqueries.google.com`). Calculations, paths, extension filters, `in:` searches and site keywords are never sent | Settings > Search > Web search suggestions |
+| Update checks, on by default | Once a day, and when you click Check for Updates, Gonavo asks the GitHub API (`api.github.com`) for the latest release | Settings > Updates > Check for updates automatically |
+| Actions you choose | Opening a web result passes its address to your default browser. Installing an update downloads it from GitHub Releases | Not needed |
+
+Setup shows this notice before it installs and lets you turn off web suggestions, update checks or both for your Windows account. Silent installs, the PowerShell installer and built-in updates keep your current settings. You can also turn both off from PowerShell with `& "$env:ProgramFiles\Gonavo\gonavo.exe" disable web-suggestions update-check`, and `enable` turns them back on.
+
+Browser bookmarks are read from the local browser profile folders when the search window opens, are never sent anywhere, and are dropped from memory 15 seconds after the window closes. Update status (the last check time, the newest release found and its notes) is kept in `update.ini` next to `settings.ini`.
+
+## Performance
+
+Measured on one Windows 11 laptop with two NVMe SSDs:
+
+| Test | Gonavo | Everything 1.4.1.1032 |
+|---|---|---|
+| Search latency on the same 1.04 million item drive, median of 900 paired queries | 2.90 ms | 11.82 ms |
+| Search latency, 95th percentile | 4.85 ms | 15.89 ms |
+| Initial index of that drive | 1.99 s | 7.47 s |
+| Memory while idle (working set) | 94.7 MiB | 61.9 MiB |
+
+Gonavo was faster on 899 of the 900 paired queries and returned the same paths in the same order as Everything, which in turn used less memory. The installed service in v0.2.18, indexing 1.64 million items on two drives, answered 1,440 queries with a median of 5.0 ms and a 95th percentile of 14.9 ms, including the permission check. The search index needs about 50 bytes of memory per indexed item. Methods, sample sizes and the full results are in [docs/benchmarks.md](docs/benchmarks.md).
+
+## How it works
+
+```mermaid
+flowchart LR
+    subgraph user["Your account"]
+        window["Search window"]
+        cli["gonavo query"]
+    end
+    subgraph service["Gonavo service (LocalSystem)"]
+        acl["Permission check<br>as the caller"]
+        mft[("NTFS Master<br>File Table")]
+        usn[("USN change<br>journal")]
+        index["In-memory index"]
+    end
+    window -- "named pipe" --> acl
+    cli -- "named pipe" --> acl
+    acl --> index
+    mft -- "scan at start" --> index
+    usn -- "live changes" --> index
 ```
 
-## Benchmarks & Resource Footprint
+- The service scans the Master File Table of every fixed NTFS drive when it starts, then applies changes from the USN journal, so the index stays current without rescanning. A file with several hard links is listed under each of its names.
+- The search window and the `gonavo query` command run under your own account and send queries to the service over a named pipe. The service impersonates the caller and returns only the files that account is allowed to see.
+- Apps come from the Start menu and the Windows apps folder, so app search works even when the service is not running.
+- The interface is drawn with Direct2D and DirectWrite over a Windows.UI.Composition backdrop. Without backdrop blur or a hardware GPU, it falls back to plain translucent colors and software rendering (WARP). Release builds link the C runtime statically, so no runtime needs to be installed.
 
-All measurements were recorded on Windows 11 Pro x64 (Build 26300), Intel Core i5-12450HX, 11.8 GB RAM, NVIDIA GeForce RTX 3050 Laptop GPU, and two NVMe SSD NTFS volumes (`C:` 225.6 GB used and `D:` 192.9 GB used). Release binaries use `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`, and `+crt-static`.
+Source layout, all under `src/`:
 
-Measurements below are separated strictly by experimental scope so in-process engine numbers, client-server IPC numbers, and full CLI process-spawn numbers are never conflated.
+| Area | Files |
+|---|---|
+| File index | `ntfs.rs` (Master File Table and USN journal), `catalog.rs` (index and name search), `fuzzy.rs` (fzf-style scoring) |
+| Service and queries | `service.rs`, `broker.rs`, `pipe.rs`, `visibility.rs` (permission check) |
+| Search window | `launcher_window.rs`, `launcher.rs`, `usage.rs`, `menu.rs`, `shell.rs`, `icons.rs` |
+| Built-in tools | `calc.rs`, `content.rs`, `web.rs`, `bookmarks.rs`, `actions.rs` |
+| Look | `glass.rs`, `symbols.rs`, `icon_art.rs`, `logo.rs` |
+| Settings, updates and languages | `settings.rs`, `settings_window.rs`, `update.rs`, `notes.rs`, `json.rs`, `i18n.rs` |
+| Entry points | `main.rs` (command line and service), `bin/gonavo-launcher.rs` (search window without a console) |
 
-### 1. Paired NTFS Benchmark: Gonavo vs Everything 1.4.1.1032
+## Command line
 
-Recorded on 2026-12-04 and published with `v0.2.10`; not re-run since. Controlled head-to-head comparison on the same live 1.04M-item NTFS volume (`D:`), running 3 runs x 300 interleaved paired queries (`n = 900`, 15 queries shuffled per round). Both tools ran concurrently; query timing covers client IPC to result retrieval (no CLI spawn, no UI paint). Everything 1.4.1.1032 ran via its official SDK with size/date indexing disabled; Gonavo enforced per-user NTFS ACL impersonation. Percentiles use nearest-rank `sorted[ceil(p * n) - 1]`.
-
-![Gonavo vs Everything 1.4 Paired Benchmark](assets/bench-everything.svg)
-
-| Metric | Scope / Sample Size | Gonavo | Everything 1.4.1.1032 | Notes |
-|---|---|---|---|---|
-| **Query latency (p50)** | 3-run median of `n = 900` paired queries | 2.90 ms | 11.82 ms | Exact path and order parity on 900/900 pairs |
-| **Query latency (p95)** | 3-run median of `n = 900` paired queries | 4.85 ms | 15.89 ms | Gonavo faster on 899/900 pairs |
-| **Cold index ready** | Single observation (`n = 1`, warm OS cache) | 1.99 s | 7.47 s | Fresh MFT scan of ~1.04M items |
-| **Process RAM (Working Set)** | Median of 10 idle samples | 94.7 MiB | 61.9 MiB | Everything figure counts client process only (excludes shared service) |
-
-### 2. Core Engine Scaling & Stress (`tests/extreme_bench.rs`)
-
-In-process `Catalog + SearchIndex` benchmarks on synthetic corpora containing realistic system and build noise directories (`WinSxS`, `node_modules`, `.cargo`, `target/.fingerprint`), excluding IPC and ACL checks. Percentiles use nearest-rank `sorted[floor(p * n)]`. Each figure is the median of three release runs.
-
-![Gonavo Linear Memory Scaling and 1M Query Latency](assets/bench-scale.svg)
-
-| Benchmark | Sample / Workload | Measured Result |
-|---|---|---|
-| **Memory scaling (`100k` to `1.0M` items)** | `100k`, `300k`, `600k`, `1.0M` items | 4.5 MB (84 ms), 14.5 MB (316 ms), 29.1 MB (631 ms), 47.3 MB (1,090 ms); OLS fit 49.8 B/item (`R^2 = 0.9995`) |
-| **1,000,016-item query distribution** | `n = 300` (20 rounds x 15 patterns) | p50 1.16 ms, p95 5.53 ms, p99 6.44 ms, max 6.81 ms (all < 16.67 ms 60 Hz frame) |
-| **USN incremental update storm** | 20,000 events (8k create, 6k rename, 6k delete) | 12 ms including `SearchIndex::update` |
-| **16-thread parallel read throughput** | `n = 1,600` concurrent queries on 250k items | 131 ms wall time (12,213 QPS); p50 0.54 ms, p95 3.78 ms, p99 5.38 ms |
-| **Binary disk snapshot round-trip** | 250,000 items write + read + count parity | 13.1 MB (~55 B/item); write 54 ms (~243 MB/s), read 69 ms (~190 MB/s) |
-| **Adversarial input fuzzing** | 10,000 randomized inputs x 7 parsers (~70k calls) | 31 ms total, 0 panics, 0 hangs |
-| **Repeated churn leak check** | 50 cycles x 3,000 USN ops (150,000 mutations) | 44 ms total, exact baseline `(50004, 12)` preserved (0 slot leaks) |
-
-### 3. Live Windows Service, Real-Time USN & 97% RAM Pressure
-
-`v0.2.18` measurements against the installed `Gonavo` Windows service indexing live `C:` + `D:` drives (1.64M items). Query timings use a persistent Named Pipe client (no process spawn) and include per-user NTFS ACL validation; 24 query patterns are shuffled per round and percentiles use nearest-rank `sorted[ceil(p * n) - 1]`.
-
-| Live Test | Sample / Condition | Measured Result |
-|---|---|---|
-| **Service query latency** | `n = 1,440` (3 runs x 20 rounds x 24 patterns) | 1,440/1,440 ok; p50 5.0 ms, p95 14.9 ms |
-| **Same index build before the scheduling fix** | `n = 1,440`, same day and machine | p50 17.6 ms, p95 55.6 ms; Windows ran the service threads on efficiency cores until the service requested HighQoS |
-| **Service memory after index build** | Idle service after startup | Private 100.5 MiB (`v0.2.17`: 190.6 MiB), Working Set 68.5 MiB |
-| **Static binary sizes** | Release `+crt-static` builds | `gonavo.exe` 2.15 MB, `gonavo-launcher.exe` 2.03 MB |
-
-Earlier end-to-end tests against `v0.2.9`, where each CLI query timing includes cold `gonavo.exe` process startup, Named Pipe IPC, and per-user NTFS ACL validation:
-
-![Gonavo Live Stress and 97% RAM Pressure Test](assets/bench-stress.svg)
-
-| Live Test | Sample / Condition | Measured Result |
-|---|---|---|
-| **Static binary sizes** | Release `+crt-static` builds | `gonavo.exe` 1.61 MB, `gonavo-launcher.exe` 1.37 MB (0 `VCRUNTIME140.dll` imports) |
-| **Baseline query latency** | `n = 30`, normal load (~86% RAM) | 30/30 ok (0 errors); p50 39 ms, p95 87 ms, max 88 ms |
-| **Sustained sequential burst** | `n = 300`, 20 mixed patterns | 300/300 ok (0 errors); p50 41 ms, p95 86 ms, p99 119 ms, max 218 ms |
-| **High-concurrency IPC storm** | 20 parallel workers x 10 queries (`n = 200`) | 200/200 ok (0 errors, 0 broken pipes) |
-| **97% RAM + 4-thread CPU starvation** | `n = 50` at 97% physical RAM (356 MB free) | 50/50 ok (0 errors); p50 75 ms, p95 134 ms, max 155 ms |
-| **Repeat-burst memory stability** | Repeat `n = 100` burst on warm service | Working Set 142.8 -> 142.8 MB (+0.0 MB), Private 208.6 -> 208.6 MB (+0.0 MB), Handles 135 -> 135 |
-| **Windows Job Object hard memory cap** | OS `JOB_OBJECT_LIMIT_PROCESS_MEMORY` | `gonavo query` passes at 4 MB cap (40 ms); 100k stress suite passes at 16 MB cap (167 ms) |
-| **Live NTFS USN propagation (`D:`)** | Single-probe create, rename, delete + CLI query | Delete 48 ms, create 54 ms, rename 71 ms |
-
-### 4. Architectural Comparison (Factual Capabilities Only)
-
-| Capability | Gonavo | Everything 1.4 | PowerToys Run | Flow Launcher |
-|---|---|---|---|---|
-| **Implementation stack** | Rust (Win32 + Direct2D + Composition) | C (Win32) | .NET / WPF | .NET / WPF |
-| **Built-in NTFS MFT + USN indexer** | Yes | Yes | No (Windows Search / plugins) | No (requires Everything plugin) |
-| **Per-user NTFS ACL enforcement** | Yes (caller impersonation) | Service-level | User-level | Depends on plugin |
-| **External runtime required** | None (`+crt-static`) | None | .NET runtime | .NET runtime |
-| **Launcher UI, calculator & web suggest** | Built-in (4 glass styles, 9 languages) | Classic file list | Built-in | Built-in / plugins |
-
-Reproduce the core engine torture suite and regenerate all benchmark figures locally:
+`gonavo.exe` also works from PowerShell. Setup does not add it to `PATH`, so call it by its full path:
 
 ```powershell
-cargo test --release --test extreme_bench -- --ignored --nocapture --test-threads=1
-python scripts/plot_benchmarks.py
+$gonavo = "$env:ProgramFiles\Gonavo\gonavo.exe"
+& $gonavo query "report .pdf"
 ```
 
-## Building from Source
+| Command | What it does | Administrator |
+|---|---|---|
+| `query "<text>"` | Searches through the running service as the current user and prints the matching paths | No |
+| `launch [shortcut]` | Starts the search window, optionally with a shortcut for this run, such as `Ctrl+Shift+J` | No |
+| `update` | Checks GitHub Releases, shows the release notes and installs a newer version | Setup asks when needed |
+| `disable <feature>...` | Turns off `web-suggestions`, `update-check` or both for your account. A running search window applies the change at once | No |
+| `enable <feature>...` | Turns the same features back on | No |
+| `install` | Installs the service and the search window in Program Files and starts them | Yes |
+| `uninstall` | Removes the service, the program files and the sign-in startup entry | Yes |
+| `index D:` | Builds or refreshes the index cache of one drive | Yes |
+| `search D: "<text>"` | Searches one drive directly and prints up to 20 paths | Yes |
+| `--version` | Prints the installed version | No |
 
-Requires Windows 10 (1809+) or Windows 11 x64 and the Rust MSVC toolchain (`x86_64-pc-windows-msvc`, Rust edition 2024). Windows 7, 8, and 8.1 are not supported because Rust 1.76+ and the WinRT Composition / Per-Monitor DPI v2 APIs require Windows 10+.
+## Building from source
+
+You need Windows 10 or 11 (x64), the current stable Rust toolchain for MSVC (`x86_64-pc-windows-msvc`), and Visual Studio Build Tools with the "Desktop development with C++" workload for the linker and the Windows SDK.
 
 ```powershell
 git clone https://github.com/qivarnq3g/gonavo.git
 cd gonavo
-cargo test
 cargo build --release
 ```
 
-Built binaries are written to `target\release\gonavo.exe` and `target\release\gonavo-launcher.exe`.
+The build produces `target\release\gonavo.exe` (command line and service) and `target\release\gonavo-launcher.exe` (the search window). To install your build, run `.\target\release\gonavo.exe install` in PowerShell as administrator. To try the search window without installing, run `cargo run --release -- launch`.
 
-## Architecture
+Before you open a pull request, run the same checks as CI:
 
-- `src/ntfs.rs` & `src/catalog.rs` - Direct NTFS MFT scanner, USN Journal incremental updater, and compact in-memory search index.
-- `src/service.rs`, `src/broker.rs`, `src/pipe.rs`, `src/visibility.rs` - Windows service serving queries over a named pipe while impersonating the caller to enforce NTFS permissions.
-- `src/fuzzy.rs`, `src/usage.rs`, `src/launcher.rs` - fzf-style scoring, usage/learned ranking, Start Menu / AppsFolder discovery, and file location resolution.
-- `src/calc.rs`, `src/actions.rs`, `src/web.rs`, `src/update.rs`, `src/i18n.rs` - Offline math evaluator, localized Windows system actions, direct URL handling, Google Suggest WinHTTP client, GitHub Releases updater, and 9-language localization.
-- `src/launcher_window.rs`, `src/glass.rs`, `src/icons.rs`, `src/settings_window.rs` - Native Win32 + Direct2D + Windows.UI.Composition UI and Settings app.
+```powershell
+cargo fmt --all -- --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
+```
 
-## Feedback & Contact
+Pushing a version tag starts the [release workflow](.github/workflows/release.yml). It runs the tests, builds the Inno Setup installer and the portable zip, writes `SHA256SUMS.txt`, and publishes the notes for that version from [CHANGELOG.md](CHANGELOG.md), which is written in all nine interface languages.
 
-- **Author:** [Hoàng Việt Quang (@qivarnq3g)](https://github.com/qivarnq3g)
-- **GitHub Issues:** Report bugs or request features at [github.com/qivarnq3g/gonavo/issues](https://github.com/qivarnq3g/gonavo/issues).
-- **Facebook:** If you do not use GitHub, you can send feedback directly via [facebook.com/qivarn](https://www.facebook.com/qivarn).
-- **Email:** [qivarnq3g@gmail.com](mailto:qivarnq3g@gmail.com)
+## Troubleshooting
 
-## Privacy Policy
+### Windows says "Windows protected your PC"
 
-Gonavo runs locally on your PC and does not collect, store, or transmit telemetry, analytics, or personal user data. Optional Google web search suggestions can be toggled off at any time in `Settings -> Search`. Update checks query only the public GitHub Releases API: once a day in the background (a failed attempt is retried later the same day) and whenever you click Check for Updates; turn off `Check for updates automatically` in `Settings -> Updates` to stop the background check. The time of the last check, the newest release found with its release notes, and the last version that ran are stored in `update.ini` next to `settings.ini`.
+Releases are not code-signed yet (see [Code signing policy](#code-signing-policy)), so Microsoft Defender SmartScreen may warn about an unknown publisher. Compare the file's hash with the line for that file in `SHA256SUMS.txt` from the same release:
 
-## Code Signing Policy
+```powershell
+Get-FileHash .\Gonavo-Setup-*-x64.exe -Algorithm SHA256
+```
 
-Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/) (application submitted for public GitHub Actions releases). All release binaries are built exclusively by automated GitHub Actions workflows from this public repository with reproducible SHA-256 checksums.
+If the hashes match, select More info, then Run anyway.
+
+### `Alt+Space` does not open Gonavo
+
+Another app already uses the shortcut; PowerToys Run, for example, uses `Alt+Space` by default. Gonavo then shows a message and opens Settings, where you can pick another shortcut under General.
+
+### A file does not show up
+
+- The installer edition finds files through the `Gonavo` service. Settings > Search shows whether it is running; if it is stopped, start Gonavo in the Services app.
+- Only fixed NTFS drives are indexed. Removable drives such as most USB flash drives, FAT32 and exFAT drives, and network shares are not. Check that the drive is enabled in Settings > Search.
+- The portable edition searches files only while `Gonavo.exe` runs as administrator.
+- Files that your account is not allowed to see are left out on purpose.
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
+- Committers and reviewers: [Hoàng Việt Quang](https://github.com/qivarnq3g)
+- Approvers: [Hoàng Việt Quang](https://github.com/qivarnq3g)
+- Privacy policy: see [Privacy](#privacy)
+
+Release binaries are built only by the [release workflow](.github/workflows/release.yml) from this public repository, and every release is published with SHA-256 checksums. Once signing is active, each release is signed only after manual approval. The application to SignPath Foundation is under review, so current releases are not signed yet.
+
+## Support
+
+- Report bugs and request features in [GitHub Issues](https://github.com/qivarnq3g/gonavo/issues).
+- Without a GitHub account, send feedback on [Facebook](https://www.facebook.com/qivarn) or by email to [qivarnq3g@gmail.com](mailto:qivarnq3g@gmail.com).
+- Gonavo is made by [Hoàng Việt Quang (@qivarnq3g)](https://github.com/qivarnq3g).
 
 ## License
 
-Licensed under the [GNU General Public License v3.0](LICENSE) (`GPL-3.0-only`).
-
-- **Allowed:** You may freely use, study, modify, and share Gonavo under the terms of GPL-3.0.
-- **Copyleft & attribution:** Any distributed modifications or derivative works must remain open source under GPL-3.0 and preserve the copyright notice (`Copyright (c) 2026 Hoàng Việt Quang (qivarnq3g)`).
+Gonavo is free software under the [GNU General Public License v3.0](LICENSE) (`GPL-3.0-only`). You may use, study, change and share it. If you distribute a modified version, it must stay under GPL-3.0 and keep the copyright notice: Copyright (c) 2026 Hoàng Việt Quang (qivarnq3g).
