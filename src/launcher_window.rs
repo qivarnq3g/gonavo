@@ -1061,6 +1061,24 @@ impl Fonts {
     ) -> windows::core::Result<IDWriteTextLayout> {
         unsafe { self.factory.CreateTextLayout(text, format, width, height) }
     }
+
+    fn subtitle_layout(&self, text: &str, width: f32) -> windows::core::Result<IDWriteTextLayout> {
+        let layout = self.layout(&utf16(text), &self.subtitle, width, 20.0)?;
+        if text.contains('\\') {
+            unsafe {
+                let sign = self.factory.CreateEllipsisTrimmingSign(&self.subtitle)?;
+                layout.SetTrimming(
+                    &DWRITE_TRIMMING {
+                        granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                        delimiter: u32::from('\\'),
+                        delimiterCount: 2,
+                    },
+                    &sign,
+                )?;
+            }
+        }
+        Ok(layout)
+    }
 }
 
 impl Ui {
@@ -3384,21 +3402,14 @@ impl Ui {
             theme.text
         };
         let category = Category::of(item);
-        let place = if item.kind == Kind::Application {
+        let place = if item.kind == Kind::Application
+            || (item.kind == Kind::Action
+                && self.mode.get() == Mode::Actions
+                && self.items_query.borrow().is_empty())
+        {
             String::new()
-        } else if item.kind.is_link() || item.kind == Kind::Calc {
-            item.detail.clone()
-        } else if item.kind == Kind::Action {
-            if self.mode.get() == Mode::Actions && self.items_query.borrow().is_empty() {
-                String::new()
-            } else {
-                item.detail.clone()
-            }
         } else {
-            Path::new(&item.detail)
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| item.detail.clone())
+            item.detail.clone()
         };
         let subtitle = match (category.noun(lang), place.is_empty()) {
             ("", _) => place,
@@ -3417,7 +3428,7 @@ impl Ui {
             theme.muted
         };
         if !subtitle.is_empty() {
-            let layout = fonts.layout(&utf16(&subtitle), &fonts.subtitle, width, 20.0)?;
+            let layout = fonts.subtitle_layout(&subtitle, width)?;
             painter.text(&layout, x, top + 33.0, muted)?;
         }
         if item.kind.is_link() {
@@ -4939,7 +4950,7 @@ mod tests {
                 let items = [
                     super::Candidate {
                         name: "Báo cáo tổng kết quý 4 năm 2026.docx".to_owned(),
-                        detail: r"D:\Projects\Documents".to_owned(),
+                        detail: r"D:\Projects\Documents\Báo cáo nội bộ\Năm 2026\Quý 4\Phòng kế hoạch\Bản nộp cuối".to_owned(),
                         kind: super::Kind::File,
                         target: std::ffi::OsString::from(
                             r"D:\Projects\Documents\Báo cáo tổng kết quý 4 năm 2026.docx",
@@ -5160,13 +5171,8 @@ mod tests {
                             let category = super::Category::of(item);
                             let place = if item.kind == super::Kind::Application {
                                 String::new()
-                            } else if item.kind.is_link() || item.kind == super::Kind::Calc {
-                                item.detail.clone()
                             } else {
-                                std::path::Path::new(&item.detail)
-                                    .file_name()
-                                    .map(|n| n.to_string_lossy().into_owned())
-                                    .unwrap_or_else(|| item.detail.clone())
+                                item.detail.clone()
                             };
                             let subtitle = match (category.noun(lang), place.is_empty()) {
                                 ("", _) => place,
@@ -5180,9 +5186,7 @@ mod tests {
                             };
                             painter.text(&title, x, title_top, title_color).unwrap();
                             if !subtitle.is_empty() {
-                                let sub = fonts
-                                    .layout(&super::utf16(&subtitle), &fonts.subtitle, width, 20.0)
-                                    .unwrap();
+                                let sub = fonts.subtitle_layout(&subtitle, width).unwrap();
                                 painter.text(&sub, x, area.top + 33.0, theme.muted).unwrap();
                             }
                             if item.kind.is_link() {
