@@ -2,6 +2,62 @@
 
 Each version starts with a short summary, followed by a list of changes, written in every interface language: Vietnamese, English, Simplified Chinese, Japanese, Russian, Korean, Spanish, French and German. Gonavo shows the section that matches its interface language in Settings > Updates, and the release workflow publishes the same section on GitHub Releases.
 
+## v0.2.26
+
+### Tiếng Việt
+
+Trình cài đặt nay mang logo Gonavo.
+
+- Logo Gonavo thay hình mặc định của Inno Setup ở góc trên các trang cài đặt và ở trang kết thúc. Ảnh có nhiều cỡ nên vẫn nét khi Windows phóng to giao diện.
+
+### English
+
+Setup now carries the Gonavo logo.
+
+- The Gonavo logo replaces the default Inno Setup artwork in the corner of each Setup page and on the final page. The images come in several sizes, so they stay sharp when Windows scales the display.
+
+### 简体中文
+
+安装程序现在使用 Gonavo 标志。
+
+- Gonavo 标志取代了 Inno Setup 的默认图片，显示在安装程序各页面的角落和最后一页上。图片提供多种尺寸，因此在 Windows 缩放显示时依然清晰。
+
+### 日本語
+
+セットアップに Gonavo のロゴが表示されるようになりました。
+
+- セットアップの各ページの隅と最後のページで、Inno Setup の既定の画像に代わって Gonavo のロゴが表示されます。画像は複数のサイズを用意しているため、Windows で表示が拡大されてもくっきり表示されます。
+
+### Русский
+
+Установщик теперь показывает логотип Gonavo.
+
+- Логотип Gonavo заменил стандартные изображения Inno Setup в углу каждой страницы установщика и на последней странице. Изображения есть в нескольких размерах, поэтому остаются чёткими при масштабировании экрана в Windows.
+
+### 한국어
+
+이제 설치 프로그램에 Gonavo 로고가 표시됩니다.
+
+- 설치 프로그램 각 페이지의 모서리와 마지막 페이지에서 Inno Setup 기본 이미지 대신 Gonavo 로고가 표시됩니다. 이미지가 여러 크기로 제공되므로 Windows에서 화면 배율을 높여도 선명합니다.
+
+### Español
+
+El instalador ahora muestra el logotipo de Gonavo.
+
+- El logotipo de Gonavo sustituye las imágenes predeterminadas de Inno Setup en la esquina de cada página del instalador y en la página final. Las imágenes vienen en varios tamaños, así que se ven nítidas cuando Windows escala la pantalla.
+
+### Français
+
+Le programme d’installation affiche désormais le logo de Gonavo.
+
+- Le logo de Gonavo remplace les images par défaut d’Inno Setup dans le coin de chaque page du programme d’installation et sur la dernière page. Les images existent en plusieurs tailles et restent nettes lorsque Windows met l’affichage à l’échelle.
+
+### Deutsch
+
+Das Setup zeigt jetzt das Gonavo-Logo.
+
+- Das Gonavo-Logo ersetzt die Standardbilder von Inno Setup in der Ecke jeder Setup-Seite und auf der letzten Seite. Die Bilder liegen in mehreren Größen vor und bleiben scharf, wenn Windows die Anzeige skaliert.
+
 ## v0.2.25
 
 ### Tiếng Việt
