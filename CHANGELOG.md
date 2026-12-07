@@ -2,6 +2,80 @@
 
 Each version starts with a short summary, followed by a list of changes, written in every interface language: Vietnamese, English, Simplified Chinese, Japanese, Russian, Korean, Spanish, French and German. Gonavo shows the section that matches its interface language in Settings > Updates, and the release workflow publishes the same section on GitHub Releases.
 
+## v0.2.25
+
+### Tiếng Việt
+
+Trình cài đặt nay giải thích Gonavo dùng internet vào những việc gì và cho phép tắt gợi ý tìm kiếm trên web cùng tự động kiểm tra cập nhật ngay khi cài. Hai lệnh mới làm được việc tương tự từ cửa sổ dòng lệnh.
+
+- Trang Privacy mới trong trình cài đặt cho biết Gonavo không có tài khoản, không thu thập dữ liệu sử dụng và không gửi báo cáo lỗi, chỉ kết nối internet cho hai tính năng: gợi ý tìm kiếm trên web gửi chữ của truy vấn thường tới Google (không bao giờ gửi phép tính, đường dẫn hay truy vấn bắt đầu bằng từ khóa trang như `yt`), còn tự động kiểm tra cập nhật hỏi GitHub về bản mới nhất mỗi ngày một lần. Đánh dấu ô trên trang để tắt tính năng tương ứng cho tài khoản Windows đang đăng nhập. Ô để trống giữ nguyên cài đặt hiện có, nên nâng cấp không ghi đè lựa chọn trước đó.
+- Lệnh `gonavo enable` và `gonavo disable`, kèm `web-suggestions` hoặc `update-check`, bật hoặc tắt hai tính năng này từ cửa sổ dòng lệnh hay tập lệnh, và Gonavo đang chạy áp dụng ngay. Hai công tắc vẫn nằm trong Cài đặt Gonavo, ở mục Gợi ý tìm kiếm trên web và Tự động kiểm tra cập nhật.
+- Khi cài ở chế độ im lặng hoặc cập nhật từ trong ứng dụng, trang Privacy không hiện và cài đặt được giữ nguyên. Tập lệnh cài bằng PowerShell in thêm một dòng về quyền riêng tư kèm lệnh tắt cả hai tính năng.
+
+### English
+
+Setup now explains how Gonavo uses the internet and can turn off web search suggestions and automatic update checks during installation. Two new commands make the same change from a terminal.
+
+- A new Privacy page in Setup states that Gonavo has no accounts, telemetry or crash reporting, and goes online for only two features: web search suggestions send the text of plain searches to Google (never calculations, paths or searches that start with a site keyword such as `yt`), and automatic update checks ask GitHub for the latest release once a day. Tick a box on the page to turn that feature off for the signed-in Windows account. A clear box keeps the current setting, so upgrading never overwrites an earlier choice.
+- `gonavo enable` and `gonavo disable`, followed by `web-suggestions` or `update-check`, turn these features on or off from a terminal or script, and a running Gonavo applies the change right away. Both switches are still in Gonavo Settings as Web search suggestions and Check for updates automatically.
+- Silent installs and in-app updates skip the Privacy page and keep existing settings. The PowerShell install script prints a short privacy note with the command that turns both features off.
+
+### 简体中文
+
+安装程序现在会说明 Gonavo 如何使用网络，并可在安装时关闭网页搜索建议和自动检查更新。两个新命令也能在终端中完成同样的更改。
+
+- 安装程序新增“Privacy”页面，说明 Gonavo 没有账户、遥测和崩溃报告，只有两个功能会联网：网页搜索建议会把普通搜索的文字发送给 Google（从不发送计算、路径或以 `yt` 等网站关键字开头的搜索），自动检查更新每天向 GitHub 查询一次最新版本。在该页面勾选复选框，即可为当前登录的 Windows 账户关闭对应功能。保持不勾选则沿用现有设置，因此升级不会覆盖之前的选择。
+- 在 `gonavo enable` 或 `gonavo disable` 后加上 `web-suggestions` 或 `update-check`，即可在终端或脚本中开启或关闭这些功能，正在运行的 Gonavo 会立即应用更改。这两个开关仍在 Gonavo 设置中，分别是“网页搜索建议”和“自动检查更新”。
+- 静默安装和应用内更新会跳过“Privacy”页面并保留现有设置。PowerShell 安装脚本会显示一段简短的隐私说明，以及同时关闭这两个功能的命令。
+
+### 日本語
+
+セットアップで Gonavo のインターネットの使い方を確認し、インストール時に Web 検索候補とアップデートの自動確認をオフにできるようになりました。新しい 2 つのコマンドを使うと、ターミナルからも同じ変更ができます。
+
+- セットアップに追加された「Privacy」ページでは、Gonavo にはアカウント、テレメトリ、クラッシュ レポートがなく、インターネットに接続するのは 2 つの機能だけだと説明します。Web 検索候補は通常の検索の文字列を Google に送信し（計算、パス、`yt` などのサイト キーワードで始まる検索は送信しません）、アップデートの自動確認は 1 日 1 回 GitHub に最新リリースを問い合わせます。ページでチェック ボックスをオンにすると、サインイン中の Windows アカウントでその機能がオフになります。チェックを入れなければ現在の設定がそのまま保たれるため、アップグレードで以前の選択が上書きされることはありません。
+- `gonavo enable` または `gonavo disable` のあとに `web-suggestions` か `update-check` を付けると、ターミナルやスクリプトからこれらの機能をオン・オフでき、実行中の Gonavo にはすぐに反映されます。2 つのスイッチは引き続き Gonavo 設定の「Web 検索候補」と「アップデートを自動的に確認」にあります。
+- サイレント インストールとアプリ内アップデートでは「Privacy」ページは表示されず、既存の設定がそのまま保たれます。PowerShell のインストール スクリプトは、プライバシーに関する短い説明と、両方の機能をオフにするコマンドを表示します。
+
+### Русский
+
+Установщик теперь объясняет, как Gonavo использует интернет, и позволяет отключить подсказки веб-поиска и автоматическую проверку обновлений прямо при установке. Две новые команды делают то же самое из терминала.
+
+- Новая страница «Privacy» в установщике сообщает, что у Gonavo нет учётных записей, телеметрии и отчётов о сбоях, а в интернет он выходит только ради двух функций: подсказки веб-поиска отправляют в Google текст обычных запросов (вычисления, пути и запросы, начинающиеся с ключевого слова сайта вроде `yt`, не отправляются никогда), а автоматическая проверка обновлений раз в день запрашивает у GitHub последний выпуск. Отметьте флажок на странице, чтобы отключить соответствующую функцию для текущей учётной записи Windows. Пустой флажок сохраняет текущую настройку, поэтому обновление не перезапишет прежний выбор.
+- Команды `gonavo enable` и `gonavo disable` с аргументом `web-suggestions` или `update-check` включают и отключают эти функции из терминала или скрипта, а запущенный Gonavo сразу применяет изменение. Оба переключателя по-прежнему есть в Настройках Gonavo: «Подсказки веб-поиска» и «Проверять обновления автоматически».
+- При тихой установке и обновлении из приложения страница «Privacy» не показывается, а настройки сохраняются. Сценарий установки для PowerShell выводит короткую заметку о конфиденциальности и команду, которая отключает обе функции.
+
+### 한국어
+
+이제 설치 프로그램에서 Gonavo가 인터넷을 사용하는 방식을 설명하고, 설치하는 동안 웹 검색 추천과 자동 업데이트 확인을 끌 수 있습니다. 새 명령 두 개로 터미널에서도 같은 설정을 바꿀 수 있습니다.
+
+- 설치 프로그램에 새로 추가된 Privacy 페이지는 Gonavo에 계정, 원격 분석, 충돌 보고가 없고 두 기능에서만 인터넷에 연결한다고 설명합니다. 웹 검색 추천은 일반 검색어를 Google에 보내며(계산식, 경로, `yt` 같은 사이트 키워드로 시작하는 검색은 보내지 않음), 자동 업데이트 확인은 하루에 한 번 GitHub에서 최신 릴리스를 확인합니다. 페이지에서 확인란을 선택하면 로그인한 Windows 계정에서 해당 기능이 꺼집니다. 확인란을 비워 두면 현재 설정이 유지되므로 업그레이드해도 이전 선택을 덮어쓰지 않습니다.
+- `gonavo enable` 또는 `gonavo disable` 뒤에 `web-suggestions`나 `update-check`를 붙이면 터미널이나 스크립트에서 이 기능을 켜고 끌 수 있으며, 실행 중인 Gonavo에 바로 적용됩니다. 두 스위치는 계속 Gonavo 설정의 웹 검색 추천과 자동으로 업데이트 확인에 있습니다.
+- 무인 설치와 앱 내 업데이트에서는 Privacy 페이지가 나타나지 않고 기존 설정이 그대로 유지됩니다. PowerShell 설치 스크립트는 개인 정보 보호에 관한 짧은 안내와 두 기능을 모두 끄는 명령을 출력합니다.
+
+### Español
+
+El instalador ahora explica cómo usa Gonavo internet y permite desactivar las sugerencias de búsqueda web y la búsqueda automática de actualizaciones durante la instalación. Dos comandos nuevos hacen el mismo cambio desde una terminal.
+
+- La nueva página Privacy del instalador explica que Gonavo no tiene cuentas, telemetría ni informes de errores, y que solo se conecta a internet para dos funciones: las sugerencias de búsqueda web envían a Google el texto de las búsquedas normales (nunca cálculos, rutas ni búsquedas que empiezan con una palabra clave de sitio como `yt`), y la búsqueda automática de actualizaciones consulta a GitHub la última versión una vez al día. Al marcar una casilla de la página, esa función se desactiva para la cuenta de Windows con la sesión iniciada. Una casilla sin marcar conserva el ajuste actual, así que actualizar nunca sobrescribe una elección anterior.
+- `gonavo enable` y `gonavo disable`, seguidos de `web-suggestions` o `update-check`, activan o desactivan estas funciones desde una terminal o un script, y Gonavo aplica el cambio al instante si está en ejecución. Ambos interruptores siguen en Configuración de Gonavo como Sugerencias de búsqueda web y Buscar actualizaciones automáticamente.
+- Las instalaciones silenciosas y las actualizaciones desde la aplicación omiten la página Privacy y conservan la configuración existente. El script de instalación de PowerShell muestra una breve nota de privacidad con el comando que desactiva ambas funciones.
+
+### Français
+
+Le programme d’installation explique désormais comment Gonavo utilise Internet et permet de désactiver les suggestions de recherche web et la recherche automatique des mises à jour dès l’installation. Deux nouvelles commandes font la même chose depuis un terminal.
+
+- La nouvelle page Privacy du programme d’installation indique que Gonavo n’a ni compte, ni télémétrie, ni rapport de plantage, et qu’il ne se connecte à Internet que pour deux fonctions : les suggestions de recherche web envoient à Google le texte des recherches ordinaires (jamais les calculs, les chemins ni les recherches qui commencent par un mot-clé de site comme `yt`), et la recherche automatique des mises à jour demande à GitHub la dernière version une fois par jour. Cocher une case de la page désactive la fonction correspondante pour le compte Windows connecté. Une case non cochée conserve le réglage actuel, si bien qu’une mise à niveau n’écrase jamais un choix précédent.
+- `gonavo enable` et `gonavo disable`, suivis de `web-suggestions` ou `update-check`, activent ou désactivent ces fonctions depuis un terminal ou un script, et Gonavo applique aussitôt le changement s’il est en cours d’exécution. Les deux interrupteurs restent dans les Paramètres Gonavo : « Suggestions de recherche web » et « Rechercher les mises à jour automatiquement ».
+- Les installations silencieuses et les mises à jour depuis l’application n’affichent pas la page Privacy et conservent les réglages existants. Le script d’installation PowerShell affiche une courte note sur la confidentialité avec la commande qui désactive les deux fonctions.
+
+### Deutsch
+
+Das Setup erklärt jetzt, wie Gonavo das Internet nutzt, und kann Websuchvorschläge und die automatische Suche nach Updates schon bei der Installation ausschalten. Zwei neue Befehle erledigen dasselbe im Terminal.
+
+- Die neue Seite „Privacy“ im Setup erklärt, dass Gonavo keine Konten, keine Telemetrie und keine Absturzberichte hat und nur für zwei Funktionen ins Internet geht: Websuchvorschläge senden den Text normaler Suchen an Google (nie Berechnungen, Pfade oder Suchen, die mit einem Website-Kürzel wie `yt` beginnen), und die automatische Suche nach Updates fragt einmal am Tag bei GitHub nach der neuesten Version. Ein Häkchen auf der Seite schaltet die jeweilige Funktion für das angemeldete Windows-Konto aus. Ein leeres Kästchen behält die aktuelle Einstellung bei, sodass ein Upgrade eine frühere Wahl nie überschreibt.
+- `gonavo enable` und `gonavo disable` mit `web-suggestions` oder `update-check` schalten diese Funktionen im Terminal oder in Skripten ein oder aus, und ein laufendes Gonavo übernimmt die Änderung sofort. Beide Schalter bleiben in den Gonavo Einstellungen als „Websuchvorschläge“ und „Automatisch nach Updates suchen“.
+- Stille Installationen und Updates aus der App überspringen die Seite „Privacy“ und behalten die vorhandenen Einstellungen. Das PowerShell-Installationsskript zeigt einen kurzen Datenschutzhinweis mit dem Befehl, der beide Funktionen ausschaltet.
+
 ## v0.2.24
 
 ### Tiếng Việt
