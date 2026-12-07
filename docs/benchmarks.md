@@ -23,7 +23,7 @@ Measured on 2026-12-04 and published with v0.2.10; not repeated since. Both tool
 
 ## 2. Search engine scaling and stress
 
-In-process `Catalog` and `SearchIndex` benchmarks from [`tests/extreme_bench.rs`](../tests/extreme_bench.rs), on synthetic corpora that include realistic system and build noise folders (`WinSxS`, `node_modules`, `.cargo`, `target/.fingerprint`). They exclude IPC and permission checks. Percentiles use the nearest-rank method `sorted[floor(p * n)]`. Each figure is the median of three release runs.
+In-process `Catalog` and `SearchIndex` benchmarks from [`tests/extreme_bench.rs`](../tests/extreme_bench.rs), on synthetic corpora that include realistic system and build noise folders (`WinSxS`, `node_modules`, `.cargo`, `target/.fingerprint`). They exclude IPC and permission checks. Percentiles use the nearest-rank method `sorted[floor(p * n)]`. Each figure is the median of three release runs. These figures predate v0.2.27, whose name filter adds about 2 bytes of memory per item (a 1,024-bit map of byte pairs for every block of 64 names) and makes ranking faster; see section 3.
 
 ![Memory scaling and query latency on one million items](../assets/bench-scale.svg)
 
@@ -38,6 +38,23 @@ In-process `Catalog` and `SearchIndex` benchmarks from [`tests/extreme_bench.rs`
 | Leak check under churn | 50 cycles of 3,000 USN operations (150,000 changes) | 44 ms in total; baseline `(50004, 12)` preserved exactly, no leaked slots |
 
 ## 3. Installed service on live drives
+
+### v0.2.27
+
+Measured on 2026-12-07 on the same machine against the installed `Gonavo` Windows service indexing `C:` and `D:` live, with the client and patterns of the v0.2.18 test below: a persistent named pipe client (no process start), the per-user NTFS permission check included, 24 query patterns shuffled in each round, and nearest-rank percentiles `sorted[ceil(p * n) - 1]`. v0.2.26 was measured the same day, just before the in-app update to v0.2.27. Each pattern returned the same number of results in both versions.
+
+| Test | Sample | v0.2.26 | v0.2.27 |
+|---|---|---|---|
+| Service query latency, median | `n = 1,440` (3 runs of 20 rounds of 24 patterns), all succeeded | 9.6 ms | 3.2 ms |
+| Service query latency, 95th percentile | Same queries | 30.1 ms | 10.3 ms |
+| One letter (`a`, `e`, `s`, `m`), median | `n = 240` | 8.1 ms | 3.4 ms |
+| Short words (`co`, `src`, `lib`, `doc`), median | `n = 240` | 12.1 ms | 3.5 ms |
+| Whole names (`cargo.toml`, `readme`, `config`, `main`, `notepad`, `explorer.exe`), median | `n = 360` | 9.1 ms | 2.6 ms |
+| Extension filters (`*.pdf`, `*.rs`, `report *.docx`, `.png icon`), median | `n = 240` | 10.0 ms | 2.9 ms |
+| Vietnamese (`báo cáo`, `tài liệu`, `hình ảnh`), median | `n = 180` | 5.6 ms | 1.4 ms |
+| Fuzzy fallback (`crgotml`, `gnvsrvc`, `zzqxv`), median | `n = 180` | 27.0 ms | 9.8 ms |
+
+v0.2.27 closes the directory handles used by the permission check after it sends the answer, so a client that connects again at once waits for that cleanup. In these back-to-back runs, the median time to open the pipe was about 0.14 ms after every pattern in v0.2.26, and between 0.16 ms (after Vietnamese patterns) and 0.49 ms (after short words) in v0.2.27; the latencies above include it. With pauses of 30 to 600 ms between queries, as between keystrokes, the median connection time in v0.2.27 was 0.12 to 0.18 ms (two patterns, `n = 10` for each pause and pattern). Service memory was not measured for this release.
 
 ### v0.2.18
 
