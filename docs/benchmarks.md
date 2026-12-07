@@ -23,7 +23,7 @@ Measured on 2026-12-04 and published with v0.2.10; not repeated since. Both tool
 
 ## 2. Search engine scaling and stress
 
-In-process `Catalog` and `SearchIndex` benchmarks from [`tests/extreme_bench.rs`](../tests/extreme_bench.rs), on synthetic corpora that include realistic system and build noise folders (`WinSxS`, `node_modules`, `.cargo`, `target/.fingerprint`). They exclude IPC and permission checks. Percentiles use the nearest-rank method `sorted[floor(p * n)]`. Each figure is the median of three release runs. These figures predate v0.2.27, whose name filter adds about 2 bytes of memory per item (a 1,024-bit map of byte pairs for every block of 64 names) and makes ranking faster; see section 3.
+In-process `Catalog` and `SearchIndex` benchmarks from [`tests/extreme_bench.rs`](../tests/extreme_bench.rs), on synthetic corpora that include realistic system and build noise folders (`WinSxS`, `node_modules`, `.cargo`, `target/.fingerprint`). They exclude IPC and permission checks. Percentiles use the nearest-rank method `sorted[floor(p * n)]`. Each figure is the median of three release runs. These figures predate v0.2.27. Its name filter keeps a 1,024-bit map of byte pairs for every block of 64 names, which is 2 bytes per item by design. Rerun three times on each version in alternation on 2026-12-07, the memory-scaling benchmark gave least-squares fits of 49.1 bytes per item for v0.2.26 and 52.4 for v0.2.27; at one million items the three v0.2.27 runs differed by up to 2.8 bytes per item.
 
 ![Memory scaling and query latency on one million items](../assets/bench-scale.svg)
 
@@ -54,7 +54,7 @@ Measured on 2026-12-07 on the same machine against the installed `Gonavo` Window
 | Vietnamese (`báo cáo`, `tài liệu`, `hình ảnh`), median | `n = 180` | 5.6 ms | 1.4 ms |
 | Fuzzy fallback (`crgotml`, `gnvsrvc`, `zzqxv`), median | `n = 180` | 27.0 ms | 9.8 ms |
 
-v0.2.27 closes the directory handles used by the permission check after it sends the answer, so a client that connects again at once waits for that cleanup. In these back-to-back runs, the median time to open the pipe was about 0.14 ms after every pattern in v0.2.26, and between 0.16 ms (after Vietnamese patterns) and 0.49 ms (after short words) in v0.2.27; the latencies above include it. With pauses of 30 to 600 ms between queries, as between keystrokes, the median connection time in v0.2.27 was 0.12 to 0.18 ms (two patterns, `n = 10` for each pause and pattern). Service memory was not measured for this release.
+v0.2.27 closes the directory handles used by the permission check after it sends the answer, so a client that connects again at once waits for that cleanup. In these back-to-back runs, the median time to open the pipe was about 0.14 ms after every pattern in v0.2.26, and between 0.16 ms (after Vietnamese patterns) and 0.49 ms (after short words) in v0.2.27; the latencies above include it. With pauses of 30 to 600 ms between queries, as between keystrokes, the median connection time in v0.2.27 was 0.12 to 0.18 ms (two patterns, `n = 10` for each pause and pattern). Read ten times at one-second intervals while the service was idle after these runs, its working set was 88.2 MiB and its private memory 110.2 MiB in every sample. The number of indexed items was not recorded, so these figures are not comparable with the v0.2.18 row below, which was read right after the index build.
 
 ### v0.2.18
 
