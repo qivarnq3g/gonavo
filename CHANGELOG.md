@@ -2,6 +2,80 @@
 
 Each version starts with a short summary, followed by a list of changes, written in every interface language: Vietnamese, English, Simplified Chinese, Japanese, Russian, Korean, Spanish, French and German. Gonavo shows the section that matches its interface language in Settings > Updates, and the release workflow publishes the same section on GitHub Releases.
 
+## v0.2.35
+
+### Tiếng Việt
+
+Tối ưu sâu thuật toán cập nhật chỉ mục tăng dần, tìm mờ, tính dung lượng thư mục và duyệt nội dung `in:`.
+
+- Chuyển `SearchIndex::update` sang cập nhật tăng dần O(Δ) theo từng mục vừa đổi (kèm tự nén bộ đệm tên) thay vì gập và sắp xếp lại toàn bộ vùng thay đổi trên mỗi thay đổi tệp, giữ độ trễ ổn định dưới 1 micro giây ngay cả sau nhiều giờ chạy nền.
+- Tăng tốc tìm mờ (`fuzzy_ids`) và quét xếp hạng nhờ tìm trước ký tự hiếm nhất bằng SIMD, trì hoãn tra vị trí dòng (`locate`) đến khi khớp chuỗi con, và cắt tỉa sớm theo cận trên điểm số trước khi chạy quy hoạch động, giảm khoảng 2,5 đến 3 lần độ trễ p95/p99 trên 1 triệu mục.
+- Nén thư mục hoạt động theo phạm vi, gom cache `(id, bytes)` và tự động chạy đa luồng cho `folder_sizes` trên phạm vi nhỏ; đặt trước dung lượng bộ nhớ khi quét MFT khởi động, giữ cache tay cầm thư mục trong kiểm tra quyền hiển thị và dùng `file_type()` không gọi thêm syscall khi duyệt tệp `in:`.
+
+### English
+
+Deeper algorithmic optimizations for incremental index updates, fuzzy search, folder-size aggregation and `in:` content traversal.
+
+- Replaced full delta refold-and-sort in `SearchIndex::update` with O(Δ) incremental slot updates and automatic buffer compaction, cutting single-file update time to under 1 microsecond even after thousands of accumulated live changes.
+- Accelerated fuzzy search (`fuzzy_ids`) and ranked scanning by anchoring SIMD `memchr` on the rarest query byte, deferring `locate` until subsequence matching succeeds, and pruning candidates with an exact score upper bound before DP scoring, cutting 1M-item p95/p99 latency by roughly 2.5x to 3x.
+- Added scope-compacted active directories, cache-line-packed `(id, bytes)` accumulation, and scoped parallel execution in `folder_sizes`; pre-reserved MFT catalog capacity at startup, cached leaf directory handles during visibility checks, and switched `in:` directory walks to zero-stat `file_type()`.
+
+### 简体中文
+
+深度优化增量索引更新、模糊搜索、文件夹大小统计与 `in:` 内容遍历算法。
+
+- 将 `SearchIndex::update` 改为按变更条目的 O(Δ) 增量更新并自动压缩缓冲区，不再在每次文件变动时重排全部增量区，即使长时间运行累积上万条变更，单次更新仍低于 1 微秒。
+- 模糊搜索改用最稀有字节优先的 SIMD 扫描、延迟行号定位以及动态规划前的分数上界剪枝，使百万级索引的 p95/p99 尾延迟降低约 2.5 至 3 倍。
+- 在 `folder_sizes` 中压缩作用域内活跃目录、紧凑排布 `(id, bytes)` 并对局部范围启用多线程；启动扫描 MFT 时预分配容量，缓存权限检查中的目录句柄，并将 `in:` 遍历改为零额外系统调用的 `file_type()`。
+
+### 日本語
+
+差分インデックス更新、ファジー検索、フォルダー容量集計、および `in:` 内容走査のアルゴリズムをさらに最適化しました。
+
+- `SearchIndex::update` を全差分再ソート方式から変更分のみの O(Δ) 差分更新と自動圧縮へ変更し、長時間稼働で変更が蓄積しても 1 件あたりの更新を 1 マイクロ秒未満に抑えました。
+- ファジー検索で最も出現頻度の低いバイトを起点とする SIMD 検索、行番号解決の遅延実行、および DP 計算前のスコア上限枝刈りを導入し、100 万件規模の p95/p99 レイテンシを約 2.5〜3 倍短縮しました。
+- `folder_sizes` のスコープ圧縮・キャッシュ最適化・小規模並列化、MFT 起動スキャン時の容量事前確保、可視性チェックでのディレクトリハンドル再利用、`in:` 走査の `file_type()` 化を実施しました。
+
+### Русский
+
+Углублена алгоритмическая оптимизация инкрементального обновления индекса, нечёткого поиска, подсчёта размеров папок и обхода `in:`.
+
+- `SearchIndex::update` переведён с полной пересортировки дельты на инкрементальное обновление O(Δ) с автосжатием буфера: обновление одного файла занимает меньше 1 микросекунды даже при тысячах накопленных изменений.
+- Нечёткий поиск ускорен за счёт SIMD-поиска по самому редкому байту, отложенного `locate` и отсечения по верхней границе оценки до DP, что сократило задержки p95/p99 на 1 млн записей в 2,5-3 раза.
+- Добавлены сжатие активных папок по области, плотная упаковка `(id, bytes)` и параллельный расчёт `folder_sizes` для небольших поддеревьев, предвыделение памяти при чтении MFT, кэширование дескрипторов папок при проверке доступа и `file_type()` в обходе `in:`.
+
+### 한국어
+
+증분 인덱스 갱신, 퍼지 검색, 폴더 용량 집계 및 `in:` 내용 탐색 알고리즘을 한층 더 최적화했습니다.
+
+- `SearchIndex::update`를 전체 델타 재정렬에서 변경 항목만 처리하는 O(Δ) 증분 갱신과 자동 압축 방식으로 바꿔 수만 건의 변경이 쌓인 상태에서도 단일 파일 갱신이 1마이크로초 미만으로 유지됩니다.
+- 퍼지 검색에 가장 희귀한 바이트 기준 SIMD 탐색, 지연 `locate`, DP 계산 전 점수 상한 가지치기를 적용해 100만 항목 기준 p95/p99 지연을 약 2.5~3배 단축했습니다.
+- `folder_sizes`의 범위 압축·캐시 최적화·소규모 병렬화, MFT 초기 스캔 시 메모리 사전 예약, 접근 권한 확인 시 폴더 핸들 캐싱, `in:` 탐색의 `file_type()` 전환을 적용했습니다.
+
+### Español
+
+Optimizaciones algorítmicas más profundas para actualizaciones incrementales del índice, búsqueda difusa, cálculo de carpetas y recorrido de `in:`.
+
+- `SearchIndex::update` ahora aplica actualizaciones incrementales O(Δ) con compactación automática en lugar de reordenar todo el delta en cada cambio, manteniendo cada actualización por debajo de 1 microsegundo tras miles de eventos acumulados.
+- Se aceleró la búsqueda difusa con SIMD centrado en el byte menos frecuente, `locate` diferido y poda por cota superior antes del cálculo DP, reduciendo la latencia p95/p99 en 1 millón de elementos entre 2,5 y 3 veces.
+- Se añadieron compactación de carpetas activas por ámbito, empaquetado `(id, bytes)` y paralelismo acotado en `folder_sizes`, reserva previa al escanear la MFT, caché de identificadores de carpetas al verificar permisos y `file_type()` sin llamadas extra en `in:`.
+
+### Français
+
+Optimisations algorithmiques approfondies des mises à jour incrémentales de l'index, de la recherche floue, du calcul de taille des dossiers et du parcours `in:`.
+
+- `SearchIndex::update` passe à une mise à jour incrémentale O(Δ) avec compactage automatique au lieu de trier tout le delta à chaque modification, maintenant chaque mise à jour sous la microseconde même après des milliers de changements.
+- La recherche floue a été accélérée grâce à un filtrage SIMD sur l'octet le plus rare, un `locate` différé et un élagage par borne supérieure avant le calcul DP, divisant par 2,5 à 3 la latence p95/p99 sur 1 million d'entrées.
+- Compactage des dossiers actifs par portée, regroupement cache `(id, bytes)` et parallélisme ciblé dans `folder_sizes`, pré-allocation au scan MFT, mise en cache des descripteurs de dossiers lors du contrôle d'accès et `file_type()` sans appel système superflu dans `in:`.
+
+### Deutsch
+
+Tiefere algorithmische Optimierungen für inkrementelle Index-Updates, unscharfe Suche, Ordnergrößen und `in:`-Inhaltsscans.
+
+- `SearchIndex::update` nutzt nun inkrementelle O(Δ)-Updates mit automatischer Pufferkompaktierung statt das gesamte Delta bei jeder Dateiänderung neu zu sortieren, sodass einzelne Updates auch nach tausenden Änderungen unter 1 Mikrosekunde bleiben.
+- Die unscharfe Suche wurde durch SIMD-Suche nach dem seltensten Byte, verzögertes `locate` und eine obere Bewertungsschranke vor der DP-Berechnung beschleunigt, was p95/p99-Latenzen bei 1 Million Einträgen etwa um das 2,5- bis 3-Fache senkt.
+- Aktive Ordnerkompaktierung nach Bereich, cachefreundliches `(id, bytes)`-Layout und gezielte Parallelisierung in `folder_sizes`, Vorabreservierung beim MFT-Scan, Caching von Ordner-Handles bei Sichtbarkeitsprüfungen sowie `file_type()` ohne zusätzliche Systemaufrufe in `in:`.
+
 ## v0.2.34
 
 ### Tiếng Việt

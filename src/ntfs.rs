@@ -531,6 +531,10 @@ impl Volume {
 
     fn build_mft(&self, journal: Journal) -> io::Result<Catalog> {
         let mut catalog = Catalog::new(journal.id, journal.next);
+        if let Ok(data) = self.volume_data() {
+            let estimated = (data.mft_valid_length / data.bytes_per_record as u64) as usize;
+            catalog.reserve_build(estimated);
+        }
         let mut extensions: Vec<(u64, u64, Vec<u16>)> = Vec::new();
         let mut ext_sizes: Vec<(u64, u64)> = Vec::new();
 

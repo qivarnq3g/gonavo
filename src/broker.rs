@@ -201,9 +201,12 @@ pub fn fixed_drives() -> u32 {
     (0..26u8)
         .filter(|index| mask & (1 << index) != 0)
         .filter(|index| {
-            let root: Vec<u16> = format!("{}:\\\0", (b'A' + index) as char)
-                .encode_utf16()
-                .collect();
+            let root = [
+                u16::from(b'A' + index),
+                u16::from(b':'),
+                u16::from(b'\\'),
+                0,
+            ];
             (unsafe { GetDriveTypeW(root.as_ptr()) }) == DRIVE_FIXED
         })
         .fold(0, |mask, index| mask | (1 << index))
@@ -389,7 +392,8 @@ pub fn serve(log: bool) -> io::Result<()> {
                         drive_query_filter(drive.letter, index, catalog, &parsed, under);
                     let mut folder_sizes = query_needs_folder_sizes
                         .then(|| catalog.folder_sizes(under, &drive_filter.exclude));
-                    let initial_budget = v2_candidate_budget(parsed.limit, drive_filter.sort);
+                    let initial_budget =
+                        v2_candidate_budget(parsed.limit, drive_filter.sort, under.is_some());
                     let slots = index.query_filtered(
                         catalog,
                         parsed.query,
@@ -815,6 +819,8 @@ fn visible_response_limit(
     response: &mut Vec<u8>,
 ) {
     let mut returned = 0;
+    let prefix_utf16: Vec<u16> = prefix.encode_utf16().collect();
+    let mut path: Vec<u16> = Vec::with_capacity(260);
     for &slot in slots {
         if Instant::now() >= deadline {
             break;
@@ -830,7 +836,8 @@ fn visible_response_limit(
         if !visible {
             continue;
         }
-        let mut path: Vec<u16> = prefix.encode_utf16().collect();
+        path.clear();
+        path.extend_from_slice(&prefix_utf16);
         for (position, component) in components.iter().enumerate() {
             if position > 0 {
                 path.push(u16::from(b'\\'));
@@ -841,7 +848,7 @@ fn visible_response_limit(
             break;
         }
         response.extend_from_slice(&(path.len() as u32).to_le_bytes());
-        for unit in path {
+        for &unit in &path {
             response.extend_from_slice(&unit.to_le_bytes());
         }
         returned += 1;
@@ -867,6 +874,8 @@ fn visible_v2_response(
 ) -> usize {
     let mut returned = 0;
     let has_mft_meta = catalog.has_mft_meta();
+    let prefix_utf16: Vec<u16> = prefix.encode_utf16().collect();
+    let mut path: Vec<u16> = Vec::with_capacity(260);
     for &slot in slots {
         if Instant::now() >= deadline {
             break;
@@ -885,7 +894,8 @@ fn visible_v2_response(
         if !visible {
             continue;
         }
-        let mut path: Vec<u16> = prefix.encode_utf16().collect();
+        path.clear();
+        path.extend_from_slice(&prefix_utf16);
         for (position, component) in components.iter().enumerate() {
             if position > 0 {
                 path.push(u16::from(b'\\'));
@@ -910,7 +920,7 @@ fn visible_v2_response(
         response.extend_from_slice(&modified.to_le_bytes());
         response.extend_from_slice(&size.to_le_bytes());
         response.extend_from_slice(&(path.len() as u32).to_le_bytes());
-        for unit in path {
+        for &unit in &path {
             response.extend_from_slice(&unit.to_le_bytes());
         }
         returned += 1;
@@ -1020,9 +1030,13 @@ fn candidate_budget(limit: usize) -> usize {
         .min(4096)
 }
 
-fn v2_candidate_budget(limit: usize, sort: SortBy) -> usize {
+fn v2_candidate_budget(limit: usize, sort: SortBy, scoped: bool) -> usize {
     if sort != SortBy::Name {
-        limit.saturating_mul(2).saturating_add(64).min(4096)
+        if scoped {
+            limit.saturating_add(16).min(4096)
+        } else {
+            limit.saturating_mul(2).saturating_add(64).min(4096)
+        }
     } else {
         candidate_budget(limit)
     }

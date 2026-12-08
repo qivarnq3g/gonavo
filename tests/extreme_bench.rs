@@ -833,3 +833,58 @@ fn bench_1m_files_100k_dirs_realistic_tree() {
         nm_us
     );
 }
+
+#[test]
+#[ignore]
+fn bench_steady_state_incremental_updates_and_fuzzy_1m() {
+    let mut catalog = build_synthetic_catalog(1_000_000);
+    let mut index = catalog.search_index();
+
+    for i in 0..15_000u64 {
+        catalog.apply(make_record(
+            3_000_000 + i,
+            24,
+            false,
+            &format!("uptime_file_{i}.log"),
+            FILE_CREATE,
+        ));
+    }
+    index.update(&mut catalog);
+
+    let inc_start = Instant::now();
+    for i in 0..500u64 {
+        catalog.apply(make_record(
+            3_100_000 + i,
+            24,
+            false,
+            &format!("single_tick_{i}.txt"),
+            FILE_CREATE,
+        ));
+        index.update(&mut catalog);
+    }
+    let inc_us = inc_start.elapsed().as_micros();
+    assert_eq!(index.ranked_ids(&catalog, "single_tick_499", 5).len(), 1);
+
+    let fuzzy_queries = ["bctk", "hbfp", "zzznomatch99999", "azqx999", "bcq4", "tlpx"];
+    let mut fuzzy_us = Vec::with_capacity(fuzzy_queries.len() * 5);
+    for _ in 0..5 {
+        for &q in &fuzzy_queries {
+            let t = Instant::now();
+            let _ = index.fuzzy_ids(&catalog, q, 80);
+            fuzzy_us.push(t.elapsed().as_micros());
+        }
+    }
+    fuzzy_us.sort_unstable();
+    eprintln!(
+        "[STEADY DELTA & FUZZY 1M] 500x1_update_at_15k_delta={}us ({:.1}us/update) | fuzzy p50={}us p95={}us max={}us",
+        inc_us,
+        inc_us as f64 / 500.0,
+        percentile(&fuzzy_us, 50),
+        percentile(&fuzzy_us, 95),
+        fuzzy_us.last().copied().unwrap_or(0)
+    );
+    assert!(
+        inc_us < 100_000,
+        "500 incremental single-file updates at 15k delta took too long: {inc_us}us"
+    );
+}

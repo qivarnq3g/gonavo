@@ -107,8 +107,9 @@ impl ContentQuery {
 }
 
 pub fn is_supported_extension(ext: &str) -> bool {
-    let lower = ext.to_ascii_lowercase();
-    SUPPORTED_EXTENSIONS.contains(&lower.as_str())
+    SUPPORTED_EXTENSIONS
+        .iter()
+        .any(|supported| supported.eq_ignore_ascii_case(ext))
 }
 
 pub fn is_ignored_path(path_lower: &str) -> bool {
@@ -202,16 +203,16 @@ fn collect_dir_scoped(
             break;
         }
         let path = entry.path();
-        let Ok(meta) = entry.metadata() else {
+        let Ok(file_type) = entry.file_type() else {
             continue;
         };
-        if meta.is_dir() {
+        if file_type.is_dir() {
             let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
             if IGNORED_SEGMENTS.contains(&name.as_str()) {
                 continue;
             }
             collect_dir_scoped(&path, depth + 1, extensions, excluded, seen, out);
-        } else if meta.is_file() && matches_extension(&path, extensions) {
+        } else if file_type.is_file() && matches_extension(&path, extensions) {
             let lower = path.to_string_lossy().to_ascii_lowercase();
             if seen.insert(lower) {
                 out.push(path);
@@ -238,16 +239,17 @@ fn collect_dir(
             break;
         }
         let path = entry.path();
-        let Ok(meta) = entry.metadata() else {
+        let Ok(file_type) = entry.file_type() else {
             continue;
         };
         let lower = path.to_string_lossy().to_ascii_lowercase();
         if is_ignored_path(&lower) {
             continue;
         }
-        if meta.is_dir() {
+        if file_type.is_dir() {
             collect_dir(&path, depth + 1, extensions, seen, out);
-        } else if meta.is_file() && matches_extension(&path, extensions) && seen.insert(lower) {
+        } else if file_type.is_file() && matches_extension(&path, extensions) && seen.insert(lower)
+        {
             out.push(path);
         }
     }
@@ -257,11 +259,10 @@ fn matches_extension(path: &Path, filter: &[String]) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
         return false;
     };
-    let lower = ext.to_ascii_lowercase();
     if !filter.is_empty() {
-        filter.iter().any(|wanted| wanted == &lower)
+        filter.iter().any(|wanted| wanted.eq_ignore_ascii_case(ext))
     } else {
-        SUPPORTED_EXTENSIONS.contains(&lower.as_str())
+        is_supported_extension(ext)
     }
 }
 

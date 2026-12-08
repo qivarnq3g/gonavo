@@ -78,8 +78,22 @@ impl Root {
             };
             parent = Some(index);
         }
+        if last.directory
+            && let Some(&known) = self.known.get(&last.id)
+        {
+            return known.is_some();
+        }
         let directory = parent.map_or(&self.root, |index| &self.directories[index]);
-        open_child(directory, last).is_some()
+        let opened = open_child(directory, last);
+        if last.directory {
+            let entry = opened.map(|file| {
+                self.directories.push(file);
+                self.directories.len() - 1
+            });
+            self.known.insert(last.id, entry);
+            return entry.is_some();
+        }
+        opened.is_some()
     }
 }
 

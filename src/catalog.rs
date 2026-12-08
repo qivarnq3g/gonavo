@@ -6,7 +6,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 #[derive(Default)]
@@ -183,6 +183,7 @@ pub struct Catalog {
     free: Vec<u32>,
     dirty: Vec<u64>,
     changed: Vec<u32>,
+    pending: Vec<u32>,
     stale_meta: Vec<u64>,
     stale_meta_count: usize,
     has_mft_meta: bool,
@@ -439,6 +440,8 @@ pub enum Scope {
 pub struct SearchIndex {
     delta_names: Vec<u8>,
     delta: Vec<(u32, u32, u32)>,
+    delta_slot: FastDepthMap,
+    delta_live_bytes: usize,
 }
 
 pub struct Component {
@@ -791,6 +794,7 @@ impl Catalog {
             free: Vec::new(),
             dirty: Vec::new(),
             changed: Vec::new(),
+            pending: Vec::new(),
             stale_meta: Vec::new(),
             stale_meta_count: 0,
             has_mft_meta: true,
@@ -810,6 +814,16 @@ impl Catalog {
 
     pub fn set_has_mft_meta(&mut self, value: bool) {
         self.has_mft_meta = value;
+    }
+
+    pub(crate) fn reserve_build(&mut self, estimated_records: usize) {
+        let slots_hint = estimated_records.min(16_000_000);
+        let live_hint = (slots_hint * 3) / 4;
+        let _ = self.entries.try_reserve(live_hint);
+        let _ = self.sizes.try_reserve(live_hint);
+        let _ = self.modified.try_reserve(live_hint);
+        let _ = self.slots.try_reserve(slots_hint);
+        let _ = self.names.try_reserve(live_hint.saturating_mul(16));
     }
 
     #[inline]
@@ -1273,7 +1287,8 @@ impl Catalog {
         found
     }
 
-    fn is_under_rec(&self, mut parent: u64, ancestor: u64, cache: &mut RecTriCache) -> bool {
+    #[inline(always)]
+    fn is_under_rec(&self, parent: u64, ancestor: u64, cache: &mut RecTriCache) -> bool {
         if parent == ancestor {
             return true;
         }
@@ -1284,10 +1299,14 @@ impl Catalog {
             return false;
         };
         match cache.get(first_num) {
-            1 => return false,
-            2 => return self.position(parent).is_some(),
-            _ => {}
+            1 => false,
+            2 => self.position(parent).is_some(),
+            _ => self.is_under_rec_slow(parent, ancestor, cache),
         }
+    }
+
+    #[inline(never)]
+    fn is_under_rec_slow(&self, mut parent: u64, ancestor: u64, cache: &mut RecTriCache) -> bool {
         let mut chain = [0u32; 64];
         let mut depth = 0usize;
         let mut found = false;
@@ -1336,9 +1355,10 @@ impl Catalog {
         found
     }
 
+    #[inline(always)]
     fn depth_under_rec(
         &self,
-        mut parent: u64,
+        parent: u64,
         ancestor: Option<u64>,
         max_depth: u32,
         cache: &mut RecDepthCache,
@@ -1371,24 +1391,28 @@ impl Catalog {
             return false;
         };
         match cache.get(first_num) {
-            255 => return false,
-            0 => {}
-            d @ 1..=253 => {
-                if u32::from(d) >= max_depth {
-                    return false;
-                }
-                return self.position(parent).is_some();
-            }
+            255 => false,
+            0 => self.depth_under_rec_slow(parent, ancestor, max_depth, cache),
+            d @ 1..=253 => u32::from(d) < max_depth && self.position(parent).is_some(),
             254 => {
-                if max_depth <= 254 {
-                    return false;
-                }
-                let Some(&exact) = cache.overflow.get(&(first_num as u32)) else {
-                    return false;
-                };
-                return exact < max_depth && self.position(parent).is_some();
+                max_depth > 254
+                    && cache
+                        .overflow
+                        .get(&(first_num as u32))
+                        .is_some_and(|&exact| exact < max_depth)
+                    && self.position(parent).is_some()
             }
         }
+    }
+
+    #[inline(never)]
+    fn depth_under_rec_slow(
+        &self,
+        mut parent: u64,
+        ancestor: Option<u64>,
+        max_depth: u32,
+        cache: &mut RecDepthCache,
+    ) -> bool {
         let mut chain = [0u32; 64];
         let mut depth = 0usize;
         let mut extra_depth = 0u32;
@@ -1470,10 +1494,11 @@ impl Catalog {
         acc.saturating_add(1) <= max_depth
     }
 
+    #[inline(always)]
     fn is_excluded_rec(
         &self,
         id: u64,
-        mut parent: u64,
+        parent: u64,
         excluded: &[u64],
         cache: &mut RecTriCache,
     ) -> bool {
@@ -1487,10 +1512,19 @@ impl Catalog {
             return false;
         };
         match cache.get(first_num) {
-            1 => return false,
-            2 => return self.position(parent).is_some(),
-            _ => {}
+            1 => false,
+            2 => self.position(parent).is_some(),
+            _ => self.is_excluded_rec_slow(parent, excluded, cache),
         }
+    }
+
+    #[inline(never)]
+    fn is_excluded_rec_slow(
+        &self,
+        mut parent: u64,
+        excluded: &[u64],
+        cache: &mut RecTriCache,
+    ) -> bool {
         let mut chain = [0u32; 64];
         let mut depth = 0usize;
         let mut found = false;
@@ -1559,45 +1593,59 @@ impl Catalog {
                 }
             }
         }
-        let num_dirs = dir_pos.len();
-        if num_dirs == 0 {
+        if dir_pos.is_empty() {
             return FolderSizes {
                 dir_pos,
                 dir_bytes: Vec::new(),
             };
         }
-        let dir_excluded = if excluded.is_empty() {
-            Vec::new()
-        } else {
-            let mut cache = RecTriCache::new(self.slots.len());
-            dir_pos
-                .iter()
-                .map(|&pos| {
-                    let entry = &self.entries[pos as usize];
-                    self.is_excluded_rec(entry.id, entry.parent, excluded, &mut cache)
-                })
-                .collect()
-        };
-        let dir_in_scope = match under {
-            None => Vec::new(),
-            Some(scope_id) => {
-                let mut cache = RecTriCache::new(self.slots.len());
-                dir_pos
-                    .iter()
-                    .map(|&pos| {
-                        let entry = &self.entries[pos as usize];
-                        entry.id == scope_id
-                            || self.is_under_rec(entry.parent, scope_id, &mut cache)
-                    })
-                    .collect()
+        if !excluded.is_empty() || under.is_some() {
+            let mut ex_cache = (!excluded.is_empty()).then(|| RecTriCache::new(self.slots.len()));
+            let mut scope_cache = under.map(|_| RecTriCache::new(self.slots.len()));
+            let mut write = 0usize;
+            for read in 0..dir_pos.len() {
+                let pos = dir_pos[read];
+                let id = dir_id[read];
+                let entry = &self.entries[pos as usize];
+                let blocked = ex_cache
+                    .as_mut()
+                    .is_some_and(|c| self.is_excluded_rec(id, entry.parent, excluded, c))
+                    || match (under, scope_cache.as_mut()) {
+                        (Some(scope_id), Some(c)) => {
+                            id != scope_id && !self.is_under_rec(entry.parent, scope_id, c)
+                        }
+                        _ => false,
+                    };
+                if blocked {
+                    if let Some(num) = record_number(id)
+                        && num < dir_by_rec.len()
+                    {
+                        dir_by_rec[num] = u32::MAX;
+                    }
+                } else {
+                    dir_pos[write] = pos;
+                    dir_id[write] = id;
+                    if let Some(num) = record_number(id)
+                        && num < dir_by_rec.len()
+                    {
+                        dir_by_rec[num] = write as u32;
+                    }
+                    write += 1;
+                }
             }
-        };
+            dir_pos.truncate(write);
+            dir_id.truncate(write);
+            if dir_pos.is_empty() {
+                return FolderSizes {
+                    dir_pos,
+                    dir_bytes: Vec::new(),
+                };
+            }
+        }
+        let num_dirs = dir_pos.len();
         let mut dir_parent = vec![u32::MAX; num_dirs];
         let mut dir_in_deg = vec![0u32; num_dirs];
         for (d, &pos) in dir_pos.iter().enumerate() {
-            if !dir_excluded.is_empty() && dir_excluded[d] {
-                continue;
-            }
             let entry = &self.entries[pos as usize];
             if is_root(entry.parent) {
                 continue;
@@ -1606,74 +1654,169 @@ impl Catalog {
             if let Some(&p_d) = dir_by_rec.get(p_num)
                 && p_d != u32::MAX
                 && dir_id[p_d as usize] == entry.parent
-                && (dir_excluded.is_empty() || !dir_excluded[p_d as usize])
             {
                 dir_parent[d] = p_d;
                 dir_in_deg[p_d as usize] += 1;
             }
         }
-        if !dir_excluded.is_empty() || !dir_in_scope.is_empty() {
-            for (d, &id) in dir_id.iter().enumerate() {
-                let blocked = (!dir_excluded.is_empty() && dir_excluded[d])
-                    || (!dir_in_scope.is_empty() && !dir_in_scope[d]);
-                if blocked
-                    && let Some(num) = record_number(id)
-                    && num < dir_by_rec.len()
-                {
-                    dir_by_rec[num] = u32::MAX;
+        let has_extra = !self.extra.is_empty();
+        let multi_rec = if has_extra {
+            let mut bits = vec![0u64; self.slots.len().div_ceil(64)];
+            for &num in self.extra.keys() {
+                let n = num as usize;
+                if (n >> 6) < bits.len() {
+                    bits[n >> 6] |= 1u64 << (n & 63);
                 }
             }
-        }
-        drop(dir_excluded);
-        drop(dir_in_scope);
-        let mut dir_bytes = vec![0u64; num_dirs];
-        let has_extra = !self.extra.is_empty();
-        let mut seen_records = if has_extra {
-            vec![0u64; self.slots.len().div_ceil(64)]
+            bits
         } else {
             Vec::new()
         };
-        let entries = &self.entries;
-        let large_sizes = &self.large_sizes;
-        for (pos, &raw_size) in self.sizes.iter().enumerate() {
-            if raw_size == 0 {
-                continue;
-            }
-            let entry = &entries[pos];
-            if entry.id == FREE || entry.directory || is_root(entry.parent) {
-                continue;
-            }
-            let p_num = (entry.parent & MFT_RECORD_MASK) as usize;
-            let Some(&p_d) = dir_by_rec.get(p_num) else {
-                continue;
+        let solo = Solo::enter();
+        let workers = if solo.0 && self.entries.len() >= 250_000 && num_dirs <= 16_384 {
+            std::thread::available_parallelism()
+                .map_or(1, |count| count.get())
+                .clamp(1, MAX_WORKERS)
+        } else {
+            1
+        };
+        let mut dir_bytes = if workers <= 1 {
+            let mut dir_acc: Vec<(u64, u64)> = dir_id.into_iter().map(|id| (id, 0u64)).collect();
+            let mut seen_multi = if has_extra {
+                vec![0u64; multi_rec.len()]
+            } else {
+                Vec::new()
             };
-            if p_d == u32::MAX || dir_id[p_d as usize] != entry.parent {
-                continue;
+            let entries = &self.entries;
+            let large_sizes = &self.large_sizes;
+            for (pos, &raw_size) in self.sizes.iter().enumerate() {
+                if raw_size == 0 {
+                    continue;
+                }
+                let entry = &entries[pos];
+                if entry.id == FREE || entry.directory || is_root(entry.parent) {
+                    continue;
+                }
+                let p_num = (entry.parent & MFT_RECORD_MASK) as usize;
+                let Some(&p_d) = dir_by_rec.get(p_num) else {
+                    continue;
+                };
+                if p_d == u32::MAX {
+                    continue;
+                }
+                let acc = &mut dir_acc[p_d as usize];
+                if acc.0 != entry.parent {
+                    continue;
+                }
+                if has_extra {
+                    let number = (entry.id & MFT_RECORD_MASK) as usize;
+                    let word = number >> 6;
+                    if word < multi_rec.len() {
+                        let mask = 1u64 << (number & 63);
+                        if multi_rec[word] & mask != 0 {
+                            if seen_multi[word] & mask != 0 {
+                                continue;
+                            }
+                            seen_multi[word] |= mask;
+                        }
+                    }
+                }
+                let size = if raw_size == LARGE_SIZE {
+                    large_sizes
+                        .get(&(pos as u32))
+                        .copied()
+                        .unwrap_or(u64::from(LARGE_SIZE))
+                } else {
+                    u64::from(raw_size)
+                };
+                acc.1 = acc.1.saturating_add(size);
             }
-            if has_extra {
-                let number = (entry.id & MFT_RECORD_MASK) as usize;
-                let word = number >> 6;
-                if word < seen_records.len() {
-                    let mask = 1u64 << (number & 63);
-                    if seen_records[word] & mask != 0 {
+            dir_acc.into_iter().map(|(_, bytes)| bytes).collect()
+        } else {
+            let seen_multi: Vec<AtomicU64> = if has_extra {
+                (0..multi_rec.len()).map(|_| AtomicU64::new(0)).collect()
+            } else {
+                Vec::new()
+            };
+            let sizes = &self.sizes;
+            let entries = &self.entries;
+            let large_sizes = &self.large_sizes;
+            let dir_by_rec_ref = &dir_by_rec;
+            let dir_id_ref = &dir_id;
+            let multi_rec_ref = &multi_rec;
+            let seen_ref = &seen_multi;
+            let total_len = sizes.len();
+            let chunk = total_len.div_ceil(workers);
+            let accumulate = |range: std::ops::Range<usize>, out: &mut [u64]| {
+                for pos in range {
+                    let raw_size = sizes[pos];
+                    if raw_size == 0 {
                         continue;
                     }
-                    seen_records[word] |= mask;
+                    let entry = &entries[pos];
+                    if entry.id == FREE || entry.directory || is_root(entry.parent) {
+                        continue;
+                    }
+                    let p_num = (entry.parent & MFT_RECORD_MASK) as usize;
+                    let Some(&p_d) = dir_by_rec_ref.get(p_num) else {
+                        continue;
+                    };
+                    if p_d == u32::MAX || dir_id_ref[p_d as usize] != entry.parent {
+                        continue;
+                    }
+                    if has_extra {
+                        let number = (entry.id & MFT_RECORD_MASK) as usize;
+                        let word = number >> 6;
+                        if word < multi_rec_ref.len() {
+                            let mask = 1u64 << (number & 63);
+                            if multi_rec_ref[word] & mask != 0
+                                && seen_ref[word].fetch_or(mask, Ordering::Relaxed) & mask != 0
+                            {
+                                continue;
+                            }
+                        }
+                    }
+                    let size = if raw_size == LARGE_SIZE {
+                        large_sizes
+                            .get(&(pos as u32))
+                            .copied()
+                            .unwrap_or(u64::from(LARGE_SIZE))
+                    } else {
+                        u64::from(raw_size)
+                    };
+                    out[p_d as usize] = out[p_d as usize].saturating_add(size);
+                }
+            };
+            let mut main_bytes = vec![0u64; num_dirs];
+            let partials: Vec<Vec<u64>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (1..workers)
+                    .filter_map(|w| {
+                        let start = w * chunk;
+                        let end = (start + chunk).min(total_len);
+                        (start < end).then(|| {
+                            scope.spawn(move || {
+                                let mut local = vec![0u64; num_dirs];
+                                accumulate(start..end, &mut local);
+                                local
+                            })
+                        })
+                    })
+                    .collect();
+                accumulate(0..chunk.min(total_len), &mut main_bytes);
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_default())
+                    .collect()
+            });
+            for partial in partials {
+                for (dst, src) in main_bytes.iter_mut().zip(partial) {
+                    *dst = dst.saturating_add(src);
                 }
             }
-            let size = if raw_size == LARGE_SIZE {
-                large_sizes
-                    .get(&(pos as u32))
-                    .copied()
-                    .unwrap_or(u64::from(LARGE_SIZE))
-            } else {
-                u64::from(raw_size)
-            };
-            dir_bytes[p_d as usize] = dir_bytes[p_d as usize].saturating_add(size);
-        }
+            main_bytes
+        };
         drop(dir_by_rec);
-        drop(dir_id);
-        drop(seen_records);
+        drop(multi_rec);
         let mut queue: Vec<u32> = Vec::with_capacity(num_dirs);
         for (d, &deg) in dir_in_deg.iter().enumerate() {
             if deg == 0 {
@@ -1806,6 +1949,9 @@ impl Catalog {
         if *word >> (position % 64) & 1 == 0 {
             *word |= 1 << (position % 64);
             self.changed.push(position as u32);
+        }
+        if self.settled {
+            self.pending.push(position as u32);
         }
     }
 
@@ -2194,6 +2340,7 @@ impl Catalog {
         self.free = Vec::new();
         self.dirty = Vec::new();
         self.changed = Vec::new();
+        self.pending = Vec::new();
         self.slots = Vec::new();
         self.extra = HashMap::new();
         self.marks = Vec::new();
@@ -2474,6 +2621,11 @@ impl Catalog {
         } else {
             self.changed.shrink_to_fit();
         }
+        if self.pending.is_empty() {
+            self.pending = Vec::new();
+        } else {
+            self.pending.shrink_to_fit();
+        }
     }
 
     fn order(&self, left: (&[u8], u32), right: (&[u8], u32)) -> std::cmp::Ordering {
@@ -2487,30 +2639,11 @@ impl Catalog {
         )
     }
 
-    fn folded(&self, positions: impl Iterator<Item = u32>) -> (Vec<u8>, Vec<(u32, u32, u32)>) {
-        let hint = positions.size_hint().0.min(self.entries.len());
-        let mut folded = Vec::with_capacity(hint.saturating_mul(24));
-        let mut rows = Vec::with_capacity(hint);
-        for position in positions {
-            let entry = &self.entries[position as usize];
-            if entry.id == FREE {
-                continue;
-            }
-            let start = folded.len() as u32;
-            fold_into(self.name(entry), &mut folded);
-            rows.push((position, start, folded.len() as u32));
-        }
-        let text = |&(_, start, end): &(u32, u32, u32)| &folded[start as usize..end as usize];
-        rows.sort_unstable_by(|left, right| {
-            self.order((text(left), left.0), (text(right), right.0))
-        });
-        (folded, rows)
-    }
-
     pub fn search_index(&mut self) -> SearchIndex {
         if !self.changed.is_empty() || !self.free.is_empty() || self.rows != self.entries.len() {
             self.relayout(None);
         }
+        self.pending = Vec::new();
         SearchIndex::default()
     }
 
@@ -2531,7 +2664,7 @@ impl Catalog {
             }
         }
         let gap = &self.names[start..at];
-        let count = gap.iter().filter(|&&byte| byte == 0).count();
+        let count = memchr::memchr_iter(0, gap).count();
         if count > 0 {
             row += count;
             start += memchr::memrchr(0, gap).unwrap() + 1;
@@ -2852,20 +2985,39 @@ impl<'a> Ranker<'a> {
     fn scan(&mut self, finder: &Finder<'_>, (from, first, to): Segment) {
         let catalog = self.catalog;
         let names = &catalog.names;
+        let min_tier = if self.needle.is_empty() { 1 } else { 3 };
         let (mut position, mut row, mut start) = (from, first, from);
         while position < to {
             let Some(offset) = finder.find(&names[position..to]) else {
                 break;
             };
             let found = position + offset;
-            (row, start) = catalog.locate(found, row, start);
+            let row_start = if found == position {
+                position
+            } else {
+                position + memchr::memrchr(0, &names[position..found]).map_or(0, |zero| zero + 1)
+            };
             let end = catalog.row_end(found);
-            if !catalog.is_dirty(row) {
-                self.consider(&names[start..end], row as u32);
+            let name = &names[row_start..end];
+            if self.query.accepts(name) {
+                let len = name.len().min(usize::from(u16::MAX)) as u16;
+                let skip = self.heap.len() == self.limit
+                    && self
+                        .heap
+                        .peek()
+                        .is_some_and(|&(noise, worst_tier, worst_len, _)| {
+                            (0, min_tier, len) > (noise, worst_tier, worst_len)
+                        });
+                if !skip {
+                    (row, _) = catalog.locate(found, row, start);
+                    if !catalog.is_dirty(row) {
+                        self.consider(name, row as u32);
+                    }
+                    row += 1;
+                    start = end + 1;
+                }
             }
-            row += 1;
-            start = end + 1;
-            position = start;
+            position = end + 1;
         }
     }
 
@@ -2918,10 +3070,53 @@ impl<'a> Ranker<'a> {
     }
 }
 
+fn byte_rarity(byte: u8) -> u8 {
+    match byte {
+        b'e' => 250,
+        b'a' => 245,
+        b'i' => 240,
+        b't' => 235,
+        b's' => 230,
+        b'n' => 225,
+        b'r' => 220,
+        b'o' => 215,
+        b'.' => 210,
+        b'l' => 205,
+        b'c' => 200,
+        b'd' => 195,
+        b'u' => 190,
+        b'm' => 185,
+        b'p' => 180,
+        b'_' | b'-' => 175,
+        b'g' => 170,
+        b'h' => 165,
+        b'b' => 160,
+        b'f' => 155,
+        b'0' | b'1' | b'2' => 150,
+        b'w' | b'y' => 140,
+        b'v' | b'k' => 130,
+        b'3'..=b'9' => 120,
+        b' ' => 110,
+        b'j' | b'x' => 80,
+        b'q' | b'z' => 60,
+        _ => 40,
+    }
+}
+
+fn rarest_byte_index(token: &[u8]) -> usize {
+    token
+        .iter()
+        .enumerate()
+        .min_by_key(|&(_, &b)| byte_rarity(b))
+        .map_or(0, |(idx, _)| idx)
+}
+
 struct Fuzzer<'a> {
     catalog: &'a Catalog,
     query: &'a Query,
     token: &'a [u8],
+    rare_idx: usize,
+    max_raw: i32,
     limit: usize,
     filter: Filter,
     heap: BinaryHeap<FuzzyKey>,
@@ -2937,10 +3132,13 @@ impl<'a> Fuzzer<'a> {
         limit: usize,
         filter: Filter,
     ) -> Self {
+        let max_raw = 40 + (token.len().saturating_sub(1) as i32) * 46;
         Self {
             catalog,
             query,
             token,
+            rare_idx: rarest_byte_index(token),
+            max_raw,
             limit,
             filter,
             heap: BinaryHeap::with_capacity(limit + 1),
@@ -2953,9 +3151,29 @@ impl<'a> Fuzzer<'a> {
         if !self.query.accepts(name) {
             return;
         }
+        let matched = match first {
+            Some(position) => crate::fuzzy::is_subsequence(&self.token[1..], &name[position + 1..]),
+            None => crate::fuzzy::is_subsequence(self.token, name),
+        };
+        if !matched {
+            return;
+        }
+        self.push_matched(name, slot);
+    }
+
+    fn push_matched(&mut self, name: &[u8], slot: u32) {
         let entry = &self.catalog.entries[slot as usize];
         if entry.id == FREE || !self.filter.accepts_kind(entry.directory) {
             return;
+        }
+        let floor = if self.catalog.stale { 0 } else { entry.noise };
+        if self.heap.len() == self.limit
+            && let Some(&(Reverse(worst_score), worst_slot)) = self.heap.peek()
+        {
+            let upper = self.max_raw - (name.len() as i32) / 4 - i32::from(floor) * 45;
+            if upper < worst_score || (upper == worst_score && slot > worst_slot) {
+                return;
+            }
         }
         if let Some(ancestor) = self.filter.under
             && !self
@@ -2964,19 +3182,12 @@ impl<'a> Fuzzer<'a> {
         {
             return;
         }
-        let matched = match first {
-            Some(position) => crate::fuzzy::is_subsequence(&self.token[1..], &name[position + 1..]),
-            None => crate::fuzzy::is_subsequence(self.token, name),
-        };
-        if !matched {
-            return;
-        }
         let Some(raw) = crate::fuzzy::score_subsequence(self.token, name) else {
             return;
         };
         if self.heap.len() == self.limit
             && let Some(&worst) = self.heap.peek()
-            && (Reverse(raw), slot) > worst
+            && (Reverse(raw - i32::from(floor) * 45), slot) > worst
         {
             return;
         }
@@ -3001,21 +3212,37 @@ impl<'a> Fuzzer<'a> {
     fn scan(&mut self, (from, first, to): Segment) {
         let catalog = self.catalog;
         let names = &catalog.names;
-        let lead = self.token[0];
+        let rare_idx = self.rare_idx;
+        let rare = self.token[rare_idx];
         let (mut position, mut row, mut start) = (from, first, from);
         while position < to {
-            let Some(offset) = memchr::memchr(lead, &names[position..to]) else {
+            let Some(offset) = memchr::memchr(rare, &names[position..to]) else {
                 break;
             };
             let found = position + offset;
-            (row, start) = catalog.locate(found, row, start);
+            let row_start = if found == position {
+                position
+            } else {
+                position + memchr::memrchr(0, &names[position..found]).map_or(0, |zero| zero + 1)
+            };
             let end = catalog.row_end(found);
-            if !catalog.is_dirty(row) {
-                self.push(&names[start..end], row as u32, Some(found - start));
+            let name = &names[row_start..end];
+            if self.query.accepts(name) {
+                let matched = if rare_idx == 0 {
+                    crate::fuzzy::is_subsequence(&self.token[1..], &name[found - row_start + 1..])
+                } else {
+                    crate::fuzzy::is_subsequence(self.token, name)
+                };
+                if matched {
+                    (row, _) = catalog.locate(found, row, start);
+                    if !catalog.is_dirty(row) {
+                        self.push_matched(name, row as u32);
+                    }
+                    row += 1;
+                    start = end + 1;
+                }
             }
-            row += 1;
-            start = end + 1;
-            position = start;
+            position = end + 1;
         }
     }
 
@@ -3041,11 +3268,63 @@ impl SearchIndex {
         if catalog.changed.len() > DELTA_LIMIT.max(catalog.rows / 32) {
             catalog.remove_unreachable();
             *self = catalog.search_index();
-        } else {
-            if catalog.stale {
-                catalog.assign_noise();
+            return;
+        }
+        if catalog.stale {
+            catalog.assign_noise();
+        }
+        if catalog.pending.is_empty() {
+            return;
+        }
+        if catalog.pending.len() > 32 {
+            catalog.pending.sort_unstable();
+            catalog.pending.dedup();
+        }
+        let mut pending = std::mem::take(&mut catalog.pending);
+        for slot in pending.drain(..) {
+            let entry = &catalog.entries[slot as usize];
+            if entry.id == FREE {
+                if let Some(idx) = self.delta_slot.remove(&slot) {
+                    let (_, old_start, old_end) = self.delta.swap_remove(idx as usize);
+                    self.delta_live_bytes = self
+                        .delta_live_bytes
+                        .saturating_sub((old_end - old_start) as usize);
+                    if let Some(&(moved_slot, _, _)) = self.delta.get(idx as usize) {
+                        self.delta_slot.insert(moved_slot, idx);
+                    }
+                }
+            } else {
+                let start = self.delta_names.len() as u32;
+                fold_into(catalog.name(entry), &mut self.delta_names);
+                let end = self.delta_names.len() as u32;
+                let added = (end - start) as usize;
+                if let Some(&idx) = self.delta_slot.get(&slot) {
+                    let (_, old_start, old_end) = self.delta[idx as usize];
+                    self.delta_live_bytes = self
+                        .delta_live_bytes
+                        .saturating_sub((old_end - old_start) as usize)
+                        + added;
+                    self.delta[idx as usize] = (slot, start, end);
+                } else {
+                    let idx = self.delta.len() as u32;
+                    self.delta.push((slot, start, end));
+                    self.delta_slot.insert(slot, idx);
+                    self.delta_live_bytes += added;
+                }
             }
-            (self.delta_names, self.delta) = catalog.folded(catalog.changed.iter().copied());
+        }
+        catalog.pending = pending;
+        if self.delta_names.len() > 64 * 1024
+            && self.delta_names.len() > self.delta_live_bytes.saturating_mul(2)
+        {
+            let mut compacted = Vec::with_capacity(self.delta_live_bytes);
+            for item in &mut self.delta {
+                let start = compacted.len() as u32;
+                compacted.extend_from_slice(&self.delta_names[item.1 as usize..item.2 as usize]);
+                item.1 = start;
+                item.2 = compacted.len() as u32;
+            }
+            self.delta_names = compacted;
         }
     }
 
@@ -3058,12 +3337,13 @@ impl SearchIndex {
         let pattern = query.pattern().to_owned();
         let finder = Finder::new(pattern.as_bytes()).into_owned();
         let blocked = pattern.as_bytes().contains(&0);
-        let delta: Vec<(&[u8], u32)> = self
+        let mut delta: Vec<(&[u8], u32)> = self
             .delta
             .iter()
             .map(|&(slot, start, end)| (&self.delta_names[start as usize..end as usize], slot))
             .filter(|(name, _)| !blocked && finder.find(name).is_some() && query.accepts(name))
             .collect();
+        delta.sort_unstable_by(|left, right| catalog.order(*left, *right));
         let main = Scan {
             catalog,
             finder,
@@ -5470,5 +5750,174 @@ mod tests {
         assert!(index.has_exact_match(&catalog, "LiveSub", EntryKind::Folders));
         assert!(!index.has_exact_match(&catalog, "LiveSub", EntryKind::Files));
         assert!(!index.has_exact_match(&catalog, "nonexistent_dir", EntryKind::Folders));
+    }
+
+    #[test]
+    fn incremental_delta_update_matches_full_rebuild_after_renames_deletes_reuse_and_compaction() {
+        let mut catalog = Catalog::new(5, 100);
+        catalog.insert_link(record_meta(20, 5, true, "Work", 0, 1_700_000_000));
+        for i in 0..400u64 {
+            catalog.insert_link(record_meta(
+                100 + i,
+                20,
+                false,
+                &format!("base_doc_{i:03}.txt"),
+                (i + 1) * 100,
+                1_700_000_000 + i as u32,
+            ));
+        }
+        let mut index = catalog.search_index();
+
+        for i in 0..60u64 {
+            assert!(catalog.apply(record(
+                1_000 + i,
+                20,
+                false,
+                &format!("fresh_alpha_{i:02}.rs"),
+                FILE_CREATE,
+            )));
+            index.update(&mut catalog);
+        }
+
+        for round in 0..80u64 {
+            for i in 0..20u64 {
+                assert!(catalog.apply(record(
+                    1_000 + i,
+                    20,
+                    false,
+                    &format!("renamed_long_payload_round_{round:03}_item_{i:02}.rs"),
+                    RENAME_NEW_NAME,
+                )));
+            }
+            index.update(&mut catalog);
+        }
+        assert!(index.delta_names.len() <= index.delta_live_bytes * 2 + 64 * 1024);
+
+        for i in 0..100u64 {
+            assert!(catalog.apply(record(100 + i, 20, false, "", FILE_DELETE)));
+        }
+        for i in 20..50u64 {
+            assert!(catalog.apply(record(1_000 + i, 20, false, "", FILE_DELETE)));
+        }
+        index.update(&mut catalog);
+
+        for i in 0..80u64 {
+            assert!(catalog.apply(record(
+                2_000 + i,
+                20,
+                false,
+                &format!("reused_slot_{i:02}.pdf"),
+                FILE_CREATE,
+            )));
+        }
+        index.update(&mut catalog);
+
+        let mut oracle = Catalog::new(5, 100);
+        oracle.insert_link(record_meta(20, 5, true, "Work", 0, 1_700_000_000));
+        for i in 100..400u64 {
+            oracle.insert_link(record_meta(
+                100 + i,
+                20,
+                false,
+                &format!("base_doc_{i:03}.txt"),
+                (i + 1) * 100,
+                1_700_000_000 + i as u32,
+            ));
+        }
+        for i in 0..20u64 {
+            oracle.insert_link(record_meta(
+                1_000 + i,
+                20,
+                false,
+                &format!("renamed_long_payload_round_079_item_{i:02}.rs"),
+                0,
+                0,
+            ));
+        }
+        for i in 50..60u64 {
+            oracle.insert_link(record_meta(
+                1_000 + i,
+                20,
+                false,
+                &format!("fresh_alpha_{i:02}.rs"),
+                0,
+                0,
+            ));
+        }
+        for i in 0..80u64 {
+            oracle.insert_link(record_meta(
+                2_000 + i,
+                20,
+                false,
+                &format!("reused_slot_{i:02}.pdf"),
+                0,
+                0,
+            ));
+        }
+        let oracle_index = oracle.search_index();
+
+        assert_eq!(catalog.counts(), oracle.counts());
+        for query in [
+            "base_doc",
+            "renamed_long",
+            "fresh_alpha",
+            "reused_slot",
+            ".rs",
+            ".pdf",
+        ] {
+            let got_search = index.search(&catalog, "D:\\", query, 100);
+            let want_search = oracle_index.search(&oracle, "D:\\", query, 100);
+            assert_eq!(got_search.total, want_search.total, "total for {query}");
+            assert_eq!(got_search.paths, want_search.paths, "paths for {query}");
+
+            let got_ranked: Vec<PathBuf> = index
+                .ranked_ids(&catalog, query, 100)
+                .into_iter()
+                .filter_map(|s| catalog.path("D:\\", s))
+                .collect();
+            let want_ranked: Vec<PathBuf> = oracle_index
+                .ranked_ids(&oracle, query, 100)
+                .into_iter()
+                .filter_map(|s| oracle.path("D:\\", s))
+                .collect();
+            assert_eq!(got_ranked, want_ranked, "ranked for {query}");
+        }
+        let got_fuzzy: Vec<PathBuf> = index
+            .fuzzy_ids(&catalog, "rsl79", 10)
+            .into_iter()
+            .filter_map(|s| catalog.path("D:\\", s))
+            .collect();
+        let want_fuzzy: Vec<PathBuf> = oracle_index
+            .fuzzy_ids(&oracle, "rsl79", 10)
+            .into_iter()
+            .filter_map(|s| oracle.path("D:\\", s))
+            .collect();
+        assert_eq!(got_fuzzy, want_fuzzy);
+    }
+
+    #[test]
+    fn rare_byte_fuzzy_handles_repeated_rare_bytes_and_scoped_folder_sizes() {
+        let mut catalog = Catalog::new(1, 0);
+        catalog.insert_link(record_meta(20, 5, true, "Alpha", 0, 100));
+        catalog.insert_link(record_meta(21, 20, true, "SubA", 0, 100));
+        catalog.insert_link(record_meta(22, 5, true, "Beta", 0, 100));
+        catalog.insert_link(record_meta(30, 21, false, "z_alpha_z_extra.txt", 500, 100));
+        catalog.insert_link(record_meta(31, 21, false, "zz_az_zero_x.txt", 700, 100));
+        catalog.insert_link(record_meta(32, 22, false, "other_large.bin", 9_000, 100));
+        let index = catalog.search_index();
+
+        let hits: Vec<PathBuf> = index
+            .fuzzy_ids(&catalog, "azx", 10)
+            .into_iter()
+            .filter_map(|s| catalog.path("D:\\", s))
+            .collect();
+        assert_eq!(hits.len(), 2);
+        assert!(hits.contains(&PathBuf::from(r"D:\Alpha\SubA\z_alpha_z_extra.txt")));
+        assert!(hits.contains(&PathBuf::from(r"D:\Alpha\SubA\zz_az_zero_x.txt")));
+
+        let scoped_fs = catalog.folder_sizes(Some(20), &[]);
+        assert_eq!(scoped_fs.get(catalog.slot_of_id(20).unwrap()), 1_200);
+        assert_eq!(scoped_fs.get(catalog.slot_of_id(21).unwrap()), 1_200);
+        assert_eq!(scoped_fs.get(catalog.slot_of_id(22).unwrap()), 0);
     }
 }
