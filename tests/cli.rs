@@ -159,9 +159,61 @@ fn query_help_lists_its_options() {
     let output = gonavo_in("en", &["query", "--help"]);
     assert!(output.status.success());
     let help = String::from_utf8_lossy(&output.stdout);
-    for option in ["--limit", "--files", "--folders", "--json", "in:"] {
+    for option in ["--in", "--limit", "--files", "--folders", "--json", "in:"] {
         assert!(help.contains(option), "{option}");
     }
+}
+
+#[test]
+fn query_rejects_invalid_in_scope_before_contacting_the_service() {
+    let root = std::env::temp_dir().join(format!("gonavo-cli-in-bad-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let file = root.join("file.txt");
+    std::fs::write(&file, "x").unwrap();
+    let missing = root.join("does-not-exist");
+
+    let file_str = file.to_string_lossy().into_owned();
+    let missing_str = missing.to_string_lossy().into_owned();
+    for args in [
+        vec!["q", "--in"],
+        vec!["q", "--in=", "x"],
+        vec!["q", "--in", &file_str, "x"],
+        vec!["q", "--in", &missing_str, "x"],
+    ] {
+        let output = gonavo_in("en", &args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(!stderr(&output).trim().is_empty(), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn query_content_with_in_scope_searches_only_the_given_folder() {
+    let root = std::env::temp_dir().join(format!("gonavo-cli-in-content-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    let target = root.join("sub").join("needle.rs");
+    std::fs::write(&target, "const UNIQUE_SCOPED_TOKEN_9482: u32 = 1;").unwrap();
+
+    let scope = root.to_string_lossy().into_owned();
+    let output = gonavo_in(
+        "en",
+        &[
+            "q",
+            "--in",
+            &scope,
+            "in:",
+            "UNIQUE_SCOPED_TOKEN_9482",
+            ".rs",
+        ],
+    );
+    let _ = std::fs::remove_dir_all(&root);
+
+    assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("needle.rs"), "stdout: {stdout}");
 }
 
 #[test]

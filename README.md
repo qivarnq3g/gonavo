@@ -226,6 +226,7 @@ Setup adds `C:\Program Files\Gonavo` to `PATH`, so `gonavo` works in any termina
 | Command | Prints |
 |---|---|
 | `gonavo q report .pdf` | The best matching PDF files, one path per line |
+| `gonavo q --in . main.rs` | Files named `main.rs` inside the current folder |
 | `gonavo q -n 1 settings.json` | Only the best match |
 | `gonavo q --folders projects` | Only folders |
 | `gonavo q in: invoice 2026 .docx` | Word documents that contain the text |
@@ -236,13 +237,14 @@ Setup adds `C:\Program Files\Gonavo` to `PATH`, so `gonavo` works in any termina
 | Option | Effect |
 |---|---|
 | `.pdf .docx` | Keep only these extensions. Several extensions mean any of them |
-| `in: <text>` | Look inside documents (Office, text and source code). This is best effort: it reads a limited set of likely files, Desktop, Documents and Downloads first, for up to 2.5 seconds |
-| `-n`, `--limit <N>` | Print at most N results. The default is 20 |
+| `in: <text>` | Look inside documents (Office, text and source code). This is best effort: it reads a limited set of likely files, Desktop, Documents and Downloads first, for up to 2.5 seconds (or the folder given to `--in`) |
+| `--in <dir>` | Limit search to one local NTFS folder (supports relative paths such as `.`) |
+| `-n`, `--limit <N>` | Print at most N results. The default is 20 (up to 1000 per drive) |
 | `--files`, `--folders` | Print only files, or only folders |
 | `--json` | Print a JSON array of objects with `path`, `name`, `type` (`file` or `folder`), `size` in bytes (`null` for folders), `modified` in UTC (ISO 8601) and, for `in:`, `snippet`. Characters outside ASCII are written as `\uXXXX`, so every JSON reader gets the names right |
 | `--` | Treat everything after it as search words, for names that start with `-` |
 
-Results come best match first, ranked the same way as in the search window, with at most 20 per drive. Drives excluded in Settings are skipped. The exit status is `0` when something was found, `1` when nothing matched and `2` on an error, such as the service not running. `gonavo --help` lists everything, in English or Vietnamese to match the interface language.
+Results come best match first, up to 1000 per drive, keeping duplicate filenames and ranking cleaner paths ahead of build or cache folders. Drives excluded in Settings are skipped unless `--in` points to a folder on them. The exit status is `0` when something was found, `1` when nothing matched and `2` on an error, such as the service not running. `gonavo --help` lists everything, in English or Vietnamese to match the interface language.
 
 Plain output is UTF-8. PowerShell decodes the output of other programs with `[Console]::OutputEncoding`, which is a legacy code page on many PCs, so names with accents or other scripts can come out garbled when you store the results in a variable. Use `--json` with `ConvertFrom-Json`, or run `[Console]::OutputEncoding = [Text.Encoding]::UTF8` first.
 
@@ -251,7 +253,7 @@ Plain output is UTF-8. PowerShell decodes the output of other programs with `[Co
 An AI coding agent can call `gonavo q` instead of writing a script that walks the disk with `Get-ChildItem -Recurse`. One call takes about 20 ms on a laptop, most of it Windows starting the process. To let an agent know, add a line like this to its instructions file, such as `AGENTS.md`:
 
 ```text
-To find a file or folder by name anywhere on this PC, run `gonavo q <words> [.ext] [-n N] [--json]`. It searches a live index of every NTFS drive; exit status 1 means nothing matched. Prefer it over recursive Get-ChildItem or dir /s.
+To find a file or folder by name anywhere on this PC, run `gonavo q <words> [.ext] [--in <dir>] [-n N] [--files | --folders] [--json]`. It searches a live index of every NTFS drive; exit status 1 means nothing matched. Prefer it over recursive Get-ChildItem or dir /s.
 ```
 
 ### All commands

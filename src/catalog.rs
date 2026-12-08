@@ -226,6 +226,37 @@ pub struct Matches {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Slot(u32);
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum EntryKind {
+    #[default]
+    Any,
+    Files,
+    Folders,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Filter {
+    pub kind: EntryKind,
+    pub under: Option<u64>,
+}
+
+impl Filter {
+    fn accepts_kind(self, directory: bool) -> bool {
+        match self.kind {
+            EntryKind::Any => true,
+            EntryKind::Files => !directory,
+            EntryKind::Folders => directory,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Scope {
+    All,
+    Under(u64),
+    Missing,
+}
+
 #[derive(Default)]
 pub struct SearchIndex {
     delta_names: Vec<u8>,
@@ -686,6 +717,72 @@ impl Catalog {
             cache.insert(key, acc);
         }
         acc
+    }
+
+    fn matches_directory(&self, position: usize, parts: &[&str]) -> bool {
+        let mut current = position;
+        for (step, part) in parts.iter().rev().enumerate() {
+            let Some(entry) = self
+                .entries
+                .get(current)
+                .filter(|entry| entry.id != FREE && entry.directory)
+            else {
+                return false;
+            };
+            let actual = String::from_utf16_lossy(&decode(self.name(entry)));
+            if actual.to_lowercase() != part.to_lowercase() {
+                return false;
+            }
+            let at_top = step + 1 == parts.len();
+            if is_root(entry.parent) {
+                return at_top;
+            }
+            if at_top {
+                return false;
+            }
+            let Some(parent) = self.position(entry.parent) else {
+                return false;
+            };
+            current = parent;
+        }
+        false
+    }
+
+    fn is_under(&self, mut parent: u64, ancestor: u64, cache: &mut FastU32Map) -> bool {
+        let mut chain = [0u32; 64];
+        let mut depth = 0usize;
+        let mut found = false;
+        for _ in 0..4096 {
+            if parent == ancestor {
+                found = true;
+                break;
+            }
+            if parent == FREE || is_root(parent) {
+                break;
+            }
+            let Some(next) = self.position(parent) else {
+                break;
+            };
+            let key = next as u32;
+            if let Some(&cached) = cache.get(&key) {
+                found = cached != 0;
+                break;
+            }
+            let dir = &self.entries[next];
+            if !dir.directory {
+                break;
+            }
+            if depth < chain.len() {
+                chain[depth] = key;
+                depth += 1;
+            }
+            parent = dir.parent;
+        }
+        let flag = u8::from(found);
+        for &key in &chain[..depth] {
+            cache.insert(key, flag);
+        }
+        found
     }
 
     fn quick_noise(&self, position: usize, folded_leaf: &str, cache: &mut FastU32Map) -> u8 {
@@ -1614,19 +1711,23 @@ struct Ranker<'a> {
     query: &'a Query,
     needle: &'a [u8],
     limit: usize,
+    filter: Filter,
     heap: BinaryHeap<RankKey>,
     cache: FastU32Map,
+    scope_cache: FastU32Map,
 }
 
 impl<'a> Ranker<'a> {
-    fn new(catalog: &'a Catalog, query: &'a Query, limit: usize) -> Self {
+    fn new(catalog: &'a Catalog, query: &'a Query, limit: usize, filter: Filter) -> Self {
         Self {
             catalog,
             query,
             needle: query.text.as_bytes(),
             limit,
+            filter,
             heap: BinaryHeap::with_capacity(limit + 1),
             cache: FastU32Map::default(),
+            scope_cache: FastU32Map::default(),
         }
     }
 
@@ -1636,7 +1737,12 @@ impl<'a> Ranker<'a> {
         }
         let catalog = self.catalog;
         let entry = &catalog.entries[slot as usize];
-        if entry.id == FREE {
+        if entry.id == FREE || !self.filter.accepts_kind(entry.directory) {
+            return;
+        }
+        if let Some(ancestor) = self.filter.under
+            && !catalog.is_under(entry.parent, ancestor, &mut self.scope_cache)
+        {
             return;
         }
         let tier = tier_of(name, self.needle, entry.directory);
@@ -1756,24 +1862,45 @@ struct Fuzzer<'a> {
     query: &'a Query,
     token: &'a [u8],
     limit: usize,
+    filter: Filter,
     heap: BinaryHeap<FuzzyKey>,
     cache: FastU32Map,
+    scope_cache: FastU32Map,
 }
 
 impl<'a> Fuzzer<'a> {
-    fn new(catalog: &'a Catalog, query: &'a Query, token: &'a [u8], limit: usize) -> Self {
+    fn new(
+        catalog: &'a Catalog,
+        query: &'a Query,
+        token: &'a [u8],
+        limit: usize,
+        filter: Filter,
+    ) -> Self {
         Self {
             catalog,
             query,
             token,
             limit,
+            filter,
             heap: BinaryHeap::with_capacity(limit + 1),
             cache: FastU32Map::default(),
+            scope_cache: FastU32Map::default(),
         }
     }
 
     fn push(&mut self, name: &[u8], slot: u32, first: Option<usize>) {
         if !self.query.accepts(name) {
+            return;
+        }
+        let entry = &self.catalog.entries[slot as usize];
+        if entry.id == FREE || !self.filter.accepts_kind(entry.directory) {
+            return;
+        }
+        if let Some(ancestor) = self.filter.under
+            && !self
+                .catalog
+                .is_under(entry.parent, ancestor, &mut self.scope_cache)
+        {
             return;
         }
         let matched = match first {
@@ -1910,7 +2037,48 @@ impl SearchIndex {
         matches
     }
 
+    pub fn directory_scope(&self, catalog: &Catalog, parts: &[&str]) -> Scope {
+        let Some(&leaf) = parts.last() else {
+            return Scope::All;
+        };
+        if leaf.is_empty() {
+            return Scope::Missing;
+        }
+        let folded = fold(leaf);
+        let needle = folded.as_bytes();
+        for &(slot, start, end) in &self.delta {
+            if &self.delta_names[start as usize..end as usize] == needle
+                && catalog.matches_directory(slot as usize, parts)
+            {
+                return Scope::Under(catalog.entries[slot as usize].id);
+            }
+        }
+        let (mut row, mut start) = catalog.first_row_at_least(needle);
+        while row < catalog.rows {
+            let end = catalog.row_end(start);
+            if &catalog.names[start..end] != needle {
+                break;
+            }
+            if !catalog.is_dirty(row) && catalog.matches_directory(row, parts) {
+                return Scope::Under(catalog.entries[row].id);
+            }
+            row += 1;
+            start = end + 1;
+        }
+        Scope::Missing
+    }
+
     pub fn ranked_ids(&self, catalog: &Catalog, query: &str, limit: usize) -> Vec<Slot> {
+        self.ranked_ids_filtered(catalog, query, limit, Filter::default())
+    }
+
+    pub fn ranked_ids_filtered(
+        &self,
+        catalog: &Catalog,
+        query: &str,
+        limit: usize,
+        filter: Filter,
+    ) -> Vec<Slot> {
         if limit == 0 {
             return Vec::new();
         }
@@ -1920,7 +2088,7 @@ impl SearchIndex {
             return Vec::new();
         }
         let single = pattern.len() == 1 && parsed.extensions.is_empty();
-        let mut ranker = Ranker::new(catalog, &parsed, limit);
+        let mut ranker = Ranker::new(catalog, &parsed, limit, filter);
         let finder = Finder::new(&pattern);
         for &(slot, start, end) in &self.delta {
             let name = &self.delta_names[start as usize..end as usize];
@@ -1973,6 +2141,16 @@ impl SearchIndex {
     }
 
     pub fn fuzzy_ids(&self, catalog: &Catalog, query: &str, limit: usize) -> Vec<Slot> {
+        self.fuzzy_ids_filtered(catalog, query, limit, Filter::default())
+    }
+
+    pub fn fuzzy_ids_filtered(
+        &self,
+        catalog: &Catalog,
+        query: &str,
+        limit: usize,
+        filter: Filter,
+    ) -> Vec<Slot> {
         let query = Query::parse(query);
         let tokens: Vec<&[u8]> = query
             .text
@@ -1984,7 +2162,7 @@ impl SearchIndex {
             return Vec::new();
         }
         let token = tokens[0];
-        let mut fuzzer = Fuzzer::new(catalog, &query, token, limit);
+        let mut fuzzer = Fuzzer::new(catalog, &query, token, limit, filter);
         let solo = Solo::enter();
         let groups = catalog.shares(&[(0, 0, catalog.text)], solo.0, PARALLEL_BYTES);
         if groups.len() <= 1 {
@@ -1998,7 +2176,7 @@ impl SearchIndex {
                     .iter()
                     .map(|group| {
                         scope.spawn(move || {
-                            let mut local = Fuzzer::new(catalog, query, token, limit);
+                            let mut local = Fuzzer::new(catalog, query, token, limit, filter);
                             for &segment in group {
                                 local.scan(segment);
                             }
@@ -2477,5 +2655,155 @@ mod tests {
         let index = catalog.search_index();
         assert!(catalog.entries.capacity() <= catalog.entries.len() + 1024);
         assert_eq!(index.ranked_ids(&catalog, "late", 5).len(), 1);
+    }
+
+    #[test]
+    fn directory_scope_resolves_nested_renamed_and_accented_folders() {
+        let mut catalog = Catalog::new(1, 0);
+        catalog.insert(record(20, 5, true, "Projects", 0));
+        catalog.insert(record(21, 20, true, "gonavo", 0));
+        catalog.insert(record(22, 5, true, "backup", 0));
+        catalog.insert(record(23, 22, true, "Projects", 0));
+        catalog.insert(record(24, 23, true, "gonavo", 0));
+        catalog.insert(record(25, 5, true, "Báo", 0));
+        catalog.insert(record(26, 5, true, "Bao", 0));
+        catalog.insert(record(27, 21, false, "gonavo", 0));
+        let mut index = catalog.search_index();
+
+        assert_eq!(index.directory_scope(&catalog, &[]), Scope::All);
+        assert_eq!(
+            index.directory_scope(&catalog, &["projects", "GONAVO"]),
+            Scope::Under(21)
+        );
+        assert_eq!(
+            index.directory_scope(&catalog, &["backup", "Projects", "gonavo"]),
+            Scope::Under(24)
+        );
+        assert_eq!(index.directory_scope(&catalog, &["gonavo"]), Scope::Missing);
+        assert_eq!(index.directory_scope(&catalog, &["Báo"]), Scope::Under(25));
+        assert_eq!(index.directory_scope(&catalog, &["Bao"]), Scope::Under(26));
+        assert_eq!(
+            index.directory_scope(&catalog, &["Projects", "gonavo", "gonavo"]),
+            Scope::Missing
+        );
+
+        assert!(catalog.apply(record(28, 21, true, "src", FILE_CREATE)));
+        index.update(&mut catalog);
+        assert_eq!(
+            index.directory_scope(&catalog, &["Projects", "gonavo", "src"]),
+            Scope::Under(28)
+        );
+    }
+
+    #[test]
+    fn ranked_ids_filtered_scopes_by_directory_and_entry_kind() {
+        let mut catalog = Catalog::new(1, 0);
+        catalog.insert(record(20, 5, true, "Projects", 0));
+        catalog.insert(record(21, 20, true, "gonavo", 0));
+        catalog.insert(record(22, 21, true, "src", 0));
+        catalog.insert(record(23, 22, false, "main.rs", 0));
+        catalog.insert(record(24, 21, true, "main", 0));
+        catalog.insert(record(25, 20, true, "other", 0));
+        for i in 0..30u64 {
+            catalog.insert(record(100 + i, 25, false, &format!("a{i:02}.rs"), 0));
+        }
+        catalog.insert(record(26, 25, false, "main.rs", 0));
+        let index = catalog.search_index();
+
+        let gonavo_scope = match index.directory_scope(&catalog, &["Projects", "gonavo"]) {
+            Scope::Under(id) => Some(id),
+            other => panic!("expected Scope::Under, got {other:?}"),
+        };
+        let scoped_files: Vec<PathBuf> = index
+            .ranked_ids_filtered(
+                &catalog,
+                "main",
+                10,
+                Filter {
+                    kind: EntryKind::Files,
+                    under: gonavo_scope,
+                },
+            )
+            .into_iter()
+            .filter_map(|slot| catalog.path("D:\\", slot))
+            .collect();
+        assert_eq!(
+            scoped_files,
+            [PathBuf::from(r"D:\Projects\gonavo\src\main.rs")]
+        );
+
+        let scoped_folders: Vec<PathBuf> = index
+            .ranked_ids_filtered(
+                &catalog,
+                "main",
+                10,
+                Filter {
+                    kind: EntryKind::Folders,
+                    under: gonavo_scope,
+                },
+            )
+            .into_iter()
+            .filter_map(|slot| catalog.path("D:\\", slot))
+            .collect();
+        assert_eq!(scoped_folders, [PathBuf::from(r"D:\Projects\gonavo\main")]);
+
+        let scoped_ext: Vec<PathBuf> = index
+            .ranked_ids_filtered(
+                &catalog,
+                ".rs",
+                5,
+                Filter {
+                    kind: EntryKind::Files,
+                    under: gonavo_scope,
+                },
+            )
+            .into_iter()
+            .filter_map(|slot| catalog.path("D:\\", slot))
+            .collect();
+        assert_eq!(
+            scoped_ext,
+            [PathBuf::from(r"D:\Projects\gonavo\src\main.rs")]
+        );
+    }
+
+    #[test]
+    fn fuzzy_ids_filtered_respects_directory_scope_and_entry_kind() {
+        let mut catalog = Catalog::new(1, 0);
+        catalog.insert(record(20, 5, true, "alpha", 0));
+        catalog.insert(record(21, 20, false, "launcher_window.rs", 0));
+        catalog.insert(record(22, 20, true, "launcher_widgets", 0));
+        catalog.insert(record(23, 5, true, "beta", 0));
+        catalog.insert(record(24, 23, false, "launcher_window.rs", 0));
+        let index = catalog.search_index();
+
+        let files: Vec<PathBuf> = index
+            .fuzzy_ids_filtered(
+                &catalog,
+                "lwin",
+                10,
+                Filter {
+                    kind: EntryKind::Files,
+                    under: Some(20),
+                },
+            )
+            .into_iter()
+            .filter_map(|slot| catalog.path("D:\\", slot))
+            .collect();
+        assert_eq!(files, [PathBuf::from(r"D:\alpha\launcher_window.rs")]);
+
+        let folders: Vec<PathBuf> = index
+            .fuzzy_ids_filtered(
+                &catalog,
+                "lw",
+                10,
+                Filter {
+                    kind: EntryKind::Folders,
+                    under: Some(20),
+                },
+            )
+            .into_iter()
+            .filter_map(|slot| catalog.path("D:\\", slot))
+            .collect();
+        assert_eq!(folders, [PathBuf::from(r"D:\alpha\launcher_widgets")]);
     }
 }

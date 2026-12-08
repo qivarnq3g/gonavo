@@ -16,6 +16,7 @@ const MAX_OFFICE_DECOMPRESSED: usize = 12 * 1024 * 1024;
 const MAX_RESULTS: usize = 20;
 const MAX_FALLBACK_FILES: usize = 400;
 const MAX_FALLBACK_DEPTH: usize = 5;
+const MAX_SCOPED_DEPTH: usize = 8;
 const SCAN_BUDGET: Duration = Duration::from_millis(2500);
 
 pub const SUPPORTED_EXTENSIONS: &[&str] = &[
@@ -156,6 +157,49 @@ pub fn fallback_user_files(extensions: &[String]) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+pub fn files_in(root: &Path, extensions: &[String]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    collect_dir_scoped(root, 0, extensions, &mut seen, &mut out);
+    out
+}
+
+fn collect_dir_scoped(
+    dir: &Path,
+    depth: usize,
+    extensions: &[String],
+    seen: &mut HashSet<String>,
+    out: &mut Vec<PathBuf>,
+) {
+    if depth > MAX_SCOPED_DEPTH || out.len() >= MAX_FALLBACK_FILES {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= MAX_FALLBACK_FILES {
+            break;
+        }
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if IGNORED_SEGMENTS.contains(&name.as_str()) {
+                continue;
+            }
+            collect_dir_scoped(&path, depth + 1, extensions, seen, out);
+        } else if meta.is_file() && matches_extension(&path, extensions) {
+            let lower = path.to_string_lossy().to_ascii_lowercase();
+            if seen.insert(lower) {
+                out.push(path);
+            }
+        }
+    }
 }
 
 fn collect_dir(
@@ -740,5 +784,24 @@ mod tests {
         let decoded = decode_text(&utf16);
         assert!(find_snippet(&decoded, "xin chao").is_some());
         assert!(looks_binary(&[0x89, 0x50, 0x4E, 0x47, 0x00, 0x01]));
+    }
+
+    #[test]
+    fn files_in_collects_matching_files_under_scope_and_skips_ignored_children() {
+        let root = std::env::temp_dir().join(format!("gonavo-content-in-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        let wanted = root.join("src").join("keep.rs");
+        let ignored = root.join(".git").join("skip.rs");
+        let other = root.join("src").join("readme.md");
+        fs::write(&wanted, "fn keep() {}").unwrap();
+        fs::write(&ignored, "fn skip() {}").unwrap();
+        fs::write(&other, "hello").unwrap();
+
+        let found = files_in(&root, &["rs".to_owned()]);
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(found, vec![wanted]);
     }
 }

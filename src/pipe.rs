@@ -33,7 +33,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 pub const REQUEST_LIMIT: usize = 4096;
-pub const RESPONSE_LIMIT: usize = 128 * 1024;
+pub const RESPONSE_LIMIT: usize = 1024 * 1024;
 pub const IO_TIMEOUT: Duration = Duration::from_secs(4);
 const PIPE_BUFFER: u32 = 256 * 1024;
 const CLIENT_ACCESS: u32 = FILE_GENERIC_READ | FILE_WRITE_DATA;
@@ -594,5 +594,28 @@ mod tests {
         let error = read_frame_until(&server.0, 16, started + IO_TIMEOUT).unwrap_err();
         assert_ne!(error.kind(), io::ErrorKind::TimedOut);
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn large_frame_above_pipe_buffer_transfers_without_deadlock() {
+        let (mut server, name) = listener();
+        let payload = vec![0x5Au8; 512 * 1024];
+        let expected = payload.clone();
+        let peer = std::thread::spawn(move || {
+            let mut client = dial(&name);
+            write_frame(&mut client, b"big").unwrap();
+            let answer = read_frame(&mut client, RESPONSE_LIMIT).unwrap();
+            write_frame(&mut client, &[]).unwrap();
+            answer
+        });
+        server
+            .accept(|pipe| {
+                let request = read_frame(pipe, REQUEST_LIMIT)?;
+                assert_eq!(request, b"big");
+                write_frame(pipe, &payload)?;
+                read_frame(pipe, 0).map(drop)
+            })
+            .unwrap();
+        assert_eq!(peer.join().unwrap(), expected);
     }
 }

@@ -1,13 +1,14 @@
+use crate::catalog::{EntryKind, Query, fold, name_stem, path_noise};
 use crate::i18n::Language;
-use crate::launcher::{self, Kind};
 use crate::settings::Settings;
-use crate::{broker, content};
+use crate::{broker, content, fuzzy};
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, BufWriter, Write};
 use std::os::windows::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -24,18 +25,22 @@ Search (no administrator needed):
     .pdf .docx              Keep only files with these extensions
     in: <text> [.docx]      Look inside documents (Office, text, code). Best effort: scans a
                             limited set, Desktop, Documents and Downloads first
-    -n, --limit <N>         Print at most N results (default 20)
+    --in <dir>              Limit search to one local NTFS folder
+    -n, --limit <N>         Print at most N results (default 20, up to 1000 per drive)
     --files, --folders      Print only files, or only folders
     --json                  Print a JSON array of path, name, type, size, modified
                             (plus snippet for in:), with non-ASCII written as \\uXXXX
     --                      Treat everything after it as search words
 
-  Results come from the running Gonavo service, best match first, at most 20 per drive,
-  and only include items the calling account can open. Drives excluded in Gonavo settings
-  are skipped. Exit status: 0 found, 1 nothing found, 2 error.
+  Results come from the running Gonavo service, best match first, up to 1000 per drive,
+  keeping duplicate names and ranking cleaner paths ahead of build/cache folders. Only
+  items the calling account can open are returned. Drives excluded in Gonavo settings
+  are skipped unless --in names a folder on them. Exit status: 0 found, 1 nothing found,
+  2 error.
 
 Examples:
   gonavo q report .pdf
+  gonavo q --in . main.rs
   gonavo q -n 1 settings.json
   gonavo q in: invoice 2026 .docx --json
 
@@ -61,18 +66,22 @@ Tìm kiếm (không cần quyền quản trị):
     .pdf .docx                Chỉ giữ tệp có các phần mở rộng này
     in: <nội dung> [.docx]    Tìm chữ bên trong tài liệu (Office, văn bản, mã nguồn). Chỉ quét
                               một phần, ưu tiên Desktop, Documents và Downloads
-    -n, --limit <N>           In tối đa N kết quả (mặc định 20)
+    --in <thư mục>            Giới hạn tìm kiếm trong một thư mục trên ổ NTFS cục bộ
+    -n, --limit <N>           In tối đa N kết quả (mặc định 20, tối đa 1000 mỗi ổ)
     --files, --folders        Chỉ in tệp, hoặc chỉ in thư mục
     --json                    In mảng JSON gồm path, name, type, size, modified
                               (thêm snippet khi dùng in:), ký tự ngoài ASCII viết dạng \\uXXXX
     --                        Coi mọi thứ phía sau là từ khóa
 
-  Kết quả lấy từ dịch vụ Gonavo đang chạy, khớp nhất đứng trước, tối đa 20 mục mỗi ổ,
-  và chỉ gồm mục mà tài khoản chạy lệnh mở được. Các ổ đã loại trừ trong cài đặt Gonavo
-  được bỏ qua. Mã thoát: 0 có kết quả, 1 không có kết quả, 2 lỗi.
+  Kết quả lấy từ dịch vụ Gonavo đang chạy, khớp nhất đứng trước, tối đa 1000 mục mỗi ổ,
+  giữ đủ các bản trùng tên và xếp đường dẫn sạch lên trước thư mục tạm hay bộ đệm. Chỉ trả
+  về mục mà tài khoản chạy lệnh mở được. Các ổ đã loại trừ trong cài đặt Gonavo được bỏ qua
+  trừ khi --in chỉ đích danh thư mục trên ổ đó. Mã thoát: 0 có kết quả, 1 không có kết quả,
+  2 lỗi.
 
 Ví dụ:
   gonavo q báo cáo .pdf
+  gonavo q --in . main.rs
   gonavo q -n 1 settings.json
   gonavo q in: hóa đơn 2026 .docx --json
 
@@ -119,6 +128,7 @@ pub struct Search {
     pub query: String,
     pub limit: usize,
     pub only: Option<Only>,
+    pub scope: Option<PathBuf>,
     pub json: bool,
 }
 
@@ -132,6 +142,7 @@ pub enum Request {
 pub enum ArgError {
     Empty,
     MissingLimit,
+    MissingScope,
     BadLimit(String),
     Unknown(String),
     Conflict,
@@ -149,6 +160,11 @@ impl ArgError {
             Self::MissingLimit => say(
                 "Sau -n hoặc --limit cần một số nguyên dương.",
                 "-n and --limit need a positive whole number.",
+            )
+            .to_owned(),
+            Self::MissingScope => say(
+                "Sau --in cần đường dẫn tới một thư mục.",
+                "--in needs a folder path.",
             )
             .to_owned(),
             Self::BadLimit(value) => format!(
@@ -184,6 +200,7 @@ pub fn parse(args: &[OsString]) -> Result<Request, ArgError> {
     let mut words = Vec::new();
     let mut limit = DEFAULT_LIMIT;
     let mut only = None;
+    let mut scope = None;
     let mut json = false;
     let mut literal = false;
     let mut args = args.iter();
@@ -208,11 +225,29 @@ pub fn parse(args: &[OsString]) -> Result<Request, ArgError> {
                 }
                 only = Some(wanted);
             }
+            "--in" => {
+                let value = args
+                    .next()
+                    .ok_or(ArgError::MissingScope)?
+                    .to_str()
+                    .ok_or(ArgError::NotUnicode)?;
+                if value.trim().is_empty() {
+                    return Err(ArgError::MissingScope);
+                }
+                scope = Some(PathBuf::from(value));
+            }
             "-n" | "--limit" => {
                 let value = args.next().ok_or(ArgError::MissingLimit)?;
                 limit = parse_limit(value.to_str().ok_or(ArgError::NotUnicode)?)?;
             }
             _ => {
+                if let Some(value) = arg.strip_prefix("--in=") {
+                    if value.trim().is_empty() {
+                        return Err(ArgError::MissingScope);
+                    }
+                    scope = Some(PathBuf::from(value));
+                    continue;
+                }
                 let joined = arg.strip_prefix("--limit=").or_else(|| {
                     arg.strip_prefix("-n").filter(|digits| {
                         !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
@@ -233,6 +268,7 @@ pub fn parse(args: &[OsString]) -> Result<Request, ArgError> {
         query,
         limit,
         only,
+        scope,
         json,
     }))
 }
@@ -273,10 +309,20 @@ fn run(search: &Search) -> ExitCode {
         return ExitCode::from(FAILED);
     }
     let settings = Settings::load();
+    let resolved_scope = match search.scope.as_deref() {
+        Some(raw) => match resolve_scope(raw) {
+            Ok(path) => Some(path),
+            Err(error) => {
+                eprintln!("{}", describe(&error));
+                return ExitCode::from(FAILED);
+            }
+        },
+        None => None,
+    };
     let found = if content::is_content_query(&search.query) {
-        documents(&search.query, &settings)
+        documents(&search.query, resolved_scope.as_deref(), &settings)
     } else {
-        names(&search.query, &settings)
+        names(search, resolved_scope.as_deref(), &settings)
     };
     let hits: Vec<Hit> = match found {
         Ok(hits) => hits
@@ -308,23 +354,143 @@ fn run(search: &Search) -> ExitCode {
     }
 }
 
-fn names(query: &str, settings: &Settings) -> io::Result<Vec<Hit>> {
-    let files: Vec<_> = broker::query(query)?
-        .into_iter()
-        .filter(|path| settings.searches(path))
-        .filter_map(launcher::from_path)
-        .collect();
-    Ok(launcher::ranked(query, &files)
-        .into_iter()
-        .map(|item| Hit {
-            folder: item.kind == Kind::Directory,
-            path: PathBuf::from(item.target),
-            snippet: None,
-        })
-        .collect())
+fn resolve_scope(raw: &Path) -> io::Result<PathBuf> {
+    let canonical = fs::canonicalize(raw).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{} {}",
+                say(
+                    "Không mở được thư mục sau --in:",
+                    "Cannot open folder after --in:"
+                ),
+                raw.display()
+            ),
+        )
+    })?;
+    if !canonical.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            say(
+                "Đường dẫn sau --in phải là một thư mục.",
+                "The path after --in must be a folder.",
+            ),
+        ));
+    }
+    let text = canonical.to_str().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            say(
+                "Đường dẫn sau --in chứa ký tự không hợp lệ.",
+                "The path after --in is not valid Unicode text.",
+            ),
+        )
+    })?;
+    if text.starts_with(r"\\?\UNC\") || (text.starts_with(r"\\") && !text.starts_with(r"\\?\")) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            say(
+                "--in chỉ hỗ trợ thư mục trên ổ đĩa NTFS cục bộ.",
+                "--in only supports folders on local NTFS drives.",
+            ),
+        ));
+    }
+    let stripped = text.strip_prefix(r"\\?\").unwrap_or(text);
+    let bytes = stripped.as_bytes();
+    if bytes.len() < 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            say(
+                "--in chỉ hỗ trợ thư mục trên ổ đĩa NTFS cục bộ.",
+                "--in only supports folders on local NTFS drives.",
+            ),
+        ));
+    }
+    Ok(PathBuf::from(stripped))
 }
 
-fn documents(query: &str, settings: &Settings) -> io::Result<Vec<Hit>> {
+fn names(search: &Search, scope: Option<&Path>, settings: &Settings) -> io::Result<Vec<Hit>> {
+    let kind = match search.only {
+        None => EntryKind::Any,
+        Some(Only::Files) => EntryKind::Files,
+        Some(Only::Folders) => EntryKind::Folders,
+    };
+    let hits: Vec<Hit> = broker::query_cli(&broker::CliQuery {
+        query: &search.query,
+        limit: search.limit,
+        kind,
+        scope,
+    })?
+    .into_iter()
+    .filter(|path| scope.is_some() || settings.searches(path))
+    .filter_map(|path| {
+        path.file_name()?;
+        let folder = path.is_dir();
+        Some(Hit {
+            path,
+            folder,
+            snippet: None,
+        })
+    })
+    .collect();
+    Ok(rank_hits(&search.query, hits))
+}
+
+fn rank_hits(query: &str, items: Vec<Hit>) -> Vec<Hit> {
+    let parsed = Query::parse(query.trim());
+    let normalized = parsed.text.trim();
+    if normalized.is_empty() && parsed.extensions.is_empty() {
+        return Vec::new();
+    }
+    let tokens: Vec<&[u8]> = normalized
+        .split_whitespace()
+        .filter(|word| !word.is_empty())
+        .map(str::as_bytes)
+        .collect();
+    let is_single_word = !normalized.is_empty() && !normalized.contains(char::is_whitespace);
+    let allow_fuzzy = is_single_word && tokens.len() == 1 && tokens[0].len() >= 2;
+    let mut ranked: Vec<_> = items
+        .into_iter()
+        .filter_map(|hit| {
+            let raw_name = hit.path.file_name()?.to_string_lossy();
+            let name = fold(&raw_name);
+            if !parsed.extensions.is_empty() && !parsed.accepts(name.as_bytes()) {
+                return None;
+            }
+            let noise = path_noise(&hit.path);
+            let (quality, fuzzy_rank) = if normalized.is_empty() {
+                (1u8, 0i32)
+            } else if name == normalized || (!hit.folder && name_stem(&name) == normalized) {
+                (0, 0)
+            } else if name.starts_with(normalized) {
+                (1, 0)
+            } else if name.contains(normalized) {
+                (2, 0)
+            } else if normalized
+                .split_whitespace()
+                .all(|word| name.contains(word))
+            {
+                (3, 0)
+            } else if allow_fuzzy && let Some(score) = fuzzy::score_tokens(&tokens, name.as_bytes())
+            {
+                (4, -score)
+            } else {
+                return None;
+            };
+            Some((noise, quality, fuzzy_rank, name.len(), name, hit))
+        })
+        .collect();
+    ranked.sort_by(|a, b| {
+        (&a.0, &a.1, &a.2, &a.3, &a.4, &a.5.path).cmp(&(&b.0, &b.1, &b.2, &b.3, &b.4, &b.5.path))
+    });
+    let mut seen = HashSet::new();
+    ranked
+        .into_iter()
+        .filter_map(|(_, _, _, _, _, hit)| seen.insert(hit.path.clone()).then_some(hit))
+        .collect()
+}
+
+fn documents(query: &str, scope: Option<&Path>, settings: &Settings) -> io::Result<Vec<Hit>> {
     let Some(parsed) = content::ContentQuery::parse(query) else {
         return Ok(Vec::new());
     };
@@ -337,13 +503,16 @@ fn documents(query: &str, settings: &Settings) -> io::Result<Vec<Hit>> {
             ),
         ));
     }
-    let candidates: Vec<PathBuf> = match broker::content_candidates(&parsed.extensions) {
-        Ok(paths) if !paths.is_empty() => paths,
-        _ => content::fallback_user_files(&parsed.extensions),
-    }
-    .into_iter()
-    .filter(|path| settings.searches(path))
-    .collect();
+    let candidates: Vec<PathBuf> = match scope {
+        Some(dir) => content::files_in(dir, &parsed.extensions),
+        None => match broker::content_candidates(&parsed.extensions) {
+            Ok(paths) if !paths.is_empty() => paths,
+            _ => content::fallback_user_files(&parsed.extensions),
+        }
+        .into_iter()
+        .filter(|path| settings.searches(path))
+        .collect(),
+    };
     Ok(content::matching_files(&candidates, &parsed, || true)
         .into_iter()
         .map(|(path, snippet)| Hit {
@@ -364,6 +533,11 @@ fn describe(error: &io::Error) -> String {
         io::ErrorKind::TimedOut => {
             say("Dịch vụ Gonavo đang bận. Hãy thử lại.", "The Gonavo service is busy. Try again.").to_owned()
         }
+        io::ErrorKind::Unsupported => say(
+            "Dịch vụ Gonavo đang chạy là phiên bản cũ và chưa hỗ trợ --in. Hãy cài lại bản Gonavo mới hơn.",
+            "The running Gonavo service is an older version and does not support --in yet. Reinstall the newer Gonavo build.",
+        )
+        .to_owned(),
         io::ErrorKind::InvalidInput => error.to_string(),
         _ => format!(
             "{} {error}",
@@ -560,5 +734,105 @@ mod tests {
             utc(UNIX_EPOCH + Duration::from_secs(1_798_761_599)).as_deref(),
             Some("2026-12-31T23:59:59Z")
         );
+    }
+
+    #[test]
+    fn parses_in_scope_flag_before_after_or_joined() {
+        let first = search(&["--in", r"D:\Projects\gonavo", "main.rs"]);
+        assert_eq!(first.query, "main.rs");
+        assert_eq!(first.scope, Some(PathBuf::from(r"D:\Projects\gonavo")));
+
+        let joined = search(&["main.rs", r"--in=D:\Projects\gonavo"]);
+        assert_eq!(joined.query, "main.rs");
+        assert_eq!(joined.scope, Some(PathBuf::from(r"D:\Projects\gonavo")));
+
+        assert_eq!(parse(&args(&["--in"])), Err(ArgError::MissingScope));
+        assert_eq!(parse(&args(&["--in=", "x"])), Err(ArgError::MissingScope));
+    }
+
+    #[test]
+    fn rank_hits_keeps_duplicates_above_two_above_twenty_and_noisy_paths() {
+        let copies = vec![
+            Hit {
+                path: PathBuf::from(r"C:\Users\me\.kiro\snapshots\b\operator-contract.md"),
+                folder: false,
+                snippet: None,
+            },
+            Hit {
+                path: PathBuf::from(r"D:\AgentConfig\machine\operator-contract.md"),
+                folder: false,
+                snippet: None,
+            },
+            Hit {
+                path: PathBuf::from(r"C:\Users\me\.kiro\snapshots\a\operator-contract.md"),
+                folder: false,
+                snippet: None,
+            },
+            Hit {
+                path: PathBuf::from(r"D:\AgentConfig\machine\operator-contract.md"),
+                folder: false,
+                snippet: None,
+            },
+        ];
+        let ranked = rank_hits("operator-contract.md", copies);
+        let paths: Vec<PathBuf> = ranked.into_iter().map(|hit| hit.path).collect();
+        assert_eq!(
+            paths,
+            [
+                PathBuf::from(r"D:\AgentConfig\machine\operator-contract.md"),
+                PathBuf::from(r"C:\Users\me\.kiro\snapshots\a\operator-contract.md"),
+                PathBuf::from(r"C:\Users\me\.kiro\snapshots\b\operator-contract.md"),
+            ]
+        );
+
+        let many: Vec<Hit> = (0..35)
+            .map(|i| Hit {
+                path: PathBuf::from(format!(r"D:\videos\clip_{i:02}.mp4")),
+                folder: false,
+                snippet: None,
+            })
+            .collect();
+        assert_eq!(rank_hits(".mp4", many).len(), 35);
+
+        let noisy = vec![
+            Hit {
+                path: PathBuf::from(r"D:\Projects\gonavo\.git\HEAD"),
+                folder: false,
+                snippet: None,
+            },
+            Hit {
+                path: PathBuf::from(r"D:\art\head.png"),
+                folder: false,
+                snippet: None,
+            },
+        ];
+        let ordered: Vec<PathBuf> = rank_hits("HEAD", noisy)
+            .into_iter()
+            .map(|hit| hit.path)
+            .collect();
+        assert_eq!(
+            ordered,
+            [
+                PathBuf::from(r"D:\art\head.png"),
+                PathBuf::from(r"D:\Projects\gonavo\.git\HEAD"),
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_scope_validates_local_directories() {
+        let dir = std::env::temp_dir().join(format!("gonavo-scope-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("note.txt");
+        fs::write(&file, "x").unwrap();
+
+        let resolved = resolve_scope(&dir).unwrap();
+        assert!(resolved.is_dir());
+        assert!(!resolved.to_string_lossy().starts_with(r"\\?\"));
+        assert!(resolve_scope(&file).is_err());
+        assert!(resolve_scope(&dir.join("missing")).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
