@@ -2,6 +2,71 @@
 
 Each version starts with a short summary, followed by a list of changes, written in every interface language: Vietnamese, English, Simplified Chinese, Japanese, Russian, Korean, Spanish, French and German. Gonavo shows the section that matches its interface language in Settings > Updates, and the release workflow publishes the same section on GitHub Releases.
 
+## v0.2.31
+
+### Tiếng Việt
+
+Tìm kiếm bằng dòng lệnh `gonavo q` giờ đầy đủ hơn và hỗ trợ khoanh vùng theo thư mục.
+
+- Thêm tùy chọn `--in <thư mục>` (ví dụ `gonavo q --in . main.rs`) để chỉ tìm trong một thư mục cục bộ. Việc lọc diễn ra ngay trong dịch vụ lập chỉ mục nên không bỏ sót, và cũng hỗ trợ cả tìm nội dung với `in:`.
+- Lệnh dòng lệnh có xếp hạng riêng thay vì dùng giới hạn của cửa sổ tìm kiếm: giữ đủ các bản trùng tên thay vì cắt ở mức 2, giữ lại đường dẫn trong thư mục kỹ thuật ở phía sau thay vì ẩn mất, lọc `--files`/`--folders` ngay từ dịch vụ và trả tối đa 1.000 mục mỗi ổ đĩa. Cửa sổ tìm kiếm giao diện vẫn giữ gọn như trước.
+
+### English
+
+Command-line search with `gonavo q` now returns fuller results and supports scoping to a folder.
+
+- Added `--in <dir>` (for example `gonavo q --in . main.rs`) to limit a search to one local NTFS folder. Filtering runs inside the indexing service before applying the result limit so matches are not dropped, and `--in` also works with `in:` content queries.
+- Command-line search now uses its own ranking instead of the search window's caps: duplicate filenames are no longer cut at two, technical folders are ranked after cleaner paths instead of hidden, `--files` and `--folders` filter on the service side, and limits go up to 1,000 results per drive. The search window stays unchanged.
+
+### 简体中文
+
+命令行搜索 `gonavo q` 现在返回更完整的结果，并支持限定搜索文件夹。
+
+- 新增 `--in <目录>` 选项（例如 `gonavo q --in . main.rs`），可将搜索范围限定在单个本地 NTFS 文件夹内。筛选在索引服务中先于数量限制执行，不会漏掉匹配项，同时也支持 `in:` 内容搜索。
+- 命令行搜索改用独立排序而不再套用搜索窗口的上限：同名文件不再只保留两条，技术目录排在常用路径之后而不再被隐藏，`--files` 与 `--folders` 在服务端直接筛选，每个驱动器最多可返回 1,000 条结果。搜索窗口界面保持不变。
+
+### 日本語
+
+コマンド ライン検索 `gonavo q` でより多くの結果を取得でき、フォルダーを指定した絞り込みにも対応しました。
+
+- `--in <フォルダー>`（例: `gonavo q --in . main.rs`）を追加し、ローカルの NTFS フォルダー内に検索範囲を限定できるようになりました。件数制限の前にインデックス サービス側で絞り込むため取りこぼしがなく、`in:` による内容検索にも対応します。
+- コマンド ライン検索に専用の並び替えを導入しました。同名ファイルが 2 件で打ち切られなくなり、技術用フォルダーも非表示にせず後方に表示され、`--files` と `--folders` はサービス側で絞り込まれます。ドライブごとに最大 1,000 件まで返せます。検索ウィンドウの動作は変わりません。
+
+### Русский
+
+Поиск из командной строки `gonavo q` теперь возвращает более полные результаты и поддерживает ограничение по папке.
+
+- Добавлен параметр `--in <папка>` (например, `gonavo q --in . main.rs`) для поиска внутри одной локальной папки NTFS. Фильтрация выполняется в службе индексирования до ограничения по количеству, поэтому совпадения не теряются; `--in` также работает с поиском по содержимому `in:`.
+- Для командной строки теперь используется собственное ранжирование вместо ограничений окна поиска: одноимённые файлы больше не обрезаются на двух копиях, служебные папки выводятся после основных путей, а не скрываются, `--files` и `--folders` фильтруются на стороне службы, а предел увеличен до 1 000 результатов на диск. Окно поиска работает как прежде.
+
+### 한국어
+
+명령줄 검색 `gonavo q`가 더 완전한 결과를 반환하며 폴더 범위 지정을 지원합니다.
+
+- 하나의 로컬 NTFS 폴더 안에서만 찾도록 `--in <폴더>` 옵션(예: `gonavo q --in . main.rs`)을 추가했습니다. 결과 개수 제한 전에 인덱싱 서비스에서 직접 거르므로 누락이 없으며, `in:` 내용 검색에서도 함께 작동합니다.
+- 명령줄 검색에 검색 창과 분리된 자체 순위 규칙을 적용했습니다. 같은 이름의 파일이 2개로 잘리지 않고, 기술 폴더도 숨기지 않고 일반 경로 뒤에 표시하며, `--files`와 `--folders`는 서비스 쪽에서 필터링하고 드라이브당 최대 1,000개까지 반환합니다. 검색 창 동작은 그대로입니다.
+
+### Español
+
+La búsqueda por línea de comandos `gonavo q` ahora ofrece resultados más completos y permite limitar la búsqueda a una carpeta.
+
+- Se añadió `--in <carpeta>` (por ejemplo `gonavo q --in . main.rs`) para buscar solo dentro de una carpeta NTFS local. El filtrado se hace dentro del servicio de indexación antes de aplicar el límite para no perder coincidencias, y también funciona con búsquedas de contenido `in:`.
+- La búsqueda por línea de comandos usa ahora su propia clasificación en lugar de los topes de la ventana de búsqueda: ya no recorta archivos con el mismo nombre a dos copias, muestra las carpetas técnicas detrás de las rutas principales en lugar de ocultarlas, aplica `--files` y `--folders` en el servicio y admite hasta 1.000 resultados por unidad. La ventana de búsqueda no cambia.
+
+### Français
+
+La recherche en ligne de commande `gonavo q` renvoie désormais des résultats plus complets et permet de cibler un dossier.
+
+- Ajout de l'option `--in <dossier>` (par exemple `gonavo q --in . main.rs`) pour limiter la recherche à un dossier NTFS local. Le filtrage s'effectue dans le service d'indexation avant la limite de résultats afin de ne rien manquer, et fonctionne aussi avec la recherche de contenu `in:`.
+- La ligne de commande utilise désormais son propre classement au lieu des limites de la fenêtre de recherche : les fichiers portant le même nom ne sont plus coupés à deux, les dossiers techniques sont placés après les chemins courants au lieu d'être masqués, `--files` et `--folders` sont filtrés côté service, et la limite monte jusqu'à 1 000 résultats par lecteur. La fenêtre de recherche reste inchangée.
+
+### Deutsch
+
+Die Befehlszeilensuche `gonavo q` liefert jetzt vollständigere Ergebnisse und unterstützt die Eingrenzung auf einen Ordner.
+
+- Neue Option `--in <Ordner>` (zum Beispiel `gonavo q --in . main.rs`), um die Suche auf einen lokalen NTFS-Ordner zu beschränken. Die Filterung läuft bereits im Indexdienst vor dem Ergebnislimit, sodass nichts verloren geht, und funktioniert auch zusammen mit der Inhaltssuche `in:`.
+- Die Befehlszeilensuche verwendet jetzt eine eigene Rangfolge statt der Grenzen des Suchfensters: gleichnamige Dateien werden nicht mehr bei zwei Treffern abgeschnitten, technische Ordner erscheinen nach regulären Pfaden statt ausgeblendet zu werden, `--files` und `--folders` filtern direkt im Dienst und pro Laufwerk sind bis zu 1.000 Treffer möglich. Das Suchfenster bleibt unverändert.
+
 ## v0.2.30
 
 ### Tiếng Việt
