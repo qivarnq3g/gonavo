@@ -2,6 +2,71 @@
 
 Each version starts with a short summary, followed by a list of changes, written in every interface language: Vietnamese, English, Simplified Chinese, Japanese, Russian, Korean, Spanish, French and German. Gonavo shows the section that matches its interface language in Settings > Updates, and the release workflow publishes the same section on GitHub Releases.
 
+## v0.2.32
+
+### Tiếng Việt
+
+`Ctrl+C` giờ luôn sao chép tệp hoặc thư mục đang chọn ngay cả khi mở lại cửa sổ với từ khóa cũ.
+
+- Sửa lỗi khiến `Ctrl+C` sao chép chữ trong ô tìm kiếm thay vì sao chép tệp hoặc thư mục đang chọn sau khi mở lại Gonavo bằng phím tắt (khi ô tìm tự bôi đen sẵn từ khóa cũ).
+- Khi di chuyển trong danh sách kết quả bằng phím mũi tên lên xuống, vùng bôi đen trong ô tìm kiếm được bỏ để `Ctrl+C` sao chép đúng mục đang chọn. Việc chủ động bôi đen chữ trong ô tìm rồi bấm `Ctrl+C` vẫn sao chép văn bản như trước.
+
+### English
+
+`Ctrl+C` now copies the selected file or folder reliably even after reopening Gonavo with an earlier query still in the box.
+
+- Fixed `Ctrl+C` copying the search text instead of the selected file or folder after reopening Gonavo, when the previous query is automatically highlighted in the search box.
+- Moving through results with the Up and Down arrow keys now clears any text selection in the search box so `Ctrl+C` copies the highlighted result. Explicitly selecting text in the search box and pressing `Ctrl+C` still copies that text.
+
+### 简体中文
+
+重新打开 Gonavo 且搜索框保留上次关键词时，`Ctrl+C` 现在也能稳定复制选中的文件或文件夹。
+
+- 修复了重新打开 Gonavo 时搜索框自动全选旧关键词，导致按 `Ctrl+C` 复制搜索文字而不是选中文件或文件夹的问题。
+- 使用上下方向键在结果列表中移动时会取消搜索框中的文字选中状态，确保 `Ctrl+C` 复制当前选中的项目；在搜索框中手动选中文字后按 `Ctrl+C` 仍会复制所选文字。
+
+### 日本語
+
+以前の検索語句が残ったまま Gonavo を再度開いた場合でも、`Ctrl+C` で選択中のファイルやフォルダーを確実にコピーできるようになりました。
+
+- Gonavo を再度開いたときに前回の検索語句が自動選択されることで、`Ctrl+C` がファイルやフォルダーではなく検索テキストをコピーしてしまう不具合を修正しました。
+- 上下キーで検索結果を移動すると検索ボックス内の選択が解除され、`Ctrl+C` で選択中の項目がコピーされます。検索ボックス内で手動で文字を選択して `Ctrl+C` を押した場合は従来どおりテキストをコピーします。
+
+### Русский
+
+`Ctrl+C` теперь надёжно копирует выбранный файл или папку даже после повторного открытия Gonavo с прежним запросом в строке поиска.
+
+- Исправлена ошибка, из-за которой `Ctrl+C` копировал текст запроса вместо выбранного файла или папки после повторного открытия Gonavo, когда прежний запрос автоматически выделялся в поле поиска.
+- Перемещение по результатам стрелками вверх и вниз теперь снимает выделение текста в строке поиска, чтобы `Ctrl+C` копировал выбранный элемент. При явном выделении текста в строке поиска `Ctrl+C` по-прежнему копирует этот текст.
+
+### 한국어
+
+이전 검색어가 남아 있는 상태로 Gonavo를 다시 열어도 이제 `Ctrl+C`가 선택한 파일이나 폴더를 안정적으로 복사합니다.
+
+- Gonavo를 다시 열 때 이전 검색어가 자동으로 선택되어 `Ctrl+C`가 파일이나 폴더 대신 검색어를 복사하던 문제를 수정했습니다.
+- 위아래 방향키로 결과 목록을 이동하면 검색창의 텍스트 선택이 해제되어 `Ctrl+C`가 선택한 항목을 복사합니다. 검색창에서 직접 텍스트를 선택한 뒤 `Ctrl+C`를 누르면 기존처럼 텍스트가 복사됩니다.
+
+### Español
+
+`Ctrl+C` ahora copia de forma fiable el archivo o la carpeta seleccionada incluso al volver a abrir Gonavo con una búsqueda anterior en el cuadro.
+
+- Se corrigió el problema por el cual `Ctrl+C` copiaba el texto buscado en lugar del archivo o carpeta seleccionada al reabrir Gonavo con la consulta anterior resaltada automáticamente.
+- Al moverse por los resultados con las flechas arriba y abajo se limpia la selección de texto en el cuadro de búsqueda para que `Ctrl+C` copie el elemento elegido. Si seleccionas texto manualmente en el cuadro y pulsas `Ctrl+C`, sigue copiando ese texto.
+
+### Français
+
+`Ctrl+C` copie désormais de manière fiable le fichier ou le dossier sélectionné, même après avoir rouvert Gonavo avec une recherche précédente dans le champ.
+
+- Correction du cas où `Ctrl+C` copiait le texte saisi au lieu du fichier ou du dossier sélectionné après la réouverture de Gonavo, lorsque l'ancienne requête était automatiquement surlignée.
+- Se déplacer dans les résultats avec les flèches haut et bas efface désormais la sélection dans le champ de recherche afin que `Ctrl+C` copie l'élément choisi. Sélectionner manuellement du texte dans le champ puis appuyer sur `Ctrl+C` continue de copier ce texte.
+
+### Deutsch
+
+`Ctrl+C` kopiert jetzt zuverlässig die ausgewählte Datei oder den ausgewählten Ordner, auch wenn Gonavo mit einer früheren Suche im Feld erneut geöffnet wird.
+
+- Behoben, dass `Ctrl+C` nach dem erneuten Öffnen von Gonavo den automatisch markierten Suchtext statt der ausgewählten Datei oder des Ordners kopierte.
+- Das Bewegen durch die Trefferliste mit den Pfeiltasten hebt nun eine Textmarkierung im Suchfeld auf, sodass `Ctrl+C` den markierten Treffer kopiert. Wer Text im Suchfeld gezielt markiert und `Ctrl+C` drückt, kopiert weiterhin diesen Text.
+
 ## v0.2.31
 
 ### Tiếng Việt

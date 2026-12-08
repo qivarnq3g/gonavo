@@ -416,6 +416,7 @@ struct Ui {
     presence: Cell<Presence>,
     panel_in: Cell<Option<Instant>>,
     field: RefCell<Field>,
+    auto_selected: Cell<bool>,
     field_scroll: Cell<f32>,
     caret_on: Cell<bool>,
     mouse: Cell<(i32, i32)>,
@@ -568,6 +569,7 @@ fn run_window(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
         presence: Cell::new(Presence::Hidden),
         panel_in: Cell::new(None),
         field: RefCell::new(Field::default()),
+        auto_selected: Cell::new(false),
         field_scroll: Cell::new(0.0),
         caret_on: Cell::new(true),
         mouse: Cell::new((i32::MIN, i32::MIN)),
@@ -1567,6 +1569,7 @@ impl Ui {
         if self.mode.get() != Mode::Search || self.slots.borrow().is_empty() {
             self.enter(Mode::Search);
         }
+        self.auto_selected.set(select && self.field_has_selection());
         self.animate();
         self.render();
     }
@@ -1667,6 +1670,7 @@ impl Ui {
         };
         if *self.field.borrow() != next {
             self.field.replace(next);
+            self.auto_selected.set(false);
             self.caret_on.set(true);
             unsafe { SetTimer(self.hwnd.get(), CARET_TIMER, 530, None) };
             self.invalidate();
@@ -2317,6 +2321,7 @@ impl Ui {
     }
 
     fn vertical(&self, down: bool) {
+        self.clear_field_selection();
         if self.point() {
             return;
         }
@@ -2523,9 +2528,15 @@ impl Ui {
                     self.copy_path(self.selected.get());
                 }
             }
-            0x43 if control && !shift && !self.field_has_selection() => {
-                if self.highlight_visible() {
-                    self.copy_item(self.selected.get());
+            0x43 if control && !shift => {
+                let has_selection = self.field_has_selection();
+                match ctrl_c_action(has_selection, self.auto_selected.get()) {
+                    CopyAction::Item => {
+                        if self.highlight_visible() {
+                            self.copy_item(self.selected.get());
+                        }
+                    }
+                    CopyAction::SelectedText => return false,
                 }
             }
             VK_APPS => {
@@ -2638,6 +2649,17 @@ impl Ui {
         self.sync_field();
         let field = self.field.borrow();
         field.start != field.end
+    }
+
+    fn clear_field_selection(&self) {
+        if !self.field_has_selection() {
+            return;
+        }
+        let end = self.field.borrow().end;
+        unsafe {
+            SendMessageW(self.edit.get(), EM_SETSEL, end, end as LPARAM);
+        }
+        self.sync_field();
     }
 
     fn copy_item(&self, index: usize) {
@@ -4372,6 +4394,20 @@ fn notice_with_summary(summary: &str, notice: &str) -> String {
     format!("{notice}\n{}", crate::notes::excerpt(summary, room))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopyAction {
+    Item,
+    SelectedText,
+}
+
+fn ctrl_c_action(has_selection: bool, auto_selected: bool) -> CopyAction {
+    if has_selection && !auto_selected {
+        CopyAction::SelectedText
+    } else {
+        CopyAction::Item
+    }
+}
+
 pub(crate) fn copy_to_clipboard(hwnd: HWND, text: &str) -> bool {
     let bytes = text
         .encode_utf16()
@@ -4647,8 +4683,17 @@ fn composing(edit: HWND) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        direct_path_candidate, expand_path_variables, file_drop, notice_with_summary, word_start,
+        CopyAction, ctrl_c_action, direct_path_candidate, expand_path_variables, file_drop,
+        notice_with_summary, word_start,
     };
+
+    #[test]
+    fn ctrl_c_copies_selected_item_unless_user_explicitly_selected_text() {
+        assert_eq!(ctrl_c_action(false, false), CopyAction::Item);
+        assert_eq!(ctrl_c_action(true, true), CopyAction::Item);
+        assert_eq!(ctrl_c_action(true, false), CopyAction::SelectedText);
+        assert_eq!(ctrl_c_action(false, true), CopyAction::Item);
+    }
 
     #[test]
     fn typed_paths_expand_environment_variables_and_home() {
