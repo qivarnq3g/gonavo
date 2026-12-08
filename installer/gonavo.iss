@@ -1,8 +1,8 @@
 ﻿#ifndef MyAppVersion
-  #define MyAppVersion "0.2.28"
+  #define MyAppVersion "0.2.29"
 #endif
 #ifndef MyAppTag
-  #define MyAppTag "v0.2.28"
+  #define MyAppTag "v0.2.29"
 #endif
 
 [Setup]
