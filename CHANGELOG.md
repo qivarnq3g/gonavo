@@ -2,6 +2,80 @@
 
 Each version starts with a short summary, followed by a list of changes, written in every interface language: Vietnamese, English, Simplified Chinese, Japanese, Russian, Korean, Spanish, French and German. Gonavo shows the section that matches its interface language in Settings > Updates, and the release workflow publishes the same section on GitHub Releases.
 
+## v0.2.34
+
+### Tiếng Việt
+
+Tối ưu sâu mức tiêu thụ RAM, bộ nhớ đỉnh khi dựng chỉ mục và tốc độ các lệnh dọn dung lượng trên `gonavo q`.
+
+- Nén mảng dung lượng tệp từ 64 bit xuống 32 bit kèm bảng phụ riêng cho tệp từ 4 GiB trở lên (giữ nguyên độ chính xác từng byte), giải phóng sớm các bảng tạm khi sắp xếp lại chỉ mục và gọi `IDXGIDevice3::Trim` khi cửa sổ phóng khởi chạy đang ẩn để giảm RAM và bộ nhớ GPU nhàn rỗi.
+- Tăng tốc mạnh `folder_sizes`, `--sort size`, `--sort modified`, `--max-depth` và các lệnh lọc theo thư mục (`--in`, `--exclude`, `--no-nested`) nhờ bộ đệm bit phẳng gọn trong cache CPU, quét phân pha chống trường hợp xấu nhất và bỏ qua tính dung lượng thư mục khi truy vấn chỉ trả về tệp.
+- Giảm cấp phát bộ nhớ tạm trong quá trình đọc MFT, nạp chỉ mục từ đĩa và đọc nhật ký USN (dùng vùng đệm stack 16 KiB trước khi mở rộng khi có thay đổi nhỏ).
+
+### English
+
+Lower RAM footprint, smaller relayout memory peaks, and much faster disk-cleanup queries in `gonavo q`.
+
+- Compacted per-file sizes from 64-bit to 32-bit storage with an overflow map for files of 4 GiB and above (preserving byte-exact 64-bit sizes), released dead index tables earlier during relayout to cut peak heap usage, and added `IDXGIDevice3::Trim` when the launcher is idle and hidden.
+- Accelerated `folder_sizes`, `--sort size`, `--sort modified`, `--max-depth`, and scoped/exclusion filters (`--in`, `--exclude`, `--no-nested`) using flat cache-friendly bitset caches, phased top-K scanning immune to sorted worst cases, and skipping folder-size aggregation when results contain no folders.
+- Removed per-record heap allocations during MFT scanning and snapshot loading, and switched incremental USN journal reads to a 16 KiB stack buffer before allocating larger buffers for bursts.
+
+### 简体中文
+
+进一步降低常驻内存与重建索引时的峰值内存占用，并大幅提升 `gonavo q` 磁盘清理查询速度。
+
+- 将文件大小数组从 64 位压缩为 32 位，并为 4 GiB 及以上大文件保留独立溢出表（保持逐字节精确），在索引重排前提前释放旧表以降低内存峰值，并在启动器隐藏空闲时调用 `IDXGIDevice3::Trim` 释放 GPU 缓存。
+- 通过面向缓存的扁平位图缓存、抗最坏顺序退化的分阶段 Top-K 扫描，以及在结果不含文件夹时跳过文件夹大小汇总，大幅加速 `folder_sizes`、`--sort size`、`--sort modified`、`--max-depth` 与 `--in`/`--exclude`/`--no-nested` 过滤。
+- 消除 MFT 扫描和磁盘快照加载期间逐条记录的堆内存分配，USN 日志增量刷新优先使用 16 KiB 栈缓冲区，仅在批量变更时按需扩展。
+
+### 日本語
+
+常駐メモリとインデックス再構築時のピークメモリを削減し、`gonavo q` の容量整理クエリを大幅に高速化しました。
+
+- ファイルサイズ配列を 64 ビットから 32 ビットへ圧縮しつつ 4 GiB 以上のファイル用オーバーフロー表を併用（バイト単位の精度を維持）、再配置時に不要なテーブルを早期解放してピークメモリを削減し、ランチャー非表示待機時に `IDXGIDevice3::Trim` を呼び出すようにしました。
+- キャッシュ効率の高いフラットなビット配列キャッシュ、最悪順序に強いフェーズ分割 Top-K スキャン、および結果にフォルダーが含まれない場合のフォルダー容量集計スキップにより、`folder_sizes`・`--sort size`・`--sort modified`・`--max-depth`・`--in`/`--exclude`/`--no-nested` を高速化しました。
+- MFT スキャンおよびスナップショット読込時のレコード単位のヒープ割り当てを削減し、USN ジャーナルの増分読取ではまず 16 KiB のスタックバッファーを使うようにしました。
+
+### Русский
+
+Снижен расход постоянной и пиковой оперативной памяти, а также существенно ускорены запросы анализа диска в `gonavo q`.
+
+- Массив размеров файлов сжат с 64 до 32 бит с отдельной таблицей для файлов от 4 ГиБ и выше (с сохранением точности до байта), старые таблицы освобождаются раньше при перестроении индекса для снижения пикового ОЗУ, а скрытый лаунчер в простое вызывает `IDXGIDevice3::Trim`.
+- Ускорены `folder_sizes`, `--sort size`, `--sort modified`, `--max-depth` и фильтры области (`--in`, `--exclude`, `--no-nested`) за счёт плоских битовых кэшей в кэше CPU, пофазного поиска Top-K и пропуска расчёта размеров папок, когда в результатах нет папок.
+- Устранены мелкие выделения памяти на каждую запись при сканировании MFT и загрузке снимка с диска, а инкрементальное чтение журнала USN сначала использует стековый буфер 16 КиБ.
+
+### 한국어
+
+상주 메모리와 인덱스 재정렬 시 최대 메모리 사용량을 줄이고 `gonavo q` 디스크 정리 쿼리 속도를 크게 높였습니다.
+
+- 파일 크기 배열을 64비트에서 32비트로 압축하고 4 GiB 이상 대용량 파일은 별도 맵에 정확히 보관하며, 재정렬 시작 시 불필요한 테이블을 먼저 해제하고 런처가 숨겨진 유휴 상태일 때 `IDXGIDevice3::Trim`을 호출합니다.
+- 캐시 친화적인 평면 비트셋 캐시, 최악 정렬 순서에도 흔들리지 않는 단계별 Top-K 스캔, 결과에 폴더가 없을 때 폴더 크기 합산 생략을 적용해 `folder_sizes`, `--sort size`, `--sort modified`, `--max-depth`, `--in`/`--exclude`/`--no-nested` 성능을 개선했습니다.
+- MFT 스캔과 스냅샷 로드 시 레코드별 힙 할당을 제거하고, USN 저널 증분 읽기에서 16 KiB 스택 버퍼를 우선 사용하도록 바꿨습니다.
+
+### Español
+
+Menor consumo de RAM permanente y picos de memoria más bajos, junto con consultas de limpieza de disco mucho más rápidas en `gonavo q`.
+
+- Se compactaron los tamaños de archivo de 64 a 32 bits con una tabla auxiliar para archivos de 4 GiB o más (manteniendo precisión exacta por byte), se liberan antes las tablas antiguas al reordenar el índice y se llama a `IDXGIDevice3::Trim` cuando el lanzador permanece oculto e inactivo.
+- Se aceleraron `folder_sizes`, `--sort size`, `--sort modified`, `--max-depth` y los filtros `--in`, `--exclude` y `--no-nested` mediante cachés planos de bits, escaneo Top-K por fases resistente al peor caso y omisión del cálculo de carpetas cuando no hay carpetas en los resultados.
+- Se eliminaron asignaciones de memoria por registro al leer la MFT y cargar instantáneas, y las lecturas incrementales del diario USN usan primero un búfer de pila de 16 KiB.
+
+### Français
+
+Consommation de RAM réduite, pics mémoire abaissés lors de la réorganisation et requêtes de nettoyage disque nettement plus rapides dans `gonavo q`.
+
+- Compression des tailles de fichiers de 64 à 32 bits avec table de débordement pour les fichiers de 4 Gio et plus (précision exacte à l'octet), libération anticipée des anciennes tables pendant la réorganisation de l'index et appel à `IDXGIDevice3::Trim` lorsque le lanceur est masqué et inactif.
+- Accélération de `folder_sizes`, `--sort size`, `--sort modified`, `--max-depth` et des filtres `--in`, `--exclude`, `--no-nested` grâce à des caches plats en bits, un balayage Top-K par phases insensible au pire cas et l'omission du calcul des dossiers lorsque les résultats ne contiennent aucun dossier.
+- Suppression des allocations mémoire par entrée lors du scan MFT et du chargement d'instantanés, et utilisation prioritaire d'un tampon de pile de 16 Kio pour les lectures incrémentales du journal USN.
+
+### Deutsch
+
+Geringerer RAM-Verbrauch, niedrigere Arbeitsspeicherspitzen beim Neuaufbau und deutlich schnellere Speicheranalyse-Abfragen in `gonavo q`.
+
+- Dateigrößen wurden von 64 auf 32 Bit komprimiert, ergänzt durch eine Überlauftabelle für Dateien ab 4 GiB (bytegenaue 64-Bit-Werte bleiben erhalten); alte Indextabellen werden beim Neuordnen früher freigegeben und der ausgeblendete Launcher ruft im Leerlauf `IDXGIDevice3::Trim` auf.
+- `folder_sizes`, `--sort size`, `--sort modified`, `--max-depth` sowie `--in`, `--exclude` und `--no-nested` wurden durch cachefreundliche flache Bit-Caches, phasenweises Top-K-Scannen ohne Worst-Case-Einbruch und das Überspringen der Ordnergrößenberechnung bei reinen Dateitreffern beschleunigt.
+- Heap-Allokationen pro Eintrag beim MFT-Scan und Laden von Snapshots wurden entfernt; inkrementelle USN-Journal-Lesevorgänge nutzen zunächst einen 16-KiB-Stackpuffer.
+
 ## v0.2.33
 
 ### Tiếng Việt

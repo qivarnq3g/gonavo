@@ -35,7 +35,7 @@ dependencies = [
 
 [[package]]
 name = "gonavo"
-version = "0.2.33"
+version = "0.2.34"
 dependencies = [
  "flate2",
  "memchr",

@@ -336,8 +336,10 @@ pub fn serve(log: bool) -> io::Result<()> {
                     .count();
                 let drive_budget = RESPONSE_LIMIT / active_drives.max(1);
                 let needs_meta = parsed.want_meta || parsed.filter.needs_meta();
-                let needs_folder_sizes = parsed.filter.kind != EntryKind::Files
-                    && (parsed.want_meta || parsed.filter.needs_size());
+                let query_needs_folder_sizes =
+                    parsed.filter.kind != EntryKind::Files && parsed.filter.needs_size();
+                let display_wants_folder_sizes =
+                    parsed.filter.kind != EntryKind::Files && parsed.want_meta;
                 let ranked = each_drive(&mut drives, |drive| -> io::Result<Found> {
                     if target_letter.is_some_and(|letter| drive.letter != letter)
                         || drive_excluded(drive.letter)
@@ -364,6 +366,11 @@ pub fn serve(log: bool) -> io::Result<()> {
                             Scope::Missing => return Ok(found),
                         },
                     };
+                    if parsed.filter.exact
+                        && !index.has_exact_match(catalog, parsed.query, parsed.filter.kind)
+                    {
+                        return Ok(found);
+                    }
                     let _identity = endpoint.impersonate(client)?;
                     let Ok(mut root) = Root::open(&drive.volume.key) else {
                         return Ok(found);
@@ -380,7 +387,7 @@ pub fn serve(log: bool) -> io::Result<()> {
                     }
                     let drive_filter =
                         drive_query_filter(drive.letter, index, catalog, &parsed, under);
-                    let folder_sizes = needs_folder_sizes
+                    let mut folder_sizes = query_needs_folder_sizes
                         .then(|| catalog.folder_sizes(under, &drive_filter.exclude));
                     let initial_budget = v2_candidate_budget(parsed.limit, drive_filter.sort);
                     let slots = index.query_filtered(
@@ -390,6 +397,16 @@ pub fn serve(log: bool) -> io::Result<()> {
                         &drive_filter,
                         folder_sizes.as_ref(),
                     );
+                    if folder_sizes.is_none()
+                        && display_wants_folder_sizes
+                        && slots.iter().any(|&slot| {
+                            catalog
+                                .entry_meta(slot)
+                                .is_some_and(|(directory, _, _)| directory)
+                        })
+                    {
+                        folder_sizes = Some(catalog.folder_sizes(under, &drive_filter.exclude));
+                    }
                     let prefix = format!("{}\\", drive.name());
                     let returned = visible_v2_response(
                         &mut root,
@@ -476,7 +493,13 @@ pub fn serve(log: bool) -> io::Result<()> {
                         }
                         let _identity = endpoint.impersonate(client)?;
                         if let Ok(mut root) = Root::open(&drive.volume.key) {
-                            let folder_sizes = needs_folder_sizes
+                            let has_dirs = display_wants_folder_sizes
+                                && slots.iter().any(|&slot| {
+                                    catalog
+                                        .entry_meta(slot)
+                                        .is_some_and(|(directory, _, _)| directory)
+                                });
+                            let folder_sizes = has_dirs
                                 .then(|| catalog.folder_sizes(under, &drive_filter.exclude));
                             visible_v2_response(
                                 &mut root,
@@ -999,7 +1022,7 @@ fn candidate_budget(limit: usize) -> usize {
 
 fn v2_candidate_budget(limit: usize, sort: SortBy) -> usize {
     if sort != SortBy::Name {
-        limit.saturating_mul(4).saturating_add(512).min(8192)
+        limit.saturating_mul(2).saturating_add(64).min(4096)
     } else {
         candidate_budget(limit)
     }

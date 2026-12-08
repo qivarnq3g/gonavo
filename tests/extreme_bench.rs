@@ -4,6 +4,7 @@ use gonavo::catalog::{
     Catalog, EntryKind, FILE_CREATE, FILE_DELETE, Query, QueryFilter, RENAME_NEW_NAME, Record,
     SortBy,
 };
+use gonavo::cli;
 use gonavo::fuzzy;
 use gonavo::i18n::{ALL_SETTINGS, LanguageSetting};
 use gonavo::launcher::{self, Candidate, Kind};
@@ -351,8 +352,10 @@ fn bench_fuzz_10k_adversarial_and_50_churn_cycles() {
         let _ = fuzzy::score_tokens(&[parsed.text.as_bytes()], b"visual studio code");
         let _ = Settings::parse(&s);
         let _ = GlassStyle::parse(&s);
+        let _ = cli::parse_size(&s);
         if i % 10 == 0 {
             let _ = launcher::ranked_with(&s, sample_apps.iter(), &learned, &usage);
+            let _ = cli::parse(&[OsString::from("--files"), OsString::from(&s)]);
         }
     }
     let fuzz_ms = fuzz_start.elapsed().as_millis();
@@ -370,13 +373,26 @@ fn bench_fuzz_10k_adversarial_and_50_churn_cycles() {
     for cycle in 0..50u64 {
         let base_id = 500_000 + cycle * 2_000;
         for i in 0..1_000u64 {
-            catalog.apply(make_record(
-                base_id + i,
-                24,
-                false,
-                &format!("cycle_{cycle}_file_{i}.txt"),
-                FILE_CREATE,
-            ));
+            let size = if i < 20 {
+                (5 + (i % 4)) << 30
+            } else {
+                (i + 1) * 512
+            };
+            catalog.apply(Record {
+                id: base_id + i,
+                parent: 24,
+                reason: FILE_CREATE,
+                directory: false,
+                name: format!("cycle_{cycle}_file_{i}.txt")
+                    .encode_utf16()
+                    .collect(),
+                size,
+                modified: 1_750_000_000 + cycle as u32,
+            });
+        }
+        for i in 0..20u64 {
+            catalog.set_size(base_id + i, 1024);
+            catalog.set_size(base_id + i, 9u64 << 30);
         }
         for i in 0..1_000u64 {
             catalog.apply(make_record(
@@ -545,5 +561,275 @@ fn bench_1m_disk_cleanup_queries() {
     eprintln!(
         "[CLEANUP 1M] top50_files={}us folder_sizes={}us top_dirs_d1={}us exact_no_nested={}us",
         top_files_us, folder_sizes_us, top_dirs_us, exact_us
+    );
+}
+
+#[test]
+#[ignore]
+fn bench_1m_files_100k_dirs_realistic_tree() {
+    const GIB: u64 = 1 << 30;
+    let (_, base_priv) = current_mem_mb();
+    let build_start = Instant::now();
+    let mut catalog = Catalog::new(21, 9000);
+    let roots = [
+        (20u64, "Windows"),
+        (21, "Program Files"),
+        (22, "Users"),
+        (23, "Projects"),
+        (24, "Games"),
+        (25, "Temp"),
+        (26, "Data"),
+        (27, "Media"),
+        (28, "Backups"),
+        (29, "Tools"),
+    ];
+    for &(id, name) in &roots {
+        catalog.insert_link(make_record(id, 5, true, name, 0));
+    }
+    let mut dir_ids = Vec::with_capacity(100_000);
+    let mut next_id = 100u64;
+    let mut l2 = Vec::with_capacity(1_000);
+    for i in 0..1_000u64 {
+        let parent = roots[(i as usize) % 9].0;
+        let parent = if parent == 25 { 26 } else { parent };
+        let id = next_id;
+        next_id += 1;
+        let name = if parent == 23 && i % 5 == 0 {
+            "node_modules".to_owned()
+        } else {
+            format!("sub_{i:04}")
+        };
+        catalog.insert_link(make_record(id, parent, true, &name, 0));
+        l2.push(id);
+        dir_ids.push(id);
+    }
+    let mut l3 = Vec::with_capacity(10_000);
+    for i in 0..10_000u64 {
+        let parent = l2[(i as usize) % l2.len()];
+        let id = next_id;
+        next_id += 1;
+        let name = if i % 40 == 0 {
+            "node_modules".to_owned()
+        } else {
+            format!("pkg_{i:05}")
+        };
+        catalog.insert_link(make_record(id, parent, true, &name, 0));
+        l3.push(id);
+        dir_ids.push(id);
+    }
+    for i in 0..89_000u64 {
+        let parent = l3[(i as usize) % l3.len()];
+        let id = next_id;
+        next_id += 1;
+        catalog.insert_link(make_record(id, parent, true, &format!("leaf_{i:05}"), 0));
+        dir_ids.push(id);
+    }
+    let mut temp_dirs = vec![25u64];
+    for i in 0..10u64 {
+        let id = next_id;
+        next_id += 1;
+        catalog.insert_link(make_record(id, 25, true, &format!("tmp_{i}"), 0));
+        temp_dirs.push(id);
+    }
+    let mut expected_temp_bytes = 0u64;
+    for i in 0..200u64 {
+        let id = next_id;
+        next_id += 1;
+        let size = (i + 1) * 100_000;
+        expected_temp_bytes += size;
+        let modified = if i < 150 {
+            1_720_000_000 + i as u32
+        } else {
+            1_795_000_000 + i as u32
+        };
+        catalog.insert_link(Record {
+            id,
+            parent: temp_dirs[(i as usize) % temp_dirs.len()],
+            reason: 0,
+            directory: false,
+            name: format!("temp_blob_{i:03}.tmp").encode_utf16().collect(),
+            size,
+            modified,
+        });
+    }
+    let file_base = next_id + 10;
+    for i in 0..1_000_000u64 {
+        let parent = dir_ids[(i as usize) % dir_ids.len()];
+        let size = if i < 20 {
+            (5 + i) * GIB
+        } else if i % 20 == 0 {
+            0
+        } else {
+            ((i * 2654435761) % 512_000) + 128
+        };
+        let modified = 1_700_000_000u32 + (i % 95_000_000) as u32;
+        catalog.insert_link(Record {
+            id: file_base + i,
+            parent,
+            reason: 0,
+            directory: false,
+            name: format!("file_{i:07}.dat").encode_utf16().collect(),
+            size,
+            modified,
+        });
+    }
+    for i in 0..500u64 {
+        catalog.insert_link(Record {
+            id: file_base + 100 + i,
+            parent: dir_ids[(i as usize * 7) % dir_ids.len()],
+            reason: 0,
+            directory: false,
+            name: format!("hardlink_{i:03}.dat").encode_utf16().collect(),
+            size: 0,
+            modified: 0,
+        });
+    }
+    catalog.remove_unreachable();
+    let index = catalog.search_index();
+    let build_ms = build_start.elapsed().as_millis();
+    let (_, after_priv) = current_mem_mb();
+    let (files, dirs) = catalog.counts();
+    assert!(files >= 1_000_000 && dirs >= 100_000);
+
+    let t_fs = Instant::now();
+    let fsizes = catalog.folder_sizes(None, &[]);
+    let fs_us = t_fs.elapsed().as_micros();
+    assert_eq!(
+        fsizes.get(catalog.slot_of_id(25).unwrap()),
+        expected_temp_bytes
+    );
+
+    let t_d1 = Instant::now();
+    let d1 = index.query_filtered(
+        &catalog,
+        "",
+        20,
+        &QueryFilter {
+            kind: EntryKind::Folders,
+            max_depth: Some(1),
+            sort: SortBy::Size,
+            ..Default::default()
+        },
+        Some(&fsizes),
+    );
+    let d1_us = t_d1.elapsed().as_micros();
+    assert_eq!(d1.len(), 10);
+
+    let t_d2 = Instant::now();
+    let d2 = index.query_filtered(
+        &catalog,
+        "",
+        20,
+        &QueryFilter {
+            kind: EntryKind::Folders,
+            max_depth: Some(2),
+            sort: SortBy::Size,
+            ..Default::default()
+        },
+        Some(&fsizes),
+    );
+    let d2_us = t_d2.elapsed().as_micros();
+    assert_eq!(d2.len(), 20);
+
+    let t_top50 = Instant::now();
+    let top50 = index.query_filtered(
+        &catalog,
+        "",
+        50,
+        &QueryFilter {
+            kind: EntryKind::Files,
+            sort: SortBy::Size,
+            ..Default::default()
+        },
+        None,
+    );
+    let top50_us = t_top50.elapsed().as_micros();
+    assert_eq!(top50.len(), 50);
+    assert_eq!(catalog.entry_meta(top50[0]).unwrap().1, 24 * GIB);
+
+    let t_mod = Instant::now();
+    let newest50 = index.query_filtered(
+        &catalog,
+        "",
+        50,
+        &QueryFilter {
+            kind: EntryKind::Any,
+            sort: SortBy::Modified,
+            ..Default::default()
+        },
+        None,
+    );
+    let mod_us = t_mod.elapsed().as_micros();
+    assert_eq!(newest50.len(), 50);
+
+    let t_temp = Instant::now();
+    let temp_old = index.query_filtered(
+        &catalog,
+        "",
+        20,
+        &QueryFilter {
+            kind: EntryKind::Files,
+            under: Some(25),
+            modified_before: Some(1_750_000_000),
+            sort: SortBy::Size,
+            ..Default::default()
+        },
+        None,
+    );
+    let temp_us = t_temp.elapsed().as_micros();
+    assert_eq!(temp_old.len(), 20);
+    assert_eq!(catalog.entry_meta(temp_old[0]).unwrap().1, 150 * 100_000);
+
+    let t_ex = Instant::now();
+    let ex_top50 = index.query_filtered(
+        &catalog,
+        "",
+        50,
+        &QueryFilter {
+            kind: EntryKind::Files,
+            exclude: vec![24],
+            sort: SortBy::Size,
+            ..Default::default()
+        },
+        None,
+    );
+    let ex_us = t_ex.elapsed().as_micros();
+    assert_eq!(ex_top50.len(), 50);
+
+    let t_nm = Instant::now();
+    let nm = index.query_filtered(
+        &catalog,
+        "node_modules",
+        50,
+        &QueryFilter {
+            kind: EntryKind::Folders,
+            exact: true,
+            no_nested: true,
+            sort: SortBy::Size,
+            ..Default::default()
+        },
+        Some(&fsizes),
+    );
+    let nm_us = t_nm.elapsed().as_micros();
+    assert!(!nm.is_empty());
+
+    let delta_priv = (after_priv - base_priv).max(0.0);
+    let total = files + dirs;
+    eprintln!(
+        "[REALISTIC 1M+100kD] items={} (files={}, dirs={}) build={}ms delta_priv={:.1}MB (~{:.0}B/item) | fs={}us d1={}us d2={}us top50={}us newest50={}us temp_old={}us excl_top50={}us nm_exact={}us",
+        total,
+        files,
+        dirs,
+        build_ms,
+        delta_priv,
+        (delta_priv * 1024.0 * 1024.0) / total as f64,
+        fs_us,
+        d1_us,
+        d2_us,
+        top50_us,
+        mod_us,
+        temp_us,
+        ex_us,
+        nm_us
     );
 }

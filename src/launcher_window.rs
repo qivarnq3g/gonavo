@@ -1627,6 +1627,9 @@ impl Ui {
             icons.retain(|key, _| key.starts_with("glyph:") || key.starts_with("app:"));
             icons.shrink_to_fit();
         }
+        if let Some(scene) = self.scene.borrow().as_ref() {
+            scene.trim();
+        }
         broker::compact_heap();
     }
 

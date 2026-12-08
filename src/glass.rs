@@ -29,7 +29,8 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter, IDXGIDevice, IDXGIFactory1,
+    CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter, IDXGIDevice, IDXGIDevice3,
+    IDXGIFactory1,
 };
 use windows::Win32::System::WinRT::Composition::{
     ICompositionDrawingSurfaceInterop, ICompositionGraphicsDeviceInterop,
@@ -70,6 +71,7 @@ pub struct Scene {
     compositor: Compositor,
     _target: DesktopWindowTarget,
     graphics: CompositionGraphicsDevice,
+    dxgi: RefCell<Option<IDXGIDevice3>>,
     _surface: CompositionDrawingSurface,
     root: ContainerVisual,
     layers: Vec<Layer>,
@@ -129,10 +131,11 @@ impl Scene {
                 color: Color::default(),
             });
         }
+        let (d2d, dxgi) = direct2d()?;
         let graphics = unsafe {
             compositor
                 .cast::<ICompositorInterop>()?
-                .CreateGraphicsDevice(&direct2d()?)
+                .CreateGraphicsDevice(&d2d)
         }?;
         let surface = graphics.CreateDrawingSurface(
             Size {
@@ -155,6 +158,7 @@ impl Scene {
             compositor,
             _target: target,
             graphics,
+            dxgi: RefCell::new(dxgi),
             _surface: surface,
             root,
             layers: built,
@@ -262,10 +266,19 @@ impl Scene {
     }
 
     pub fn recover(&self) -> Result<()> {
+        let (d2d, dxgi) = direct2d()?;
         unsafe {
             self.graphics
                 .cast::<ICompositionGraphicsDeviceInterop>()?
-                .SetRenderingDevice(&direct2d()?)
+                .SetRenderingDevice(&d2d)
+        }?;
+        self.dxgi.replace(dxgi);
+        Ok(())
+    }
+
+    pub fn trim(&self) {
+        if let Some(dxgi) = self.dxgi.borrow().as_ref() {
+            unsafe { dxgi.Trim() };
         }
     }
 
@@ -437,7 +450,7 @@ fn display_adapter() -> Option<IDXGIAdapter> {
     None
 }
 
-fn direct2d() -> Result<ID2D1Device> {
+fn direct2d() -> Result<(ID2D1Device, Option<IDXGIDevice3>)> {
     let device = display_adapter()
         .and_then(|adapter| create_d3d(Some(&adapter), D3D_DRIVER_TYPE_UNKNOWN).ok())
         .or_else(|| {
@@ -446,9 +459,12 @@ fn direct2d() -> Result<ID2D1Device> {
                 .find_map(|driver| create_d3d(None, driver).ok())
         })
         .ok_or_else(windows::core::Error::from_thread)?;
+    let dxgi: IDXGIDevice = device.cast()?;
+    let dxgi3 = dxgi.cast::<IDXGIDevice3>().ok();
     let factory: ID2D1Factory1 =
         unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }?;
-    unsafe { factory.CreateDevice(&device.cast::<IDXGIDevice>()?) }
+    let d2d = unsafe { factory.CreateDevice(&dxgi) }?;
+    Ok((d2d, dxgi3))
 }
 
 fn create_d3d(adapter: Option<&IDXGIAdapter>, driver: D3D_DRIVER_TYPE) -> Result<ID3D11Device> {
