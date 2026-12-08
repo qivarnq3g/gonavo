@@ -84,6 +84,53 @@ End-to-end tests in which each command-line query timing includes starting `gona
 | Hard memory cap (Windows job object) | `JOB_OBJECT_LIMIT_PROCESS_MEMORY` | `gonavo query` passes with a 4 MB cap (40 ms); the 100k stress suite passes with a 16 MB cap (167 ms) |
 | Live USN propagation on `D:` | One probe each for create, rename and delete, then a command-line query | Delete 48 ms, create 54 ms, rename 71 ms |
 
+## 4. Command-line search vs disk walkers
+
+Measured on 2026-12-08 on the same laptop (`C:` and `D:`, 1,484,913 files listed by `rg --files --hidden --no-ignore C:\ D:\` in a 204.5 s warmup pass). All timings are end-to-end wall clock from Python `subprocess.run` (or PowerShell `Stopwatch` for `Get-ChildItem`), including process startup and, for Gonavo, per-user NTFS permission checks.
+
+### Same-pass disk-walker baseline (v0.2.30)
+
+Captured sequentially right after the warmup pass. Free physical memory dropped from 4.08 GB before the run to 0.77 GB after the full-drive scans warmed the OS file cache. In v0.2.30, `gonavo q` still shared the search window's ranking caps (max 2 duplicate names and 20 results total).
+
+| Scenario | Method | Sample | Median | Matches |
+|---|---|---|---|---|
+| Whole PC: `operator-contract.md` (3 copies on disk) | `gonavo q` (v0.2.30) | `n = 5` | 26.6 ms | 2 |
+| Same | `rg --files --hidden --no-ignore -g` | `n = 1` | 10,922.9 ms | 3 |
+| Same | `rg --files -g` (default ignore/hidden rules) | `n = 1` | 31,943.2 ms | 1 |
+| Same | `cmd /c dir /s /b /a` | `n = 1` | 63,137.8 ms | 3 |
+| Same | GNU `find /c /d -iname` | `n = 1` | 99,833.1 ms | 2 (re-run: 98.0 s, 3) |
+| Same | PowerShell `Get-ChildItem -Recurse -Force -Filter` | `n = 1` | 161,471.6 ms | 3 |
+| Single repo (`D:\Projects\gonavo`): `launcher_window.rs` | `gonavo q` (v0.2.30) | `n = 5` | 26.3 ms | 1 |
+| Same | `rg --files -g` | `n = 5` | 35.7 ms | 1 |
+| Same | `cmd /c dir /s /b /a` | `n = 3` | 274.7 ms | 1 |
+| Same | PowerShell `Get-ChildItem -Recurse -Force -Filter` | `n = 3` | 596.6 ms | 1 |
+| Same | GNU `find` | `n = 3` | 715.3 ms | 1 |
+| Whole PC: `*.mp4` | `gonavo q .mp4 -n 1000` (v0.2.30) | `n = 3` | 33.3 ms | 20 |
+| Same | `rg --files --hidden --no-ignore -g *.mp4` | `n = 1` | 44,446.9 ms | 636 |
+
+An empty `powershell -NoProfile -ExecutionPolicy Bypass -File` invocation alone took a median of 171.6 ms (`n = 5`).
+
+### v0.2.31 live CLI measurements
+
+Measured on the same day after installing v0.2.31 (which decoupled CLI ranking from the search window, raised the limit to 1,000 per drive and added server-side `--in` and `--files`/`--folders` filtering):
+
+| Command | Sample | Median | Matches |
+|---|---|---|---|
+| `gonavo q operator-contract.md -n 50` | `n = 5` | 20.2 ms | 3 (all copies) |
+| `gonavo q --folders agentconfig -n 50` | `n = 5` | 24.1 ms | 50 |
+| `gonavo q .mp4 -n 1000` | `n = 5` | 63.9 ms | 633 across `C:` and `D:` |
+| `gonavo q --in . HEAD` (in `D:\Projects\gonavo`) | `n = 5` | 30.1 ms | 20 (`.git\HEAD` first) |
+| `gonavo q --in . in: ranked_with .rs` | `n = 3` | 40.1 ms | 6 |
+| `gonavo q bao cao .pdf --json` | `n = 5` | 19.3 ms | 2 (accent-insensitive, ASCII JSON) |
+
+Same-minute paired comparison inside `D:\Projects\gonavo` (`n = 5` each, v0.2.31 vs `ripgrep`):
+
+| Query | `gonavo q --in .` | `ripgrep --files` | Notes |
+|---|---|---|---|
+| `launcher_window.rs` | 16.9 ms (1) | 21.3 ms (1) | Same file |
+| `main.rs` | 19.0 ms (4) | 30.1 ms (1) | `gonavo` includes gitignored `target/` paths ranked after `src\main.rs` |
+| `.rs` (`-n 100` / `-g *.rs`) | 16.8 ms (44) | 24.3 ms (37) | `gonavo` includes gitignored `.rs` files |
+
 ## Reproduce
 
 Run the engine stress suite and regenerate the charts from a PowerShell prompt in the repository root:

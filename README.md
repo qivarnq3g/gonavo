@@ -19,6 +19,7 @@
 <p align="center">
   <a href="https://github.com/qivarnq3g/gonavo/releases/latest">Download</a> ·
   <a href="#using-gonavo">Usage</a> ·
+  <a href="#command-line">Command line</a> ·
   <a href="#keyboard-shortcuts">Shortcuts</a> ·
   <a href="#privacy">Privacy</a> ·
   <a href="docs/benchmarks.md">Benchmarks</a> ·
@@ -39,9 +40,9 @@ Press `Alt+Space` anywhere in Windows, type a few letters and press `Enter`. Gon
 - Instant file search on every NTFS drive. A small Windows service reads the NTFS Master File Table directly and follows the USN change journal, so new, renamed and deleted files show up within a fraction of a second, with no slow rescans.
 - Forgiving search. Initials and fragments work (`vsc` finds Visual Studio Code, `ae` finds Adobe After Effects), accents are optional (`bao cao` finds "Báo cáo"), a dotted extension filters by file type (`report .pdf`), and Gonavo remembers which result you chose for each search.
 - One box for everyday tasks. Calculate, convert units and number bases, open websites and folders, search YouTube, Google Maps, Wikipedia or GitHub, lock or restart the PC, and search inside documents.
-- Works from the terminal. `gonavo q report .pdf` prints the best matches in about 20 ms from any terminal, with JSON output and clear exit codes for scripts and AI agents.
+- Works from the terminal. `gonavo q` searches the same live index in about 20 ms from any terminal, with `--in <dir>` folder scoping, up to 1,000 results per drive, ASCII-safe JSON output and grep-style exit codes for scripts and AI agents.
 - Respects Windows permissions. The service checks every result against your account's NTFS permissions, so a standard user only sees files that account is allowed to see.
-- Native and light. Built with Rust on Win32, Direct2D and Windows.UI.Composition: two executables of about 2.5 MB, no .NET or Visual C++ runtime to install, and a Liquid Glass look that falls back to plain colors and software rendering on machines without blur or a GPU.
+- Native and light. Built with Rust on Win32, Direct2D and Windows.UI.Composition: two executables of 2.5 to 2.8 MB, no .NET or Visual C++ runtime to install, and a Liquid Glass look that falls back to plain colors and software rendering on machines without blur or a GPU.
 - Speaks your language. English, Tiếng Việt, 简体中文, 日本語, Русский, 한국어, Español, Français and Deutsch, following the Windows display language by default.
 
 ## Install
@@ -160,7 +161,7 @@ Gonavo connects to the internet only in these cases:
 | Update checks, on by default | Once a day, and when you click Check for Updates, Gonavo asks the GitHub API (`api.github.com`) for the latest release | Settings > Updates > Check for updates automatically |
 | Actions you choose | Opening a web result passes its address to your default browser. Installing an update downloads it from GitHub Releases | Not needed |
 
-Setup shows this notice before it installs and lets you turn off web suggestions, update checks or both for your Windows account. Silent installs, the PowerShell installer and built-in updates keep your current settings. You can also turn both off from PowerShell with `& "$env:ProgramFiles\Gonavo\gonavo.exe" disable web-suggestions update-check`, and `enable` turns them back on.
+Setup shows this notice before it installs and lets you turn off web suggestions, update checks or both for your Windows account. Silent installs, the PowerShell installer and built-in updates keep your current settings. You can also turn both off from any terminal with `gonavo disable web-suggestions update-check`, and `enable` turns them back on.
 
 Browser bookmarks are read from the local browser profile folders when the search window opens, are never sent anywhere, and are dropped from memory 15 seconds after the window closes. Update status (the last check time, the newest release found and its notes) is kept in `update.ini` next to `settings.ini`.
 
@@ -177,7 +178,19 @@ Measured on one Windows 11 laptop with two NVMe SSDs:
 
 ![Gonavo and Everything 1.4 on the same drive: query latency, initial index time and memory](assets/bench-everything.svg)
 
-Gonavo was faster on 899 of the 900 paired queries and returned the same paths in the same order as Everything, which in turn used less memory. The installed service in v0.2.27, indexing two drives, answered 1,440 queries with a median of 3.2 ms and a 95th percentile of 10.3 ms, including the permission check; v0.2.26, measured the same day, took 9.6 ms and 30.1 ms. The search index needs about 52 bytes of memory per indexed item. Methods, sample sizes and the full results are in [docs/benchmarks.md](docs/benchmarks.md).
+Gonavo was faster on 899 of the 900 paired queries and returned the same paths in the same order as Everything, which in turn used less memory. The installed service in v0.2.27, indexing two drives, answered 1,440 queries with a median of 3.2 ms and a 95th percentile of 10.3 ms, including the permission check; v0.2.26, measured the same day, took 9.6 ms and 30.1 ms. The search index needs about 52 bytes of memory per indexed item.
+
+### Command-line search vs disk walkers
+
+Measured on the same two-drive laptop (`C:` and `D:`, about 1.48 million files, warm OS file cache), including process startup and per-user NTFS permission checks:
+
+| Workload | `gonavo q` (v0.2.31) | `ripgrep` | `cmd dir /s` | PowerShell `Get-ChildItem` |
+|---|---|---|---|---|
+| Find one file anywhere on `C:` and `D:` (`operator-contract.md`, 3 copies) | 20.2 ms (3/3) | 10.9 s (`--hidden --no-ignore`, 3/3) | 63.1 s (3/3) | 161.5 s (3/3) |
+| List all `.mp4` files across `C:` and `D:` | 63.9 ms (633 files) | 44.4 s (`--hidden --no-ignore`, 636 files) | - | - |
+| Find one file inside one repo (`launcher_window.rs`) | 16.9 ms (`--in .`) | 21.3 ms (same-minute pair) | 274.7 ms | 596.6 ms |
+
+Full-disk walks also pushed free physical RAM from 4.08 GB down to 0.77 GB during the run, while `gonavo q` queries the existing in-memory index without touching the disk. The cross-drive v0.2.31 rows and the disk-walker rows were captured in separate passes on the same day, so treat cross-drive ratios as order-of-magnitude. Methods, sample sizes, same-pass baselines and the full results are in [docs/benchmarks.md](docs/benchmarks.md).
 
 ## How it works
 
@@ -209,13 +222,13 @@ Source layout, all under `src/`:
 
 | Area | Files |
 |---|---|
-| File index | `ntfs.rs` (Master File Table and USN journal), `catalog.rs` (index and name search), `fuzzy.rs` (fzf-style scoring) |
-| Service and queries | `service.rs`, `broker.rs`, `pipe.rs`, `visibility.rs` (permission check) |
+| File index | `ntfs.rs` (Master File Table and USN journal), `catalog.rs` (index, scoping and name search), `fuzzy.rs` (fzf-style scoring) |
+| Service and command line | `service.rs`, `broker.rs`, `pipe.rs`, `visibility.rs` (permission check), `cli.rs` (`gonavo query`) |
 | Search window | `launcher_window.rs`, `launcher.rs`, `usage.rs`, `menu.rs`, `shell.rs`, `icons.rs` |
 | Built-in tools | `calc.rs`, `content.rs`, `web.rs`, `bookmarks.rs`, `actions.rs` |
 | Look | `glass.rs`, `symbols.rs`, `icon_art.rs`, `logo.rs` |
 | Settings, updates and languages | `settings.rs`, `settings_window.rs`, `update.rs`, `notes.rs`, `json.rs`, `i18n.rs` |
-| Entry points | `main.rs` (command line and service), `bin/gonavo-launcher.rs` (search window without a console) |
+| Entry points | `lib.rs`, `main.rs` (command line and service), `bin/gonavo-launcher.rs` (search window without a console) |
 
 ## Command line
 
@@ -225,35 +238,49 @@ Setup adds `C:\Program Files\Gonavo` to `PATH`, so `gonavo` works in any termina
 
 | Command | Prints |
 |---|---|
-| `gonavo q report .pdf` | The best matching PDF files, one path per line |
+| `gonavo q report .pdf` | The best matching PDF files across all indexed drives, one path per line |
 | `gonavo q --in . main.rs` | Files named `main.rs` inside the current folder |
+| `gonavo q .mp4 -n 1000` | Up to 1,000 `.mp4` files per drive across the PC |
 | `gonavo q -n 1 settings.json` | Only the best match |
 | `gonavo q --folders projects` | Only folders |
-| `gonavo q in: invoice 2026 .docx` | Word documents that contain the text |
-| `gonavo q report .pdf --json` | A JSON array for scripts |
+| `gonavo q --in . in: invoice .docx` | Word documents inside the current folder that contain the text |
+| `gonavo q report .pdf --json` | A JSON array with size and modification time for scripts |
 
 `q` is short for `query`. Search words need no quotes, and options can go before or after them.
 
 | Option | Effect |
 |---|---|
 | `.pdf .docx` | Keep only these extensions. Several extensions mean any of them |
-| `in: <text>` | Look inside documents (Office, text and source code). This is best effort: it reads a limited set of likely files, Desktop, Documents and Downloads first, for up to 2.5 seconds (or the folder given to `--in`) |
-| `--in <dir>` | Limit search to one local NTFS folder (supports relative paths such as `.`) |
-| `-n`, `--limit <N>` | Print at most N results. The default is 20 (up to 1000 per drive) |
-| `--files`, `--folders` | Print only files, or only folders |
+| `in: <text>` | Look inside documents (Office, text and source code). Best effort: reads a limited set of likely files (Desktop, Documents and Downloads first, or the folder given to `--in`) for up to 2.5 seconds |
+| `--in <dir>` | Limit search to one local NTFS folder (supports relative paths such as `.`; filtered inside the service before applying `-n`) |
+| `-n`, `--limit <N>` | Print at most N results. The default is 20 (up to 1,000 per drive) |
+| `--files`, `--folders` | Print only files, or only folders (filtered inside the service) |
 | `--json` | Print a JSON array of objects with `path`, `name`, `type` (`file` or `folder`), `size` in bytes (`null` for folders), `modified` in UTC (ISO 8601) and, for `in:`, `snippet`. Characters outside ASCII are written as `\uXXXX`, so every JSON reader gets the names right |
 | `--` | Treat everything after it as search words, for names that start with `-` |
 
-Results come best match first, up to 1000 per drive, keeping duplicate filenames and ranking cleaner paths ahead of build or cache folders. Drives excluded in Settings are skipped unless `--in` points to a folder on them. The exit status is `0` when something was found, `1` when nothing matched and `2` on an error, such as the service not running. `gonavo --help` lists everything, in English or Vietnamese to match the interface language.
+Results come best match first, up to 1,000 per drive, keeping duplicate filenames and ranking cleaner paths ahead of build or cache folders. Drives excluded in Settings are skipped unless `--in` points to a folder on them. The exit status is `0` when something was found, `1` when nothing matched and `2` on an error, such as the service not running. `gonavo --help` lists everything, in English or Vietnamese to match the interface language.
 
-Plain output is UTF-8. PowerShell decodes the output of other programs with `[Console]::OutputEncoding`, which is a legacy code page on many PCs, so names with accents or other scripts can come out garbled when you store the results in a variable. Use `--json` with `ConvertFrom-Json`, or run `[Console]::OutputEncoding = [Text.Encoding]::UTF8` first.
+Example `--json` output (non-ASCII characters escaped as `\uXXXX`):
+
+```json
+[
+{"path":"D:\\reports\\B\u00e1o c\u00e1o.pdf","name":"B\u00e1o c\u00e1o.pdf","type":"file","size":482910,"modified":"2026-12-08T04:46:05Z"}
+]
+```
+
+Plain output is UTF-8. PowerShell decodes the output of other programs with `[Console]::OutputEncoding`, which is a legacy code page on many PCs, so names with accents or other scripts can come out garbled when stored in a variable. Use `--json` with `ConvertFrom-Json` (`gonavo q bao cao .pdf --json | ConvertFrom-Json`), or run `[Console]::OutputEncoding = [Text.Encoding]::UTF8` first.
 
 ### Scripts and AI agents
 
-An AI coding agent can call `gonavo q` instead of writing a script that walks the disk with `Get-ChildItem -Recurse`. One call takes about 20 ms on a laptop, most of it Windows starting the process. To let an agent know, add a line like this to its instructions file, such as `AGENTS.md`:
+`gonavo q` is built to complement, not replace, repository search tools:
+
+- Use `gonavo q` to locate files or folders across drives, search large directory trees, list files by extension, match Vietnamese names without accents, or look inside Office documents (`--in <dir> in: <text> .docx`).
+- Keep using `ripgrep` or built-in glob and grep tools for `.gitignore`-aware path globs inside small repositories and regex content search inside source code.
+
+To let an AI coding agent know how to use it, add a line like this to its instructions file, such as `AGENTS.md`:
 
 ```text
-To find a file or folder by name anywhere on this PC, run `gonavo q <words> [.ext] [--in <dir>] [-n N] [--files | --folders] [--json]`. It searches a live index of every NTFS drive; exit status 1 means nothing matched. Prefer it over recursive Get-ChildItem or dir /s.
+To find files or folders by name across drives or large directory trees (or with accent-insensitive Vietnamese names), run `gonavo q <words> [.ext] [--in <dir>] [-n N] [--files | --folders] [--json]` instead of walking the disk with Get-ChildItem, dir /s or find. It queries a live NTFS index in about 15 to 65 ms and returns up to 1,000 matches per drive; exit status 1 means nothing matched. Use built-in glob and grep tools for .gitignore-aware globs and source-code content search inside a small repository.
 ```
 
 ### All commands
