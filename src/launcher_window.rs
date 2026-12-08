@@ -2,6 +2,7 @@ use crate::broker;
 use crate::calc;
 use crate::catalog::fold;
 use crate::content;
+use crate::drag::{self, PendingDrag};
 use crate::fuzzy;
 use crate::glass::{Scene, Shape};
 use crate::i18n::{
@@ -54,10 +55,8 @@ use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat, IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-    CoUninitialize,
-};
+use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::System::Variant::{
     VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BSTR, VariantClear,
 };
@@ -442,6 +441,8 @@ struct Ui {
     web_cache: RefCell<HashMap<String, Vec<String>>>,
     unavailable: Cell<bool>,
     menu_open: Cell<bool>,
+    pending_drag: RefCell<Option<PendingDrag>>,
+    dragging: Cell<bool>,
     trace: RefCell<Option<File>>,
 }
 
@@ -501,13 +502,9 @@ pub fn notify_settings_changed() {
 }
 
 pub fn run(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
-    unsafe {
-        CoInitializeEx(None, COINIT_APARTMENTTHREADED)
-            .ok()
-            .map_err(io::Error::other)?
-    };
+    unsafe { OleInitialize(None).map_err(io::Error::other)? };
     let result = run_window(hotkey, visible);
-    unsafe { CoUninitialize() };
+    unsafe { OleUninitialize() };
     result
 }
 
@@ -595,6 +592,8 @@ fn run_window(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
         web_cache: RefCell::new(HashMap::new()),
         unavailable: Cell::new(false),
         menu_open: Cell::new(false),
+        pending_drag: RefCell::new(None),
+        dragging: Cell::new(false),
         trace: RefCell::new(trace),
     });
     let class = wide(CLASS);
@@ -832,6 +831,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
     match message {
         WM_CREATE => return if ui.create_edit() { 0 } else { -1 },
         WM_DPICHANGED => {
+            if ui.dragging.get() {
+                return 0;
+            }
             let bounds = unsafe { &*(l as *const RECT) };
             unsafe {
                 SetWindowPos(
@@ -860,6 +862,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
         WM_ACTIVATE => {
             if w & 0xffff == WA_INACTIVE as usize
                 && !ui.menu_open.get()
+                && !ui.dragging.get()
                 && ui.trace.borrow().is_none()
             {
                 ui.hide();
@@ -879,10 +882,21 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
             return unsafe { DefWindowProcW(hwnd, message, w, l) };
         }
         WM_LBUTTONDOWN => ui.click(point(l)),
-        WM_RBUTTONDOWN => ui.right_press(point(l)),
+        WM_LBUTTONUP => ui.release(point(l)),
+        WM_CAPTURECHANGED | WM_CANCELMODE => ui.cancel_pending_drag(),
+        WM_RBUTTONDOWN => {
+            ui.cancel_pending_drag();
+            ui.right_press(point(l));
+        }
         WM_RBUTTONUP => ui.right_click(point(l)),
-        WM_MOUSEWHEEL => ui.wheel((w >> 16) as u16 as i16),
+        WM_MOUSEWHEEL => {
+            ui.cancel_pending_drag();
+            ui.wheel((w >> 16) as u16 as i16);
+        }
         WM_HOTKEY if w == ID_HOTKEY as usize => {
+            if ui.dragging.get() {
+                return 0;
+            }
             if matches!(ui.presence.get(), Presence::Open | Presence::Opening(_)) {
                 ui.hide();
             } else {
@@ -891,13 +905,21 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
         }
         WORK_DONE => ui.receive(),
         ICON_DONE => ui.receive_icons(),
-        SHOW_LAUNCHER => ui.show(true),
+        SHOW_LAUNCHER => {
+            if !ui.dragging.get() {
+                ui.show(true);
+            }
+        }
         OPEN_SETTINGS => settings_window::open(hwnd),
         settings_window::APPLY => ui.apply_settings(),
         SETTINGS_CHANGED if w == crate::settings::path_key() => ui.apply_settings(),
         settings_window::UPDATE_CHANGED => ui.sync_update(),
         TRAY_EVENT => match (l & 0xffff) as u32 {
-            WM_LBUTTONUP => ui.show(true),
+            WM_LBUTTONUP => {
+                if !ui.dragging.get() {
+                    ui.show(true);
+                }
+            }
             WM_RBUTTONUP | WM_CONTEXTMENU => ui.tray_menu(),
             NIN_BALLOONUSERCLICK => settings_window::open_updates(hwnd),
             _ => {}
@@ -1575,6 +1597,7 @@ impl Ui {
     }
 
     fn hide(&self) {
+        self.cancel_pending_drag();
         if matches!(self.presence.get(), Presence::Hidden | Presence::Closing(_)) {
             return;
         }
@@ -1590,8 +1613,51 @@ impl Ui {
         self.animate();
     }
 
+    fn conceal_for_drag(&self) {
+        self.cancel_pending_drag();
+        self.stop_animation();
+        let hwnd = self.hwnd.get();
+        unsafe {
+            KillTimer(hwnd, CARET_TIMER);
+            KillTimer(hwnd, WEB_DEBOUNCE_TIMER);
+        }
+        self.web_pending.borrow_mut().take();
+        self.cursor.set(None);
+        self.settings_hover.set(false);
+        if let Some(scene) = self.scene.borrow().as_ref() {
+            let _ = scene.set_presence(0.0, 1.0, Vector2 { X: 0.0, Y: 0.0 });
+        }
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        };
+    }
+
+    fn hide_immediately(&self) {
+        self.cancel_pending_drag();
+        self.stop_animation();
+        let hwnd = self.hwnd.get();
+        unsafe {
+            KillTimer(hwnd, CARET_TIMER);
+            KillTimer(hwnd, WEB_DEBOUNCE_TIMER);
+            ShowWindow(hwnd, SW_HIDE);
+            SetTimer(hwnd, IDLE_TRIM_TIMER, IDLE_TRIM_MS, None);
+        }
+        self.web_pending.borrow_mut().take();
+        self.cursor.set(None);
+        self.settings_hover.set(false);
+        self.presence.set(Presence::Hidden);
+    }
+
     fn trim_idle_memory(&self) {
-        if self.presence.get() != Presence::Hidden {
+        if self.presence.get() != Presence::Hidden || self.dragging.get() {
             return;
         }
         {
@@ -1725,6 +1791,7 @@ impl Ui {
     }
 
     fn changed(&self) {
+        self.cancel_pending_drag();
         let start = Instant::now();
         self.sync_field();
         let generation = self.generation.get().wrapping_add(1);
@@ -2899,7 +2966,48 @@ impl Ui {
         dx * dx + dy * dy <= 17.0 * 17.0
     }
 
+    fn cancel_pending_drag(&self) {
+        if self.pending_drag.borrow_mut().take().is_some()
+            && unsafe { GetCapture() } == self.hwnd.get()
+        {
+            unsafe { ReleaseCapture() };
+        }
+    }
+
+    fn begin_drag(&self, path: &Path) {
+        let icon_px = (64.0 * self.scale()).round() as i32;
+        let Ok(data) = drag::file_data_object(path, icon_px) else {
+            return;
+        };
+        let query = self.items_query.borrow().clone();
+        self.dragging.set(true);
+        self.conceal_for_drag();
+        let outcome = drag::run_drag(&data);
+        self.dragging.set(false);
+        self.hide_immediately();
+        if matches!(outcome, Ok(drag::DragOutcome::Dropped)) && !query.trim().is_empty() {
+            let target = path.as_os_str().to_os_string();
+            self.learned.borrow_mut().add(&query, &target);
+            thread::spawn(move || usage::record_learned(&query, &target));
+        }
+    }
+
     fn hover(&self, position: (i32, i32)) {
+        let pending = self.pending_drag.borrow().clone();
+        if let Some(pending) = pending {
+            let dpi = self.dpi.get();
+            let threshold = unsafe {
+                (
+                    GetSystemMetricsForDpi(SM_CXDRAG, dpi).max(6),
+                    GetSystemMetricsForDpi(SM_CYDRAG, dpi).max(6),
+                )
+            };
+            if drag::exceeds_threshold(pending.start, position, threshold) {
+                self.cancel_pending_drag();
+                self.begin_drag(&pending.path);
+            }
+            return;
+        }
         if self.mouse.replace(position) == position {
             return;
         }
@@ -2916,6 +3024,20 @@ impl Ui {
 
     fn click(&self, position: (i32, i32)) {
         if let Some(index) = self.row_at(position) {
+            if !self.searching.get()
+                && let Some(path) = self
+                    .item_at(index)
+                    .and_then(|item| drag::draggable_path(&item))
+            {
+                self.select(index);
+                self.pending_drag.replace(Some(PendingDrag {
+                    index,
+                    start: position,
+                    path,
+                }));
+                unsafe { SetCapture(self.hwnd.get()) };
+                return;
+            }
             self.open(index);
             return;
         }
@@ -2946,6 +3068,23 @@ impl Ui {
             unsafe { SetFocus(self.edit.get()) };
         } else if !self.panel_visible() || y > self.panel_bottom() || y < PANEL_TOP {
             self.hide();
+        }
+    }
+
+    fn release(&self, position: (i32, i32)) {
+        let Some(pending) = self.pending_drag.borrow_mut().take() else {
+            return;
+        };
+        if unsafe { GetCapture() } == self.hwnd.get() {
+            unsafe { ReleaseCapture() };
+        }
+        let same_item = self.row_at(position) == Some(pending.index)
+            && self
+                .item_at(pending.index)
+                .and_then(|item| drag::draggable_path(&item))
+                .is_some_and(|path| path == pending.path);
+        if same_item {
+            self.open(pending.index);
         }
     }
 
@@ -3002,7 +3141,7 @@ impl Ui {
     }
 
     fn render(&self) {
-        if self.scene.borrow().is_none() {
+        if self.scene.borrow().is_none() || self.dragging.get() {
             return;
         }
         let theme = self.theme.get();

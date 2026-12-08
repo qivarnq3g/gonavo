@@ -119,7 +119,7 @@ Searching inside files reads them only when you ask, skips Windows, program and 
   <img src="assets/web.png" width="32%" alt="Gonavo offering a YouTube search for lofi hip hop">
 </p>
 
-Right-click a result, or press `Shift+F10`, for Open file location, Copy, Copy path, Run as administrator, Pin to Quick Access and Properties.
+Right-click a result, or press `Shift+F10`, for Open file location, Copy, Copy path, Run as administrator, Pin to Quick Access and Properties. Drag any file or folder result out of Gonavo to copy or attach it into File Explorer, a browser or a chat app; Gonavo hides automatically once the drag begins.
 
 ## Keyboard shortcuts
 
@@ -224,7 +224,7 @@ Source layout, all under `src/`:
 |---|---|
 | File index | `ntfs.rs` (Master File Table and USN journal), `catalog.rs` (index, scoping and name search), `fuzzy.rs` (fzf-style scoring) |
 | Service and command line | `service.rs`, `broker.rs`, `pipe.rs`, `visibility.rs` (permission check), `cli.rs` (`gonavo query`) |
-| Search window | `launcher_window.rs`, `launcher.rs`, `usage.rs`, `menu.rs`, `shell.rs`, `icons.rs` |
+| Search window | `launcher_window.rs`, `launcher.rs`, `drag.rs`, `usage.rs`, `menu.rs`, `shell.rs`, `icons.rs` |
 | Built-in tools | `calc.rs`, `content.rs`, `web.rs`, `bookmarks.rs`, `actions.rs` |
 | Look | `glass.rs`, `symbols.rs`, `icon_art.rs`, `logo.rs` |
 | Settings, updates and languages | `settings.rs`, `settings_window.rs`, `update.rs`, `notes.rs`, `json.rs`, `i18n.rs` |

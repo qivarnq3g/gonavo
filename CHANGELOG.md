@@ -2,6 +2,71 @@
 
 Each version starts with a short summary, followed by a list of changes, written in every interface language: Vietnamese, English, Simplified Chinese, Japanese, Russian, Korean, Spanish, French and German. Gonavo shows the section that matches its interface language in Settings > Updates, and the release workflow publishes the same section on GitHub Releases.
 
+## v0.2.36
+
+### Tiếng Việt
+
+Thêm kéo thả tệp và thư mục trực tiếp từ kết quả tìm kiếm Gonavo sang các ứng dụng khác.
+
+- Hỗ trợ kéo thả tệp và thư mục theo chuẩn Windows Shell OLE (kèm biểu tượng hoặc ảnh thu nhỏ của chính tệp đang kéo) trực tiếp sang File Explorer, trình duyệt, ứng dụng nhắn tin hoặc trình chỉnh sửa; bấm chuột bình thường vẫn mở mục đó như cũ.
+- Tự động ẩn cửa sổ Gonavo ngay khi bắt đầu kéo để thả thẳng vào cửa sổ bên dưới, chỉ cho phép sao chép hoặc tạo lối tắt (không tự di chuyển tệp gốc), và hủy bất cứ lúc nào bằng phím `Esc` hoặc chuột phải.
+
+### English
+
+Added native drag-and-drop for files and folders directly from Gonavo search results into other apps.
+
+- Drag any file or folder result using Windows Shell OLE (with the item's native icon or thumbnail drag image) straight into File Explorer, browsers, chat apps or editors; a normal click still opens the item as before.
+- Automatically hides Gonavo the moment a drag starts so you can drop onto windows underneath, restricts drops to copy or link (never moving the original file out from under you), and cancels cleanly with `Esc` or right-click.
+
+### 简体中文
+
+新增直接从 Gonavo 搜索结果拖放文件与文件夹到其他应用的功能。
+
+- 支持按 Windows Shell OLE 标准拖放文件或文件夹（附带项目本身的图标或缩略图拖拽预览）到文件资源管理器、浏览器、聊天软件或编辑器；普通点击仍像以前一样直接打开。
+- 开始拖动时立即自动隐藏 Gonavo 窗口以便直接投放到下方窗口，仅允许复制或创建快捷方式（不会误移原文件），并可随时按 `Esc` 或右键取消。
+
+### 日本語
+
+Gonavo の検索結果からファイルやフォルダーを他のアプリへ直接ドラッグ＆ドロップできるようになりました。
+
+- Windows Shell OLE 標準のドラッグ＆ドロップ（対象ファイル・フォルダーのアイコンやサムネイル付き）に対応し、エクスプローラー、ブラウザー、チャットアプリ、エディターへそのまま渡せます。通常のクリックはこれまで通り項目を開きます。
+- ドラッグ開始と同時に Gonavo を自動で隠して背後のウィンドウへすぐドロップでき、コピーとリンクのみを許可して元ファイルの誤移動を防ぎます。`Esc` または右クリックでいつでもキャンセルできます。
+
+### Русский
+
+Добавлено перетаскивание файлов и папок прямо из результатов поиска Gonavo в другие приложения.
+
+- Поддерживается перетаскивание файлов и папок по стандарту Windows Shell OLE (с родным значком или эскизом элемента) напрямую в Проводник, браузеры, мессенджеры и редакторы; обычный клик по-прежнему открывает элемент.
+- При начале перетаскивания окно Gonavo сразу скрывается, открывая доступ к окнам под ним; разрешены только копирование и создание ярлыка (без случайного перемещения исходного файла), а отменить действие можно клавишей `Esc` или правой кнопкой мыши.
+
+### 한국어
+
+Gonavo 검색 결과에서 파일과 폴더를 다른 앱으로 바로 끌어다 놓을 수 있습니다.
+
+- Windows Shell OLE 표준 드래그 앤 드롭(파일 및 폴더의 기본 아이콘·미리보기 포함)으로 파일 탐색기, 브라우저, 메신저, 편집기에 바로 첨부하거나 복사할 수 있으며, 일반 클릭은 기존처럼 항목을 엽니다.
+- 드래그가 시작되면 Gonavo 창이 즉시 숨겨져 아래 창에 바로 놓을 수 있고, 복사와 링크만 허용해 원본 파일이 실수로 이동되는 일을 방지합니다. `Esc` 또는 오른쪽 클릭으로 언제든 취소할 수 있습니다.
+
+### Español
+
+Ahora puedes arrastrar y soltar archivos y carpetas directamente desde los resultados de Gonavo hacia otras aplicaciones.
+
+- Admite arrastrar y soltar nativo de Windows Shell OLE (con el icono o miniatura real del elemento) hacia el Explorador de archivos, navegadores, aplicaciones de chat o editores; un clic normal sigue abriendo el elemento como siempre.
+- Oculta Gonavo automáticamente al empezar a arrastrar para soltar directamente sobre las ventanas de debajo, limita la acción a copiar o crear acceso directo (sin mover el archivo original) y permite cancelar en cualquier momento con `Esc` o clic derecho.
+
+### Français
+
+Ajout du glisser-déposer de fichiers et de dossiers directement depuis les résultats Gonavo vers d'autres applications.
+
+- Prend en charge le glisser-déposer natif Windows Shell OLE (avec l'icône ou la miniature réelle de l'élément) vers l'Explorateur de fichiers, les navigateurs, les messageries ou les éditeurs ; un simple clic ouvre toujours l'élément comme avant.
+- Masque automatiquement Gonavo dès le début du glissement pour déposer directement sur les fenêtres en dessous, limite l'action à la copie ou au raccourci (sans déplacer le fichier d'origine) et s'annule à tout moment avec `Echap` ou un clic droit.
+
+### Deutsch
+
+Dateien und Ordner lassen sich jetzt direkt aus den Gonavo-Suchergebnissen per Drag-and-Drop in andere Apps ziehen.
+
+- Unterstützt natives Windows-Shell-OLE-Drag-and-Drop (mit dem echten Symbol oder Vorschaubild des Elements) direkt in den Explorer, Browser, Messenger oder Editoren; ein normaler Klick öffnet das Element wie gewohnt.
+- Blendet Gonavo beim Start des Ziehens sofort automatisch aus, damit direkt auf darunterliegende Fenster abgelegt werden kann, beschränkt Vorgänge sicher auf Kopieren oder Verknüpfen (ohne Originaldateien zu verschieben) und lässt sich jederzeit mit `Esc` oder Rechtsklick abbrechen.
+
 ## v0.2.35
 
 ### Tiếng Việt

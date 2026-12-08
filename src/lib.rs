@@ -5,6 +5,7 @@ pub mod calc;
 pub mod catalog;
 pub mod cli;
 pub mod content;
+pub mod drag;
 pub mod fuzzy;
 pub mod glass;
 pub mod i18n;
