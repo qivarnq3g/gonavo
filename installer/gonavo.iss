@@ -69,10 +69,19 @@ Filename: "{app}\gonavo.exe"; Parameters: "uninstall --service-only"; Flags: run
 Type: files; Name: "{userprograms}\Gonavo.lnk"
 
 [Code]
+const
+  ServiceName = 'Gonavo';
+  LauncherImage = 'gonavo-launcher.exe';
+  PortableImage = 'Gonavo.exe';
+  CloseAttempts = 40;
+
 var
   PrivacyPage: TOutputMsgMemoWizardPage;
   NoWebSuggestions: TNewCheckBox;
   NoUpdateCheck: TNewCheckBox;
+  ServiceStopped: Boolean;
+  LauncherClosed: Boolean;
+  InstallSucceeded: Boolean;
 
 function PrivacyNotice: String;
 begin
@@ -156,13 +165,62 @@ begin
     AddMemoSection(Result, 'Privacy:' + Privacy, NewLine);
 end;
 
+function CloseEveryProcess(const ImageName: String): Boolean;
+var
+  Attempt: Integer;
+  ResultCode: Integer;
+begin
+  Result := False;
+  for Attempt := 1 to CloseAttempts do
+  begin
+    if not Exec('taskkill.exe', '/F /IM ' + ImageName, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+      Exit;
+    if ResultCode = 128 then
+    begin
+      Log(Format('No %s left after %d checks', [ImageName, Attempt]));
+      Exit;
+    end;
+    Result := True;
+    Sleep(250);
+  end;
+  Log(Format('%s is still running after %d checks', [ImageName, CloseAttempts]));
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
 begin
-  Exec('sc.exe', 'stop Gonavo', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec('taskkill.exe', '/F /IM gonavo-launcher.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Exec('taskkill.exe', '/F /IM Gonavo.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Sleep(600);
+  if Exec('net.exe', 'stop ' + ServiceName + ' /y', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    ServiceStopped := ResultCode = 0;
+  LauncherClosed := CloseEveryProcess(LauncherImage);
+  Exec('taskkill.exe', '/F /IM ' + PortableImage, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(500);
   Result := '';
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssDone then
+    InstallSucceeded := True;
+end;
+
+procedure DeinitializeSetup;
+var
+  ResultCode: Integer;
+  Launcher: String;
+begin
+  if InstallSucceeded then
+    Exit;
+  if ServiceStopped then
+    Exec('sc.exe', 'start ' + ServiceName, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  if LauncherClosed then
+  begin
+    Launcher := ExpandConstant('{app}\' + LauncherImage);
+    if FileExists(Launcher) then
+    try
+      ExecAsOriginalUser(Launcher, '', '', SW_SHOWNORMAL, ewNoWait, ResultCode);
+    except
+      Log('Could not reopen Gonavo: ' + GetExceptionMessage);
+    end;
+  end;
 end;
