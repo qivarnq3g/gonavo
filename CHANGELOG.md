@@ -2,6 +2,71 @@
 
 Each version starts with a short summary, followed by a list of changes, written in every interface language: Vietnamese, English, Simplified Chinese, Japanese, Russian, Korean, Spanish, French and German. Gonavo shows the section that matches its interface language in Settings > Updates, and the release workflow publishes the same section on GitHub Releases.
 
+## v0.2.30
+
+### Tiếng Việt
+
+Cập nhật trong lúc Gonavo đang mở giờ đáng tin cậy hơn.
+
+- Bộ cài chờ Gonavo và dịch vụ tìm kiếm dừng hẳn rồi mới thay tệp. Trước đây, khi Gonavo chưa kịp đóng, bộ cài có thể dừng giữa chừng và để Gonavo không tìm được gì cho tới khi khởi động lại Windows.
+- Nếu việc cài vẫn bị hủy, chẳng hạn khi bấm Cancel, bộ cài bật lại dịch vụ tìm kiếm và mở lại Gonavo, nên Gonavo vẫn dùng được như trước.
+
+### English
+
+Updating while Gonavo is open is now more reliable.
+
+- Setup now waits until Gonavo and its indexing service have fully stopped before replacing files. Before, when Gonavo did not close in time, Setup could stop halfway and leave Gonavo unable to search until Windows was restarted.
+- If an installation is still cancelled, for example with the Cancel button, Setup restarts the indexing service and reopens Gonavo, so Gonavo keeps working as before.
+
+### 简体中文
+
+在 Gonavo 打开时更新现在更可靠。
+
+- 安装程序现在会等 Gonavo 及其索引服务完全停止后再替换文件。以前如果 Gonavo 没能及时关闭，安装程序可能中途停止，导致 Gonavo 在重启 Windows 之前无法搜索。
+- 如果安装仍被取消（例如点击 Cancel 按钮），安装程序会重新启动索引服务并重新打开 Gonavo，Gonavo 仍可照常使用。
+
+### 日本語
+
+Gonavo を開いたまま行う更新がより確実になりました。
+
+- セットアップは Gonavo とインデックス サービスが完全に停止してからファイルを置き換えるようになりました。以前は Gonavo が時間内に終了しないとセットアップが途中で止まり、Windows を再起動するまで Gonavo で検索できなくなることがありました。
+- Cancel ボタンなどでインストールが中止された場合も、セットアップはインデックス サービスを再開して Gonavo を開き直すため、これまでどおり Gonavo を使えます。
+
+### Русский
+
+Обновление при открытом Gonavo стало надёжнее.
+
+- Установщик теперь ждёт, пока Gonavo и служба индексирования полностью остановятся, и только потом заменяет файлы. Раньше, если Gonavo не успевал закрыться, установка могла прерваться на полпути, и Gonavo не мог искать до перезагрузки Windows.
+- Если установка всё же прервана, например кнопкой Cancel, установщик снова запускает службу индексирования и открывает Gonavo, так что Gonavo работает как прежде.
+
+### 한국어
+
+Gonavo가 열려 있을 때의 업데이트가 더 안정적입니다.
+
+- 이제 설치 프로그램은 Gonavo와 인덱싱 서비스가 완전히 멈출 때까지 기다린 뒤 파일을 바꿉니다. 이전에는 Gonavo가 제때 종료되지 않으면 설치가 중간에 멈추고, Windows를 다시 시작할 때까지 Gonavo로 검색할 수 없는 경우가 있었습니다.
+- Cancel 버튼 등으로 설치가 취소되더라도 설치 프로그램이 인덱싱 서비스를 다시 시작하고 Gonavo를 다시 열어 주므로 Gonavo를 계속 사용할 수 있습니다.
+
+### Español
+
+Actualizar mientras Gonavo está abierto ahora es más fiable.
+
+- El instalador ahora espera a que Gonavo y su servicio de indexación se detengan por completo antes de reemplazar los archivos. Antes, si Gonavo no se cerraba a tiempo, la instalación podía detenerse a mitad y dejar Gonavo sin poder buscar hasta reiniciar Windows.
+- Si la instalación se cancela de todos modos, por ejemplo con el botón Cancel, el instalador vuelve a iniciar el servicio de indexación y abre Gonavo de nuevo, así que Gonavo sigue funcionando como antes.
+
+### Français
+
+La mise à jour pendant que Gonavo est ouvert est désormais plus fiable.
+
+- Le programme d’installation attend maintenant que Gonavo et son service d’indexation soient complètement arrêtés avant de remplacer les fichiers. Auparavant, si Gonavo ne se fermait pas à temps, l’installation pouvait s’interrompre en cours de route et laisser Gonavo incapable de rechercher jusqu’au redémarrage de Windows.
+- Si l’installation est tout de même annulée, par exemple avec le bouton Cancel, le programme d’installation redémarre le service d’indexation et rouvre Gonavo, qui continue donc de fonctionner comme avant.
+
+### Deutsch
+
+Updates bei geöffnetem Gonavo sind jetzt zuverlässiger.
+
+- Das Setup wartet jetzt, bis Gonavo und sein Indexdienst vollständig beendet sind, bevor es Dateien ersetzt. Bisher konnte die Installation auf halbem Weg abbrechen, wenn sich Gonavo nicht rechtzeitig beendete, und Gonavo konnte dann bis zum Neustart von Windows nicht suchen.
+- Wird eine Installation trotzdem abgebrochen, etwa mit der Schaltfläche Cancel, startet das Setup den Indexdienst neu und öffnet Gonavo wieder, sodass Gonavo weiter wie gewohnt funktioniert.
+
 ## v0.2.29
 
 ### Tiếng Việt
