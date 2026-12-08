@@ -1,23 +1,52 @@
-use std::process::Command;
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+fn gonavo_in(language: &str, args: &[&str]) -> Output {
+    static RUN: AtomicUsize = AtomicUsize::new(0);
+    let appdata = std::env::temp_dir().join(format!(
+        "gonavo-cli-{language}-{}-{}",
+        std::process::id(),
+        RUN.fetch_add(1, Ordering::Relaxed)
+    ));
+    let file = appdata.join("Gonavo").join("settings.ini");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, format!("language={language}\n")).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_gonavo"))
+        .args(args)
+        .env("APPDATA", &appdata)
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(&appdata).unwrap();
+    output
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
 
 #[test]
-fn preserves_version_when_started_without_arguments() {
-    let output = Command::new(env!("CARGO_BIN_EXE_gonavo")).output().unwrap();
-    assert!(output.status.success());
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout).trim(),
-        concat!("Gonavo ", env!("CARGO_PKG_VERSION"))
-    );
+fn prints_version_and_usage_when_started_without_arguments() {
+    for language in ["vi", "en"] {
+        let output = gonavo_in(language, &[]);
+        assert!(output.status.success());
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            text.lines().next(),
+            Some(concat!("Gonavo ", env!("CARGO_PKG_VERSION")))
+        );
+        assert!(text.contains("gonavo query"));
+    }
 }
 
 #[test]
 fn rejects_paths_in_place_of_drive_letters() {
-    let output = Command::new(env!("CARGO_BIN_EXE_gonavo"))
-        .args(["search", "D:\\Projects", "cargo"])
-        .output()
-        .unwrap();
+    let args = ["search", "D:\\Projects", "cargo"];
+    let output = gonavo_in("vi", &args);
     assert_eq!(output.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("ổ đĩa"));
+    assert!(stderr(&output).contains("ổ đĩa"));
+    let output = gonavo_in("en", &args);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("drive"));
 }
 
 #[test]
@@ -98,22 +127,49 @@ fn rejects_blank_queries_before_contacting_the_service() {
 
 #[test]
 fn query_either_answers_or_names_the_missing_service() {
-    let output = Command::new(env!("CARGO_BIN_EXE_gonavo"))
-        .args(["query", "cargo"])
-        .output()
-        .unwrap();
-    if !output.status.success() {
-        assert_eq!(output.status.code(), Some(1));
-        assert!(String::from_utf8_lossy(&output.stderr).contains("Dịch vụ Gonavo"));
+    for (language, service) in [("vi", "Dịch vụ Gonavo"), ("en", "Gonavo service")] {
+        let output = gonavo_in(language, &["q", "cargo", "toml"]);
+        match output.status.code() {
+            Some(0 | 1) => {}
+            Some(2) => assert!(stderr(&output).contains(service)),
+            other => panic!("unexpected exit status {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn query_rejects_bad_options_before_contacting_the_service() {
+    for args in [
+        &["q", "-x"][..],
+        &["q", "report", "-n", "0"],
+        &["q", "--files", "--folders", "x"],
+        &["q", "-n"],
+        &["q", "in:", "a"],
+    ] {
+        let output = gonavo_in("en", args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(!stderr(&output).trim().is_empty(), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+    }
+    assert!(stderr(&gonavo_in("en", &["q", "-x"])).contains("--"));
+}
+
+#[test]
+fn query_help_lists_its_options() {
+    let output = gonavo_in("en", &["query", "--help"]);
+    assert!(output.status.success());
+    let help = String::from_utf8_lossy(&output.stdout);
+    for option in ["--limit", "--files", "--folders", "--json", "in:"] {
+        assert!(help.contains(option), "{option}");
     }
 }
 
 #[test]
 fn rejects_hotkeys_without_a_supported_modifier_before_opening_a_window() {
-    let output = Command::new(env!("CARGO_BIN_EXE_gonavo"))
-        .args(["launch", "Space"])
-        .output()
-        .unwrap();
+    let output = gonavo_in("vi", &["launch", "Space"]);
     assert_eq!(output.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("Phím tắt"));
+    assert!(stderr(&output).contains("Phím tắt"));
+    let output = gonavo_in("en", &["launch", "Space"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(stderr(&output).contains("shortcut"));
 }

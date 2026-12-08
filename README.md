@@ -39,6 +39,7 @@ Press `Alt+Space` anywhere in Windows, type a few letters and press `Enter`. Gon
 - Instant file search on every NTFS drive. A small Windows service reads the NTFS Master File Table directly and follows the USN change journal, so new, renamed and deleted files show up within a fraction of a second, with no slow rescans.
 - Forgiving search. Initials and fragments work (`vsc` finds Visual Studio Code, `ae` finds Adobe After Effects), accents are optional (`bao cao` finds "Báo cáo"), a dotted extension filters by file type (`report .pdf`), and Gonavo remembers which result you chose for each search.
 - One box for everyday tasks. Calculate, convert units and number bases, open websites and folders, search YouTube, Google Maps, Wikipedia or GitHub, lock or restart the PC, and search inside documents.
+- Works from the terminal. `gonavo q report .pdf` prints the best matches in about 20 ms from any terminal, with JSON output and clear exit codes for scripts and AI agents.
 - Respects Windows permissions. The service checks every result against your account's NTFS permissions, so a standard user only sees files that account is allowed to see.
 - Native and light. Built with Rust on Win32, Direct2D and Windows.UI.Composition: two executables of about 2.5 MB, no .NET or Visual C++ runtime to install, and a Liquid Glass look that falls back to plain colors and software rendering on machines without blur or a GPU.
 - Speaks your language. English, Tiếng Việt, 简体中文, 日本語, Русский, 한국어, Español, Français and Deutsch, following the Windows display language by default.
@@ -59,7 +60,7 @@ Download one edition from the [latest release](https://github.com/qivarnq3g/gona
 1. Run `Gonavo-Setup-<version>-x64.exe` and approve the administrator prompt, which Setup needs to register the indexing service.
 2. Press `Alt+Space` and start typing.
 
-Setup installs Gonavo in `C:\Program Files\Gonavo`, registers the `Gonavo` service that indexes your fixed NTFS drives, adds a Start menu shortcut and, unless you untick the option, starts Gonavo when you sign in to Windows. The search window itself runs without administrator rights.
+Setup installs Gonavo in `C:\Program Files\Gonavo`, registers the `Gonavo` service that indexes your fixed NTFS drives, adds a Start menu shortcut, adds its folder to `PATH` for the [`gonavo` command](#command-line) and, unless you untick the option, starts Gonavo when you sign in to Windows. The search window itself runs without administrator rights.
 
 To install from PowerShell instead, run the [install script](install.ps1). It downloads the latest Setup, checks its SHA-256 hash against the release's `SHA256SUMS.txt`, and runs it silently after the administrator prompt:
 
@@ -77,7 +78,7 @@ Gonavo checks GitHub Releases once a day, tells you when a new version is ready,
 
 ### Uninstall
 
-- Installer edition: open Windows Settings > Apps > Installed apps, choose Gonavo and select Uninstall. This removes the service, the program files and the sign-in startup entry.
+- Installer edition: open Windows Settings > Apps > Installed apps, choose Gonavo and select Uninstall. This removes the service, the program files, the `PATH` entry and the sign-in startup entry.
 - Portable edition: quit Gonavo from its tray icon and delete the folder.
 
 ## Using Gonavo
@@ -218,16 +219,46 @@ Source layout, all under `src/`:
 
 ## Command line
 
-`gonavo.exe` also works from PowerShell. Setup does not add it to `PATH`, so call it by its full path:
+Setup adds `C:\Program Files\Gonavo` to `PATH`, so `gonavo` works in any terminal opened after installing. Searching needs no administrator rights: the command asks the running service, which checks every result against your account's permissions, just like the search window.
 
-```powershell
-$gonavo = "$env:ProgramFiles\Gonavo\gonavo.exe"
-& $gonavo query "report .pdf"
+### Find files from a terminal
+
+| Command | Prints |
+|---|---|
+| `gonavo q report .pdf` | The best matching PDF files, one path per line |
+| `gonavo q -n 1 settings.json` | Only the best match |
+| `gonavo q --folders projects` | Only folders |
+| `gonavo q in: invoice 2026 .docx` | Word documents that contain the text |
+| `gonavo q report .pdf --json` | A JSON array for scripts |
+
+`q` is short for `query`. Search words need no quotes, and options can go before or after them.
+
+| Option | Effect |
+|---|---|
+| `.pdf .docx` | Keep only these extensions. Several extensions mean any of them |
+| `in: <text>` | Look inside documents (Office, text and source code). This is best effort: it reads a limited set of likely files, Desktop, Documents and Downloads first, for up to 2.5 seconds |
+| `-n`, `--limit <N>` | Print at most N results. The default is 20 |
+| `--files`, `--folders` | Print only files, or only folders |
+| `--json` | Print a JSON array of objects with `path`, `name`, `type` (`file` or `folder`), `size` in bytes (`null` for folders), `modified` in UTC (ISO 8601) and, for `in:`, `snippet`. Characters outside ASCII are written as `\uXXXX`, so every JSON reader gets the names right |
+| `--` | Treat everything after it as search words, for names that start with `-` |
+
+Results come best match first, ranked the same way as in the search window, with at most 20 per drive. Drives excluded in Settings are skipped. The exit status is `0` when something was found, `1` when nothing matched and `2` on an error, such as the service not running. `gonavo --help` lists everything, in English or Vietnamese to match the interface language.
+
+Plain output is UTF-8. PowerShell decodes the output of other programs with `[Console]::OutputEncoding`, which is a legacy code page on many PCs, so names with accents or other scripts can come out garbled when you store the results in a variable. Use `--json` with `ConvertFrom-Json`, or run `[Console]::OutputEncoding = [Text.Encoding]::UTF8` first.
+
+### Scripts and AI agents
+
+An AI coding agent can call `gonavo q` instead of writing a script that walks the disk with `Get-ChildItem -Recurse`. One call takes about 20 ms on a laptop, most of it Windows starting the process. To let an agent know, add a line like this to its instructions file, such as `AGENTS.md`:
+
+```text
+To find a file or folder by name anywhere on this PC, run `gonavo q <words> [.ext] [-n N] [--json]`. It searches a live index of every NTFS drive; exit status 1 means nothing matched. Prefer it over recursive Get-ChildItem or dir /s.
 ```
+
+### All commands
 
 | Command | What it does | Administrator |
 |---|---|---|
-| `query "<text>"` | Searches through the running service as the current user and prints the matching paths | No |
+| `query <words>...`, `q` | Searches through the running service as the current user and prints the matching paths, best first | No |
 | `launch [shortcut]` | Starts the search window, optionally with a shortcut for this run, such as `Ctrl+Shift+J` | No |
 | `update` | Checks GitHub Releases, shows the release notes and installs a newer version | Setup asks when needed |
 | `disable <feature>...` | Turns off `web-suggestions`, `update-check` or both for your account. A running search window applies the change at once | No |
@@ -236,6 +267,7 @@ $gonavo = "$env:ProgramFiles\Gonavo\gonavo.exe"
 | `uninstall` | Removes the service, the program files and the sign-in startup entry | Yes |
 | `index D:` | Builds or refreshes the index cache of one drive | Yes |
 | `search D: "<text>"` | Searches one drive directly and prints up to 20 paths | Yes |
+| `--help` | Lists the commands and options | No |
 | `--version` | Prints the installed version | No |
 
 ## Building from source

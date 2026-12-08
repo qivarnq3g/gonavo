@@ -1,3 +1,4 @@
+use crate::cli::say;
 use crate::pipe::process_elevated;
 use crate::settings::{self, LAUNCHER_EXE};
 use std::env;
@@ -18,8 +19,9 @@ use windows::Win32::System::Com::{
 use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 use windows::core::{Interface, PCWSTR};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_BROKEN_PIPE, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS,
-    ERROR_SERVICE_NOT_ACTIVE, ERROR_SUCCESS, HANDLE, NO_ERROR,
+    CloseHandle, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA,
+    ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_EXISTS, ERROR_SERVICE_NOT_ACTIVE, ERROR_SUCCESS,
+    HANDLE, NO_ERROR,
 };
 use windows_sys::Win32::Security::{
     DuplicateTokenEx, GetTokenInformation, ImpersonateLoggedOnUser, RevertToSelf,
@@ -512,7 +514,10 @@ fn require_elevation() -> io::Result<()> {
     } else {
         Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "Hãy chạy lệnh này trong PowerShell có quyền quản trị.",
+            say(
+                "Hãy chạy lệnh này trong PowerShell có quyền quản trị.",
+                "Run this command in an administrator PowerShell.",
+            ),
         ))
     }
 }
@@ -608,7 +613,11 @@ pub fn install_service_only() -> io::Result<()> {
     if let Some(service) = open(&manager, SERVICE_ALL_ACCESS)? {
         stop(&service)?;
     }
-    configure_and_start_service(&manager, &program)
+    configure_and_start_service(&manager, &program)?;
+    if let Some(dir) = program.parent() {
+        add_to_path(dir);
+    }
+    Ok(())
 }
 
 pub fn uninstall_service_only() -> io::Result<()> {
@@ -624,9 +633,183 @@ pub fn uninstall_service_only() -> io::Result<()> {
         && let Some(dir) = program.parent()
     {
         stop_processes_in(dir);
+        remove_from_path(dir);
     }
     let _ = settings::set_startup(false);
     Ok(())
+}
+
+const ENVIRONMENT_KEY: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment";
+const PATH_VALUE: &str = "Path";
+const PATH_MAX_UNITS: usize = 32_767;
+
+fn add_to_path(dir: &Path) {
+    match change_machine_path(dir, true) {
+        Ok(true) => println!(
+            "{} {}. {}",
+            say("Đã thêm vào PATH:", "Added to PATH:"),
+            dir.display(),
+            say(
+                "Mở terminal mới để dùng lệnh gonavo.",
+                "Open a new terminal to use the gonavo command."
+            )
+        ),
+        Ok(false) => {}
+        Err(error) => eprintln!(
+            "{} {error}",
+            say(
+                "Không thêm được Gonavo vào PATH.",
+                "Could not add Gonavo to PATH."
+            )
+        ),
+    }
+}
+
+fn remove_from_path(dir: &Path) {
+    if let Err(error) = change_machine_path(dir, false) {
+        eprintln!(
+            "{} {error}",
+            say(
+                "Không gỡ được Gonavo khỏi PATH.",
+                "Could not remove Gonavo from PATH."
+            )
+        );
+    }
+}
+
+fn change_machine_path(dir: &Path, add: bool) -> io::Result<bool> {
+    let dir = dir
+        .to_str()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, dir.display().to_string()))?;
+    let (current, kind) = read_machine_path()?;
+    let changed = if add {
+        path_adding(&current, dir)
+    } else {
+        path_removing(&current, dir)
+    };
+    let Some(next) = changed else {
+        return Ok(false);
+    };
+    if next.encode_utf16().count() >= PATH_MAX_UNITS {
+        return Err(io::Error::other(say(
+            "PATH đã quá dài.",
+            "PATH is too long.",
+        )));
+    }
+    write_machine_path(&next, kind)?;
+    announce_environment();
+    Ok(true)
+}
+
+fn read_machine_path() -> io::Result<(String, u32)> {
+    use windows_sys::Win32::System::Registry::{
+        HKEY_LOCAL_MACHINE, REG_EXPAND_SZ, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ,
+    };
+    let key = wide(ENVIRONMENT_KEY);
+    let name = wide(PATH_VALUE);
+    let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND;
+    let mut buffer = vec![0u16; 4096];
+    loop {
+        let mut kind = 0u32;
+        let mut size = (buffer.len() * 2) as u32;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                key.as_ptr(),
+                name.as_ptr(),
+                flags,
+                &mut kind,
+                buffer.as_mut_ptr().cast(),
+                &mut size,
+            )
+        };
+        match status {
+            ERROR_SUCCESS => {
+                let units = &buffer[..(size as usize / 2).min(buffer.len())];
+                let end = units
+                    .iter()
+                    .position(|&unit| unit == 0)
+                    .unwrap_or(units.len());
+                let text = String::from_utf16(&units[..end]).map_err(io::Error::other)?;
+                return Ok((text, kind));
+            }
+            ERROR_FILE_NOT_FOUND => return Ok((String::new(), REG_EXPAND_SZ)),
+            ERROR_MORE_DATA => buffer.resize((size as usize).div_ceil(2) + 1, 0),
+            _ => return Err(io::Error::from_raw_os_error(status as i32)),
+        }
+    }
+}
+
+fn write_machine_path(text: &str, kind: u32) -> io::Result<()> {
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RegSetKeyValueW};
+    let key = wide(ENVIRONMENT_KEY);
+    let name = wide(PATH_VALUE);
+    let data = wide(text);
+    let status = unsafe {
+        RegSetKeyValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            name.as_ptr(),
+            kind,
+            data.as_ptr().cast(),
+            (data.len() * 2) as u32,
+        )
+    };
+    if status == ERROR_SUCCESS {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(status as i32))
+    }
+}
+
+fn announce_environment() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
+    };
+    let area = wide("Environment");
+    let mut result = 0;
+    unsafe {
+        SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            0,
+            area.as_ptr() as isize,
+            SMTO_ABORTIFHUNG,
+            5000,
+            &mut result,
+        )
+    };
+}
+
+fn same_path_entry(entry: &str, dir: &str) -> bool {
+    fn clean(text: &str) -> String {
+        text.trim()
+            .trim_matches('"')
+            .trim_end_matches(['\\', '/'])
+            .to_lowercase()
+    }
+    !entry.trim().is_empty() && clean(entry) == clean(dir)
+}
+
+fn path_adding(current: &str, dir: &str) -> Option<String> {
+    if current.split(';').any(|entry| same_path_entry(entry, dir)) {
+        return None;
+    }
+    let mut next = current.to_owned();
+    if !next.is_empty() && !next.ends_with(';') {
+        next.push(';');
+    }
+    next.push_str(dir);
+    Some(next)
+}
+
+fn path_removing(current: &str, dir: &str) -> Option<String> {
+    let kept: Vec<&str> = current
+        .split(';')
+        .filter(|entry| !same_path_entry(entry, dir))
+        .collect();
+    let next = kept.join(";");
+    (next.len() != current.len()).then_some(next)
 }
 
 pub fn install() -> io::Result<()> {
@@ -658,16 +841,36 @@ pub fn install() -> io::Result<()> {
     }
     fs::write(&icon, crate::logo::ico())?;
     configure_and_start_service(&manager, &program)?;
-    println!("Đã cài dịch vụ Gonavo vào {}.", target.display());
+    add_to_path(&target);
+    println!(
+        "{} {}.",
+        say(
+            "Đã cài dịch vụ Gonavo vào",
+            "Installed the Gonavo service in"
+        ),
+        target.display()
+    );
 
     let command = format!("\"{}\" --background", launcher.display());
     set_run_value(&command)?;
     if let Some(link) = start_menu_link() {
         create_link(&link, &launcher, &icon).map_err(io::Error::other)?;
     }
-    println!("Trình khởi chạy sẽ tự mở khi đăng nhập Windows.");
+    println!(
+        "{}",
+        say(
+            "Trình khởi chạy sẽ tự mở khi đăng nhập Windows.",
+            "The search window will start when you sign in to Windows."
+        )
+    );
     let _ = Command::new("explorer.exe").arg(&launcher).spawn();
-    println!("Đã mở Gonavo. Bấm Alt+Space để tìm.");
+    println!(
+        "{}",
+        say(
+            "Đã mở Gonavo. Bấm Alt+Space để tìm.",
+            "Gonavo is open. Press Alt+Space to search."
+        )
+    );
     Ok(())
 }
 
@@ -708,10 +911,14 @@ pub fn uninstall() -> io::Result<()> {
         if unsafe { DeleteService(service.0) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        println!("Đã gỡ dịch vụ Gonavo.");
+        println!(
+            "{}",
+            say("Đã gỡ dịch vụ Gonavo.", "Removed the Gonavo service.")
+        );
     }
     let target = install_dir()?;
     stop_processes_in(&target);
+    remove_from_path(&target);
     settings::set_startup(false)?;
     if let Some(link) = start_menu_link() {
         let _ = fs::remove_file(link);
@@ -734,8 +941,59 @@ pub fn uninstall() -> io::Result<()> {
         pending = true;
     }
     if pending {
-        println!("Một số tệp sẽ được xóa ở lần khởi động lại tới.");
+        println!(
+            "{}",
+            say(
+                "Một số tệp sẽ được xóa ở lần khởi động lại tới.",
+                "Some files will be deleted at the next restart."
+            )
+        );
     }
-    println!("Đã gỡ Gonavo.");
+    println!("{}", say("Đã gỡ Gonavo.", "Gonavo has been removed."));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DIR: &str = r"C:\Program Files\Gonavo";
+
+    #[test]
+    fn adds_directory_once() {
+        assert_eq!(
+            path_adding(r"C:\Windows;C:\Tools", DIR).as_deref(),
+            Some(r"C:\Windows;C:\Tools;C:\Program Files\Gonavo")
+        );
+        assert_eq!(
+            path_adding(r"C:\Windows;", DIR).as_deref(),
+            Some(r"C:\Windows;C:\Program Files\Gonavo")
+        );
+        assert_eq!(path_adding("", DIR).as_deref(), Some(DIR));
+        assert_eq!(
+            path_adding(r"C:\Windows;c:\program files\gonavo\", DIR),
+            None
+        );
+        assert_eq!(
+            path_adding(r#""C:\Program Files\Gonavo";C:\Windows"#, DIR),
+            None
+        );
+    }
+
+    #[test]
+    fn removes_only_the_matching_directory() {
+        assert_eq!(
+            path_removing(r"C:\Windows;C:\Program Files\Gonavo;C:\Tools", DIR).as_deref(),
+            Some(r"C:\Windows;C:\Tools")
+        );
+        assert_eq!(
+            path_removing(r"%SystemRoot%;C:\PROGRAM FILES\GONAVO\;", DIR).as_deref(),
+            Some("%SystemRoot%;")
+        );
+        assert_eq!(
+            path_removing(r"C:\Windows;C:\Program Files\Gonavo Tools", DIR),
+            None
+        );
+        assert_eq!(path_removing(r"C:\Windows;;C:\Tools", DIR), None);
+    }
 }

@@ -209,6 +209,29 @@ pub fn search_paths(
     cancel: &AtomicU64,
     generation: u64,
 ) -> Vec<Candidate> {
+    matching_files(paths, query, || {
+        cancel.load(Ordering::Relaxed) == generation
+    })
+    .into_iter()
+    .filter_map(|(path, snippet)| {
+        let mut candidate = crate::launcher::from_path(path)?;
+        candidate.kind = Kind::File;
+        let parent = candidate.detail;
+        candidate.detail = if parent.is_empty() {
+            snippet
+        } else {
+            format!("{snippet} · {parent}")
+        };
+        Some(candidate)
+    })
+    .collect()
+}
+
+pub fn matching_files(
+    paths: &[PathBuf],
+    query: &ContentQuery,
+    active: impl Fn() -> bool,
+) -> Vec<(PathBuf, String)> {
     if !query.ready() {
         return Vec::new();
     }
@@ -219,25 +242,19 @@ pub fn search_paths(
     let mut results = Vec::new();
     let mut seen = HashSet::new();
     for path in paths {
-        if cancel.load(Ordering::Relaxed) != generation || Instant::now() >= deadline {
+        if !active() || Instant::now() >= deadline {
             break;
         }
         let key = path.to_string_lossy().to_ascii_lowercase();
         if !seen.insert(key) {
             continue;
         }
-        if let Some(snippet) =
-            match_file_with(path, &query.folded, &finder, &mut buffer, &mut lower_buf)
-            && let Some(mut candidate) = crate::launcher::from_path(path.clone())
+        if path.file_name().is_some()
+            && path.parent().is_some()
+            && let Some(snippet) =
+                match_file_with(path, &query.folded, &finder, &mut buffer, &mut lower_buf)
         {
-            candidate.kind = Kind::File;
-            let parent = candidate.detail;
-            candidate.detail = if parent.is_empty() {
-                snippet
-            } else {
-                format!("{snippet} · {parent}")
-            };
-            results.push(candidate);
+            results.push((path.clone(), snippet));
             if results.len() >= MAX_RESULTS {
                 break;
             }
