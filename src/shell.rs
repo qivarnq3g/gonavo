@@ -302,14 +302,16 @@ mod tests {
         if !launched {
             return;
         }
+        let labels = ["S-1-16-4096", "S-1-16-8192", "S-1-16-12288", "S-1-16-16384"];
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut content = String::new();
         while std::time::Instant::now() < deadline {
-            if let Ok(text) = std::fs::read_to_string(&out)
-                && !text.is_empty()
-            {
+            if let Ok(text) = std::fs::read_to_string(&out) {
+                let labelled = labels.iter().any(|label| text.contains(label));
                 content = text;
-                break;
+                if labelled {
+                    break;
+                }
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
