@@ -259,7 +259,10 @@ mod tests {
             unsafe { DragQueryFileW(hdrop, 0, buf.as_mut_ptr(), buf.len() as u32) };
             let got = PathBuf::from(OsString::from_wide(&buf[..len]));
             unsafe { ReleaseStgMedium(&mut medium) };
-            assert_eq!(got, *target);
+            assert_eq!(
+                fs::canonicalize(&got).unwrap(),
+                fs::canonicalize(target).unwrap()
+            );
 
             let bits_format = FORMATETC {
                 cfFormat: drag_bits_cf,

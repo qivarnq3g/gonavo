@@ -4412,8 +4412,8 @@ impl<'a> QueryRunner<'a> {
             while chunk < num_chunks {
                 let start = chunk * CHUNK;
                 let end = (start + CHUNK).min(len);
-                for pos in start..end {
-                    let mtime = catalog.modified[pos];
+                for (offset, &mtime) in catalog.modified[start..end].iter().enumerate() {
+                    let pos = start + offset;
                     if mtime < threshold_mtime {
                         continue;
                     }
