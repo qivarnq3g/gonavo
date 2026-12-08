@@ -29,15 +29,22 @@ impl Hasher for U32Hasher {
 }
 
 type FastU32Map = HashMap<u32, u8, BuildHasherDefault<U32Hasher>>;
+type FastDepthMap = HashMap<u32, u32, BuildHasherDefault<U32Hasher>>;
 
-const MAGIC: &[u8; 8] = b"GONAVO02";
+const MAGIC: &[u8; 8] = b"GONAVO03";
 const MFT_RECORD_MASK: u64 = (1 << 48) - 1;
 const MAX_RECORDS: usize = 1 << 32;
+pub const DATA_OVERWRITE: u32 = 0x1;
+pub const DATA_EXTEND: u32 = 0x2;
+pub const DATA_TRUNCATION: u32 = 0x4;
 pub const FILE_CREATE: u32 = 0x100;
 pub const FILE_DELETE: u32 = 0x200;
 pub const RENAME_OLD_NAME: u32 = 0x1000;
 pub const RENAME_NEW_NAME: u32 = 0x2000;
+pub const BASIC_INFO_CHANGE: u32 = 0x8000;
 pub const HARD_LINK_CHANGE: u32 = 0x10000;
+pub const META_CHANGE_REASONS: u32 =
+    DATA_OVERWRITE | DATA_EXTEND | DATA_TRUNCATION | BASIC_INFO_CHANGE;
 pub const CHANGE_REASONS: u32 =
     FILE_CREATE | FILE_DELETE | RENAME_OLD_NAME | RENAME_NEW_NAME | HARD_LINK_CHANGE;
 
@@ -47,6 +54,8 @@ pub struct Record {
     pub reason: u32,
     pub directory: bool,
     pub name: Vec<u16>,
+    pub size: u64,
+    pub modified: u32,
 }
 
 struct Entry {
@@ -71,12 +80,17 @@ pub struct Catalog {
     pub journal_id: u64,
     pub cursor: i64,
     entries: Vec<Entry>,
+    sizes: Vec<u64>,
+    modified: Vec<u32>,
     slots: Vec<u32>,
     extra: HashMap<u32, Vec<u32>>,
     names: Vec<u8>,
     free: Vec<u32>,
     dirty: Vec<u64>,
     changed: Vec<u32>,
+    stale_meta: Vec<u64>,
+    stale_meta_count: usize,
+    has_mft_meta: bool,
     rows: usize,
     text: usize,
     marks: Vec<u32>,
@@ -234,6 +248,24 @@ pub enum EntryKind {
     Folders,
 }
 
+impl EntryKind {
+    pub fn accepts(self, directory: bool) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Files => !directory,
+            Self::Folders => directory,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum SortBy {
+    #[default]
+    Name,
+    Size,
+    Modified,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Filter {
     pub kind: EntryKind,
@@ -242,10 +274,68 @@ pub struct Filter {
 
 impl Filter {
     fn accepts_kind(self, directory: bool) -> bool {
-        match self.kind {
-            EntryKind::Any => true,
-            EntryKind::Files => !directory,
-            EntryKind::Folders => directory,
+        self.kind.accepts(directory)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QueryFilter {
+    pub kind: EntryKind,
+    pub under: Option<u64>,
+    pub exclude: Vec<u64>,
+    pub exact: bool,
+    pub no_nested: bool,
+    pub max_depth: Option<u32>,
+    pub min_size: Option<u64>,
+    pub max_size: Option<u64>,
+    pub modified_after: Option<u32>,
+    pub modified_before: Option<u32>,
+    pub sort: SortBy,
+    pub reverse: bool,
+}
+
+impl QueryFilter {
+    pub fn is_plain_name(&self) -> bool {
+        self.exclude.is_empty()
+            && !self.exact
+            && !self.no_nested
+            && self.max_depth.is_none()
+            && self.min_size.is_none()
+            && self.max_size.is_none()
+            && self.modified_after.is_none()
+            && self.modified_before.is_none()
+            && self.sort == SortBy::Name
+            && !self.reverse
+    }
+
+    pub fn needs_size(&self) -> bool {
+        self.sort == SortBy::Size || self.min_size.is_some() || self.max_size.is_some()
+    }
+
+    pub fn needs_meta(&self) -> bool {
+        self.needs_size()
+            || self.sort == SortBy::Modified
+            || self.modified_after.is_some()
+            || self.modified_before.is_some()
+    }
+}
+
+pub struct FolderSizes {
+    dir_idx: Vec<u32>,
+    dir_bytes: Vec<u64>,
+}
+
+impl FolderSizes {
+    pub fn get(&self, slot: Slot) -> u64 {
+        let idx = self
+            .dir_idx
+            .get(slot.0 as usize)
+            .copied()
+            .unwrap_or(u32::MAX);
+        if idx == u32::MAX {
+            0
+        } else {
+            self.dir_bytes[idx as usize]
         }
     }
 }
@@ -562,12 +652,17 @@ impl Catalog {
             journal_id,
             cursor,
             entries: Vec::new(),
+            sizes: Vec::new(),
+            modified: Vec::new(),
             slots: Vec::new(),
             extra: HashMap::new(),
             names: Vec::new(),
             free: Vec::new(),
             dirty: Vec::new(),
             changed: Vec::new(),
+            stale_meta: Vec::new(),
+            stale_meta_count: 0,
+            has_mft_meta: true,
             rows: 0,
             text: 0,
             marks: Vec::new(),
@@ -576,6 +671,121 @@ impl Catalog {
             settled: false,
             stale: true,
         }
+    }
+
+    pub fn has_mft_meta(&self) -> bool {
+        self.has_mft_meta
+    }
+
+    pub fn set_has_mft_meta(&mut self, value: bool) {
+        self.has_mft_meta = value;
+    }
+
+    pub fn entry_meta(&self, slot: Slot) -> Option<(bool, u64, u32)> {
+        let pos = slot.0 as usize;
+        let entry = self.entries.get(pos).filter(|entry| entry.id != FREE)?;
+        Some((entry.directory, self.sizes[pos], self.modified[pos]))
+    }
+
+    pub fn set_size(&mut self, id: u64, size: u64) {
+        self.set_meta(id, Some(size), None);
+    }
+
+    pub fn set_meta(&mut self, id: u64, size: Option<u64>, modified: Option<u32>) {
+        let Some(number) = record_number(id) else {
+            return;
+        };
+        let Some(head) = self.position(id) else {
+            return;
+        };
+        let is_dir = self.entries[head].directory;
+        if let Some(size) = size.filter(|_| !is_dir) {
+            self.sizes[head] = size;
+        }
+        if let Some(modified) = modified {
+            self.modified[head] = modified;
+        }
+        if let Some(extra) = self.extra.get(&(number as u32)) {
+            for &pos in extra {
+                let pos = pos as usize;
+                if self.entries[pos].id == id {
+                    if let Some(size) = size.filter(|_| !is_dir) {
+                        self.sizes[pos] = size;
+                    }
+                    if let Some(modified) = modified {
+                        self.modified[pos] = modified;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn mark_meta_stale(&mut self, id: u64) {
+        let Some(number) = record_number(id) else {
+            return;
+        };
+        if self.position(id).is_none() {
+            return;
+        }
+        let word_idx = number / 64;
+        if self.stale_meta.len() <= word_idx {
+            self.stale_meta.resize(word_idx + 1, 0);
+        }
+        let mask = 1u64 << (number % 64);
+        if self.stale_meta[word_idx] & mask == 0 {
+            self.stale_meta[word_idx] |= mask;
+            self.stale_meta_count += 1;
+        }
+    }
+
+    pub fn clear_meta_stale(&mut self, id: u64) {
+        let Some(number) = record_number(id) else {
+            return;
+        };
+        let word_idx = number / 64;
+        if let Some(word) = self.stale_meta.get_mut(word_idx) {
+            let mask = 1u64 << (number % 64);
+            if *word & mask != 0 {
+                *word &= !mask;
+                self.stale_meta_count = self.stale_meta_count.saturating_sub(1);
+            }
+        }
+    }
+
+    pub fn stale_meta_count(&self) -> usize {
+        self.stale_meta_count
+    }
+
+    pub fn clear_all_stale_meta(&mut self) {
+        self.stale_meta = Vec::new();
+        self.stale_meta_count = 0;
+    }
+
+    pub fn take_stale_meta_ids(&mut self) -> Vec<u64> {
+        if self.stale_meta_count == 0 {
+            return Vec::new();
+        }
+        let mut ids = Vec::with_capacity(self.stale_meta_count);
+        for (word_idx, &word) in self.stale_meta.iter().enumerate() {
+            let mut bits = word;
+            while bits != 0 {
+                let tz = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let number = word_idx * 64 + tz;
+                if let Some(slot) = self.slots.get(number).and_then(|s| s.checked_sub(1)) {
+                    let entry = &self.entries[slot as usize];
+                    if entry.id != FREE {
+                        ids.push(entry.id);
+                    }
+                }
+            }
+        }
+        self.clear_all_stale_meta();
+        ids
+    }
+
+    pub fn slot_of_id(&self, id: u64) -> Option<Slot> {
+        self.position(id).map(|pos| Slot(pos as u32))
     }
 
     fn steady(&self) -> bool {
@@ -785,6 +995,243 @@ impl Catalog {
         found
     }
 
+    fn depth_under(
+        &self,
+        mut parent: u64,
+        ancestor: Option<u64>,
+        cache: &mut FastDepthMap,
+    ) -> Option<u32> {
+        match ancestor {
+            Some(target) => {
+                if parent == target {
+                    return Some(1);
+                }
+                if parent == FREE || is_root(parent) {
+                    return None;
+                }
+            }
+            None => {
+                if is_root(parent) {
+                    return Some(1);
+                }
+                if parent == FREE {
+                    return None;
+                }
+            }
+        }
+        let mut chain = [0u32; 64];
+        let mut depth = 0usize;
+        let mut extra_depth = 0u32;
+        let mut base = u32::MAX;
+        for _ in 0..4096 {
+            let Some(next) = self.position(parent) else {
+                break;
+            };
+            let key = next as u32;
+            if let Some(&cached) = cache.get(&key) {
+                base = cached;
+                break;
+            }
+            let dir = &self.entries[next];
+            if !dir.directory {
+                break;
+            }
+            if depth < chain.len() {
+                chain[depth] = key;
+                depth += 1;
+            } else {
+                extra_depth += 1;
+            }
+            parent = dir.parent;
+            match ancestor {
+                Some(target) => {
+                    if parent == target {
+                        base = 0;
+                        break;
+                    }
+                    if parent == FREE || is_root(parent) {
+                        break;
+                    }
+                }
+                None => {
+                    if is_root(parent) {
+                        base = 0;
+                        break;
+                    }
+                    if parent == FREE {
+                        break;
+                    }
+                }
+            }
+        }
+        if base == u32::MAX {
+            for &key in &chain[..depth] {
+                cache.insert(key, u32::MAX);
+            }
+            return None;
+        }
+        let mut acc = base.saturating_add(extra_depth);
+        for &key in chain[..depth].iter().rev() {
+            acc = acc.saturating_add(1);
+            cache.insert(key, acc);
+        }
+        Some(acc.saturating_add(1))
+    }
+
+    fn is_excluded_id(
+        &self,
+        id: u64,
+        mut parent: u64,
+        excluded: &[u64],
+        cache: &mut FastU32Map,
+    ) -> bool {
+        if excluded.contains(&id) {
+            return true;
+        }
+        let mut chain = [0u32; 64];
+        let mut depth = 0usize;
+        let mut found = false;
+        for _ in 0..4096 {
+            if excluded.contains(&parent) {
+                found = true;
+                break;
+            }
+            if parent == FREE || is_root(parent) {
+                break;
+            }
+            let Some(next) = self.position(parent) else {
+                break;
+            };
+            let key = next as u32;
+            if let Some(&cached) = cache.get(&key) {
+                found = cached != 0;
+                break;
+            }
+            let dir = &self.entries[next];
+            if !dir.directory {
+                break;
+            }
+            if depth < chain.len() {
+                chain[depth] = key;
+                depth += 1;
+            }
+            parent = dir.parent;
+        }
+        let flag = u8::from(found);
+        for &key in &chain[..depth] {
+            cache.insert(key, flag);
+        }
+        found
+    }
+
+    pub fn folder_sizes(&self, under: Option<u64>, excluded: &[u64]) -> FolderSizes {
+        let mut dir_idx = vec![u32::MAX; self.entries.len()];
+        let mut dir_pos: Vec<u32> = Vec::new();
+        for (pos, entry) in self.entries.iter().enumerate() {
+            if entry.id != FREE && entry.directory {
+                dir_idx[pos] = dir_pos.len() as u32;
+                dir_pos.push(pos as u32);
+            }
+        }
+        let num_dirs = dir_pos.len();
+        let dir_excluded = if excluded.is_empty() {
+            Vec::new()
+        } else {
+            let mut cache = FastU32Map::default();
+            dir_pos
+                .iter()
+                .map(|&pos| {
+                    let entry = &self.entries[pos as usize];
+                    self.is_excluded_id(entry.id, entry.parent, excluded, &mut cache)
+                })
+                .collect()
+        };
+        let dir_in_scope = match under {
+            None => Vec::new(),
+            Some(scope_id) => {
+                let mut cache = FastU32Map::default();
+                dir_pos
+                    .iter()
+                    .map(|&pos| {
+                        let entry = &self.entries[pos as usize];
+                        entry.id == scope_id || self.is_under(entry.parent, scope_id, &mut cache)
+                    })
+                    .collect()
+            }
+        };
+        let mut dir_parent = vec![u32::MAX; num_dirs];
+        let mut dir_in_deg = vec![0u32; num_dirs];
+        for (d, &pos) in dir_pos.iter().enumerate() {
+            if !dir_excluded.is_empty() && dir_excluded[d] {
+                continue;
+            }
+            let entry = &self.entries[pos as usize];
+            if is_root(entry.parent) {
+                continue;
+            }
+            if let Some(p_pos) = self.position(entry.parent) {
+                let p_d = dir_idx[p_pos];
+                if p_d != u32::MAX && (dir_excluded.is_empty() || !dir_excluded[p_d as usize]) {
+                    dir_parent[d] = p_d;
+                    dir_in_deg[p_d as usize] += 1;
+                }
+            }
+        }
+        let mut dir_bytes = vec![0u64; num_dirs];
+        let mut seen_records = vec![0u64; self.slots.len().div_ceil(64)];
+        for (pos, entry) in self.entries.iter().enumerate() {
+            if entry.id == FREE || entry.directory {
+                continue;
+            }
+            let size = self.sizes[pos];
+            if size == 0 || is_root(entry.parent) {
+                continue;
+            }
+            let Some(p_pos) = self.position(entry.parent) else {
+                continue;
+            };
+            let p_d = dir_idx[p_pos];
+            if p_d == u32::MAX {
+                continue;
+            }
+            if !dir_excluded.is_empty() && dir_excluded[p_d as usize] {
+                continue;
+            }
+            if !dir_in_scope.is_empty() && !dir_in_scope[p_d as usize] {
+                continue;
+            }
+            if let Some(number) = record_number(entry.id) {
+                let word = number / 64;
+                if word < seen_records.len() {
+                    let mask = 1u64 << (number % 64);
+                    if seen_records[word] & mask != 0 {
+                        continue;
+                    }
+                    seen_records[word] |= mask;
+                }
+            }
+            dir_bytes[p_d as usize] = dir_bytes[p_d as usize].saturating_add(size);
+        }
+        let mut queue: Vec<u32> = (0..num_dirs as u32)
+            .filter(|&d| dir_in_deg[d as usize] == 0)
+            .collect();
+        let mut head = 0;
+        while head < queue.len() {
+            let d = queue[head] as usize;
+            head += 1;
+            let parent = dir_parent[d];
+            if parent != u32::MAX {
+                dir_bytes[parent as usize] =
+                    dir_bytes[parent as usize].saturating_add(dir_bytes[d]);
+                dir_in_deg[parent as usize] -= 1;
+                if dir_in_deg[parent as usize] == 0 {
+                    queue.push(parent);
+                }
+            }
+        }
+        FolderSizes { dir_idx, dir_bytes }
+    }
+
     fn quick_noise(&self, position: usize, folded_leaf: &str, cache: &mut FastU32Map) -> u8 {
         let leaf = file_noise(folded_leaf).max(segment_noise(folded_leaf));
         if leaf == 2 {
@@ -897,16 +1344,28 @@ impl Catalog {
         }
     }
 
-    fn allocate(&mut self, entry: Entry) -> usize {
+    fn existing_meta(&self, id: u64) -> Option<(u64, u32)> {
+        self.position(id)
+            .map(|pos| (self.sizes[pos], self.modified[pos]))
+    }
+
+    fn allocate(&mut self, entry: Entry, size: u64, modified: u32) -> usize {
         let position = match self.free.pop() {
             Some(position) => {
-                self.entries[position as usize] = entry;
-                position as usize
+                let pos = position as usize;
+                self.entries[pos] = entry;
+                self.sizes[pos] = size;
+                self.modified[pos] = modified;
+                pos
             }
             None => {
                 let steady = self.steady();
                 reserve_room(&mut self.entries, 1, steady);
+                reserve_room(&mut self.sizes, 1, steady);
+                reserve_room(&mut self.modified, 1, steady);
                 self.entries.push(entry);
+                self.sizes.push(size);
+                self.modified.push(modified);
                 self.entries.len() - 1
             }
         };
@@ -918,6 +1377,8 @@ impl Catalog {
         let entry = &mut self.entries[position];
         entry.id = FREE;
         entry.length = 0;
+        self.sizes[position] = 0;
+        self.modified[position] = 0;
         self.free.push(position as u32);
         self.mark(position);
     }
@@ -981,6 +1442,14 @@ impl Catalog {
                 let before = self.full_noise(record.id);
                 let noise = self.inherited(record.parent);
                 let start = self.push_name(&encoded);
+                let (size, modified) = if record.size == 0 && record.modified == 0 {
+                    (self.sizes[head], self.modified[head])
+                } else {
+                    (
+                        if record.directory { 0 } else { record.size },
+                        record.modified,
+                    )
+                };
                 self.entries[head] = Entry {
                     id: record.id,
                     parent: record.parent,
@@ -989,24 +1458,42 @@ impl Catalog {
                     directory: record.directory,
                     noise,
                 };
+                self.sizes[head] = size;
+                self.modified[head] = modified;
                 self.mark(head);
                 if before.is_some() && before != self.full_noise(record.id) {
                     self.stale = true;
                 }
                 return;
             } else if self.has_link(number, record.id, record.parent, &encoded) {
+                if record.size != 0 || record.modified != 0 {
+                    self.set_meta(
+                        record.id,
+                        Some(record.size),
+                        (record.modified != 0).then_some(record.modified),
+                    );
+                }
                 return;
             } else {
                 let noise = self.inherited(record.parent);
                 let start = self.push_name(&encoded);
-                let position = self.allocate(Entry {
-                    id: record.id,
-                    parent: record.parent,
-                    start,
-                    length: encoded.len() as u16,
-                    directory: false,
-                    noise,
-                });
+                let (size, modified) = if record.size == 0 && record.modified == 0 {
+                    (self.sizes[head], self.modified[head])
+                } else {
+                    (record.size, record.modified)
+                };
+                let position = self.allocate(
+                    Entry {
+                        id: record.id,
+                        parent: record.parent,
+                        start,
+                        length: encoded.len() as u16,
+                        directory: false,
+                        noise,
+                    },
+                    size,
+                    modified,
+                );
                 self.extra
                     .entry(number as u32)
                     .or_default()
@@ -1016,18 +1503,23 @@ impl Catalog {
         }
         let noise = self.inherited(record.parent);
         let start = self.push_name(&encoded);
-        let position = self.allocate(Entry {
-            id: record.id,
-            parent: record.parent,
-            start,
-            length: encoded.len() as u16,
-            directory: record.directory,
-            noise,
-        });
+        let size = if record.directory { 0 } else { record.size };
+        let position = self.allocate(
+            Entry {
+                id: record.id,
+                parent: record.parent,
+                start,
+                length: encoded.len() as u16,
+                directory: record.directory,
+                noise,
+            },
+            size,
+            record.modified,
+        );
         self.slots[number] = position as u32 + 1;
     }
 
-    pub fn insert(&mut self, record: Record) {
+    pub fn insert(&mut self, mut record: Record) {
         if !is_indexable(record.id) {
             return;
         }
@@ -1036,6 +1528,13 @@ impl Catalog {
         };
         let id = record.id;
         let before = self.full_noise(id);
+        if record.size == 0
+            && record.modified == 0
+            && let Some((old_size, old_modified)) = self.existing_meta(id)
+        {
+            record.size = old_size;
+            record.modified = old_modified;
+        }
         if number < self.slots.len() && self.slots[number] != 0 {
             self.clear_number(number);
         }
@@ -1078,6 +1577,13 @@ impl Catalog {
             }
         }
         if current.len() == desired.len() && current.iter().all(|item| desired.contains(item)) {
+            if let Some(first) = records.first() {
+                self.set_meta(
+                    id,
+                    Some(first.size),
+                    (first.modified != 0).then_some(first.modified),
+                );
+            }
             return false;
         }
         let before = self.full_noise(id);
@@ -1305,11 +1811,16 @@ impl Catalog {
         }
         drop(folded);
         let mut sorted = Vec::with_capacity(count + headroom);
+        let mut sorted_sizes = Vec::with_capacity(count + headroom);
+        let mut sorted_modified = Vec::with_capacity(count + headroom);
         for item in &rows {
+            let old = (item.position & !DIFFERS) as usize;
             sorted.push(Entry {
                 start: item.start,
-                ..entries[(item.position & !DIFFERS) as usize]
+                ..entries[old]
             });
+            sorted_sizes.push(self.sizes[old]);
+            sorted_modified.push(self.modified[old]);
         }
         drop(rows);
         let mut highest = 0;
@@ -1318,6 +1829,8 @@ impl Catalog {
         }
         self.names = names;
         self.entries = sorted;
+        self.sizes = sorted_sizes;
+        self.modified = sorted_modified;
         let mut slots = Vec::new();
         self.slots = Vec::new();
         slots.reserve_exact(highest + headroom);
@@ -1415,6 +1928,8 @@ impl Catalog {
     pub fn shrink_to_fit(&mut self) {
         self.settled = true;
         self.entries.shrink_to_fit();
+        self.sizes.shrink_to_fit();
+        self.modified.shrink_to_fit();
         self.slots.shrink_to_fit();
         self.extra.shrink_to_fit();
         for list in self.extra.values_mut() {
@@ -1609,7 +2124,7 @@ impl Catalog {
         let mut reader = BufReader::new(file);
         let header = read_array::<32>(&mut reader)?;
         let count = u64::from_le_bytes(header[24..32].try_into().unwrap());
-        if &header[..8] != MAGIC || count > length.saturating_sub(32) / 21 {
+        if &header[..8] != MAGIC || count > length.saturating_sub(32) / 33 {
             return Err(invalid_data());
         }
         let record_limit = (count as usize).saturating_mul(16).max(1 << 22);
@@ -1620,10 +2135,18 @@ impl Catalog {
             .entries
             .try_reserve(count as usize)
             .map_err(io::Error::other)?;
+        catalog
+            .sizes
+            .try_reserve(count as usize)
+            .map_err(io::Error::other)?;
+        catalog
+            .modified
+            .try_reserve(count as usize)
+            .map_err(io::Error::other)?;
         for _ in 0..count {
-            let record = read_array::<19>(&mut reader)?;
-            let name_length = u16::from_le_bytes(record[17..19].try_into().unwrap());
-            if name_length == 0 || name_length > 255 || record[16] > 1 {
+            let record = read_array::<31>(&mut reader)?;
+            let name_length = u16::from_le_bytes(record[29..31].try_into().unwrap());
+            if name_length == 0 || name_length > 255 || record[28] > 1 {
                 return Err(invalid_data());
             }
             let mut bytes = [0; 510];
@@ -1639,7 +2162,9 @@ impl Catalog {
             let number = record_number(id)
                 .filter(|&number| number < record_limit)
                 .ok_or_else(invalid_data)?;
-            let directory = record[16] != 0;
+            let size = u64::from_le_bytes(record[16..24].try_into().unwrap());
+            let modified = u32::from_le_bytes(record[24..28].try_into().unwrap());
+            let directory = record[28] != 0;
             if !is_indexable(id) {
                 return Err(invalid_data());
             }
@@ -1657,6 +2182,8 @@ impl Catalog {
                 reason: 0,
                 directory,
                 name,
+                size,
+                modified,
             });
         }
         if reader.read(&mut [0; 1])? != 0 {
@@ -1671,10 +2198,15 @@ impl Catalog {
         writer.write_all(&self.journal_id.to_le_bytes())?;
         writer.write_all(&self.cursor.to_le_bytes())?;
         writer.write_all(&(self.len() as u64).to_le_bytes())?;
-        for entry in self.entries.iter().filter(|entry| entry.id != FREE) {
+        for (pos, entry) in self.entries.iter().enumerate() {
+            if entry.id == FREE {
+                continue;
+            }
             let name = decode(self.name(entry));
             writer.write_all(&entry.id.to_le_bytes())?;
             writer.write_all(&entry.parent.to_le_bytes())?;
+            writer.write_all(&self.sizes[pos].to_le_bytes())?;
+            writer.write_all(&self.modified[pos].to_le_bytes())?;
             writer.write_all(&[u8::from(entry.directory)])?;
             writer.write_all(&(name.len() as u16).to_le_bytes())?;
             for unit in &name {
@@ -2144,6 +2676,103 @@ impl SearchIndex {
         self.fuzzy_ids_filtered(catalog, query, limit, Filter::default())
     }
 
+    pub fn query_filtered(
+        &self,
+        catalog: &Catalog,
+        query: &str,
+        limit: usize,
+        filter: &QueryFilter,
+        folder_sizes: Option<&FolderSizes>,
+    ) -> Vec<Slot> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let trimmed = query.trim();
+        if !trimmed.is_empty() && filter.is_plain_name() {
+            return self.ranked_ids_filtered(
+                catalog,
+                query,
+                limit,
+                Filter {
+                    kind: filter.kind,
+                    under: filter.under,
+                },
+            );
+        }
+        let Some(matcher) = NameMatcher::new(query, filter.exact) else {
+            return Vec::new();
+        };
+        let mut runner = QueryRunner::new(catalog, &matcher, limit, filter, folder_sizes);
+        runner.run(self);
+        runner.finish()
+    }
+
+    pub fn fuzzy_ids_query_filtered(
+        &self,
+        catalog: &Catalog,
+        query: &str,
+        limit: usize,
+        filter: &QueryFilter,
+    ) -> Vec<Slot> {
+        if filter.exact
+            || filter.sort != SortBy::Name
+            || filter.reverse
+            || filter.needs_meta()
+            || query.trim().is_empty()
+        {
+            return Vec::new();
+        }
+        let raw = self.fuzzy_ids_filtered(
+            catalog,
+            query,
+            if filter.exclude.is_empty() && filter.max_depth.is_none() && !filter.no_nested {
+                limit
+            } else {
+                limit.saturating_mul(4).min(4096)
+            },
+            Filter {
+                kind: filter.kind,
+                under: filter.under,
+            },
+        );
+        if filter.exclude.is_empty() && filter.max_depth.is_none() && !filter.no_nested {
+            return raw;
+        }
+        let mut depth_cache = FastDepthMap::default();
+        let mut exclude_cache = FastU32Map::default();
+        let mut out = Vec::with_capacity(limit.min(raw.len()));
+        for slot in raw {
+            let entry = &catalog.entries[slot.0 as usize];
+            if entry.id == FREE {
+                continue;
+            }
+            if let Some(max_depth) = filter.max_depth {
+                let Some(depth) = catalog.depth_under(entry.parent, filter.under, &mut depth_cache)
+                else {
+                    continue;
+                };
+                if depth > max_depth {
+                    continue;
+                }
+            }
+            if !filter.exclude.is_empty()
+                && catalog.is_excluded_id(
+                    entry.id,
+                    entry.parent,
+                    &filter.exclude,
+                    &mut exclude_cache,
+                )
+            {
+                continue;
+            }
+            out.push(slot);
+            if out.len() == limit {
+                break;
+            }
+        }
+        out
+    }
+
     pub fn fuzzy_ids_filtered(
         &self,
         catalog: &Catalog,
@@ -2200,6 +2829,555 @@ impl SearchIndex {
             fuzzer.push(&self.delta_names[start as usize..end as usize], slot, None);
         }
         fuzzer.finish()
+    }
+}
+
+enum NameMatcher {
+    Any,
+    Exact(Vec<u8>),
+    Pattern {
+        parsed: Query,
+        pattern: Vec<u8>,
+        finder: Box<Finder<'static>>,
+    },
+}
+
+impl NameMatcher {
+    fn new(query: &str, exact: bool) -> Option<Self> {
+        let trimmed = query.trim();
+        if exact {
+            if trimmed.is_empty() {
+                return None;
+            }
+            let needle = fold(trimmed).into_bytes();
+            if needle.is_empty() || needle.contains(&0) {
+                return None;
+            }
+            return Some(Self::Exact(needle));
+        }
+        if trimmed.is_empty() {
+            return Some(Self::Any);
+        }
+        let parsed = Query::parse(query);
+        if parsed.text.is_empty() && parsed.extensions.is_empty() {
+            return Some(Self::Any);
+        }
+        let pattern = parsed.pattern().as_bytes().to_vec();
+        if pattern.contains(&0) {
+            return None;
+        }
+        let finder = Box::new(Finder::new(&pattern).into_owned());
+        Some(Self::Pattern {
+            parsed,
+            pattern,
+            finder,
+        })
+    }
+
+    fn matches(&self, folded: &[u8]) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Exact(needle) => folded == needle.as_slice(),
+            Self::Pattern { parsed, finder, .. } => {
+                parsed.accepts(folded) && finder.find(folded).is_some()
+            }
+        }
+    }
+
+    fn needle(&self) -> &[u8] {
+        match self {
+            Self::Any => b"",
+            Self::Exact(needle) => needle,
+            Self::Pattern { parsed, .. } => parsed.text.as_bytes(),
+        }
+    }
+}
+
+type MetaKey = (u64, u8, u32);
+type RevNameKey = (Reverse<Box<[u8]>>, u32);
+
+struct QueryRunner<'a> {
+    catalog: &'a Catalog,
+    matcher: &'a NameMatcher,
+    limit: usize,
+    filter: &'a QueryFilter,
+    folder_sizes: Option<&'a FolderSizes>,
+    name_heap: BinaryHeap<RankKey>,
+    rev_name_heap: BinaryHeap<RevNameKey>,
+    meta_heap: BinaryHeap<MetaKey>,
+    noise_cache: FastU32Map,
+    depth_cache: FastDepthMap,
+    exclude_cache: FastU32Map,
+    nested_cache: FastU32Map,
+    nested_chain: Vec<u32>,
+    scratch: Vec<u8>,
+}
+
+impl<'a> QueryRunner<'a> {
+    fn new(
+        catalog: &'a Catalog,
+        matcher: &'a NameMatcher,
+        limit: usize,
+        filter: &'a QueryFilter,
+        folder_sizes: Option<&'a FolderSizes>,
+    ) -> Self {
+        Self {
+            catalog,
+            matcher,
+            limit,
+            filter,
+            folder_sizes,
+            name_heap: if filter.sort == SortBy::Name && !filter.reverse {
+                BinaryHeap::with_capacity(limit + 1)
+            } else {
+                BinaryHeap::new()
+            },
+            rev_name_heap: if filter.sort == SortBy::Name && filter.reverse {
+                BinaryHeap::with_capacity(limit + 1)
+            } else {
+                BinaryHeap::new()
+            },
+            meta_heap: if filter.sort != SortBy::Name {
+                BinaryHeap::with_capacity(limit + 1)
+            } else {
+                BinaryHeap::new()
+            },
+            noise_cache: FastU32Map::default(),
+            depth_cache: FastDepthMap::default(),
+            exclude_cache: FastU32Map::default(),
+            nested_cache: FastU32Map::default(),
+            nested_chain: Vec::new(),
+            scratch: Vec::new(),
+        }
+    }
+
+    fn entry_size(&self, pos: usize, directory: bool) -> u64 {
+        if directory {
+            self.folder_sizes.map_or(0, |fs| fs.get(Slot(pos as u32)))
+        } else {
+            self.catalog.sizes[pos]
+        }
+    }
+
+    fn meta_primary(&self, pos: usize, directory: bool) -> u64 {
+        match self.filter.sort {
+            SortBy::Size => {
+                let size = self.entry_size(pos, directory);
+                if self.filter.reverse {
+                    size
+                } else {
+                    u64::MAX - size
+                }
+            }
+            SortBy::Modified => {
+                let mtime = self.catalog.modified[pos];
+                if mtime == 0 {
+                    u64::MAX
+                } else if self.filter.reverse {
+                    u64::from(mtime)
+                } else {
+                    u64::from(u32::MAX - mtime)
+                }
+            }
+            SortBy::Name => 0,
+        }
+    }
+
+    fn passes_meta_bounds(&self, pos: usize, directory: bool) -> bool {
+        if self.filter.modified_after.is_some() || self.filter.modified_before.is_some() {
+            let mtime = self.catalog.modified[pos];
+            if mtime == 0 {
+                return false;
+            }
+            if self
+                .filter
+                .modified_after
+                .is_some_and(|after| mtime < after)
+            {
+                return false;
+            }
+            if self
+                .filter
+                .modified_before
+                .is_some_and(|before| mtime > before)
+            {
+                return false;
+            }
+        }
+        if self.filter.min_size.is_some() || self.filter.max_size.is_some() {
+            let size = self.entry_size(pos, directory);
+            if self.filter.min_size.is_some_and(|min| size < min) {
+                return false;
+            }
+            if self.filter.max_size.is_some_and(|max| size > max) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn passes_scope_and_exclude(&mut self, pos: usize) -> bool {
+        let entry = &self.catalog.entries[pos];
+        if self.filter.under.is_some() || self.filter.max_depth.is_some() {
+            let Some(depth) =
+                self.catalog
+                    .depth_under(entry.parent, self.filter.under, &mut self.depth_cache)
+            else {
+                return false;
+            };
+            if self.filter.max_depth.is_some_and(|max| depth > max) {
+                return false;
+            }
+        }
+        if !self.filter.exclude.is_empty()
+            && self.catalog.is_excluded_id(
+                entry.id,
+                entry.parent,
+                &self.filter.exclude,
+                &mut self.exclude_cache,
+            )
+        {
+            return false;
+        }
+        true
+    }
+
+    fn dir_matches_self(&mut self, dir_pos: usize) -> bool {
+        let entry = &self.catalog.entries[dir_pos];
+        if entry.id == FREE || !entry.directory || !self.filter.kind.accepts(true) {
+            return false;
+        }
+        if !matches!(self.matcher, NameMatcher::Any) {
+            self.scratch.clear();
+            fold_into(self.catalog.name(entry), &mut self.scratch);
+            if !self.matcher.matches(&self.scratch) {
+                return false;
+            }
+        }
+        if !self.passes_meta_bounds(dir_pos, true) {
+            return false;
+        }
+        self.passes_scope_and_exclude(dir_pos)
+    }
+
+    fn has_matching_ancestor(&mut self, mut parent: u64) -> bool {
+        if !self.filter.no_nested || !self.filter.kind.accepts(true) {
+            return false;
+        }
+        self.nested_chain.clear();
+        let mut found = false;
+        for _ in 0..4096 {
+            if self.filter.under == Some(parent) || parent == FREE || is_root(parent) {
+                break;
+            }
+            let Some(next) = self.catalog.position(parent) else {
+                break;
+            };
+            let key = next as u32;
+            if let Some(&cached) = self.nested_cache.get(&key) {
+                found = cached != 0;
+                break;
+            }
+            let dir = &self.catalog.entries[next];
+            if !dir.directory {
+                break;
+            }
+            let next_parent = dir.parent;
+            self.nested_chain.push(key);
+            if self.dir_matches_self(next) {
+                found = true;
+                break;
+            }
+            parent = next_parent;
+        }
+        let flag = u8::from(found);
+        for &key in &self.nested_chain {
+            self.nested_cache.insert(key, flag);
+        }
+        found
+    }
+
+    fn entry_noise(&mut self, pos: usize, name_opt: Option<&[u8]>) -> u8 {
+        let catalog = self.catalog;
+        let entry = &catalog.entries[pos];
+        let leaf = match name_opt {
+            Some(name) => std::str::from_utf8(name)
+                .map_or(0, |folded| file_noise(folded).max(segment_noise(folded))),
+            None => {
+                self.scratch.clear();
+                fold_into(catalog.name(entry), &mut self.scratch);
+                std::str::from_utf8(&self.scratch)
+                    .map_or(0, |folded| file_noise(folded).max(segment_noise(folded)))
+            }
+        };
+        if leaf == 2 {
+            return 2;
+        }
+        if !catalog.stale {
+            return leaf.max(entry.noise);
+        }
+        leaf.max(catalog.dir_noise(entry.parent, &mut self.noise_cache))
+    }
+
+    fn consider(&mut self, name_opt: Option<&[u8]>, slot: u32) {
+        let pos = slot as usize;
+        let entry = &self.catalog.entries[pos];
+        if entry.id == FREE || !self.filter.kind.accepts(entry.directory) {
+            return;
+        }
+        let directory = entry.directory;
+        let parent = entry.parent;
+        if let Some(name) = name_opt
+            && let NameMatcher::Pattern { parsed, .. } = self.matcher
+            && !parsed.accepts(name)
+        {
+            return;
+        }
+        if !self.passes_meta_bounds(pos, directory) {
+            return;
+        }
+        if self.filter.sort != SortBy::Name {
+            let primary = self.meta_primary(pos, directory);
+            if self.meta_heap.len() == self.limit
+                && let Some(&worst) = self.meta_heap.peek()
+                && (primary, 0, 0) > worst
+            {
+                return;
+            }
+            if !self.passes_scope_and_exclude(pos) || self.has_matching_ancestor(parent) {
+                return;
+            }
+            let noise = self.entry_noise(pos, name_opt);
+            let key = (primary, noise, slot);
+            if self.meta_heap.len() < self.limit {
+                self.meta_heap.push(key);
+            } else if let Some(&worst) = self.meta_heap.peek()
+                && key < worst
+            {
+                self.meta_heap.pop();
+                self.meta_heap.push(key);
+            }
+            return;
+        }
+        if self.filter.reverse {
+            if !self.passes_scope_and_exclude(pos) || self.has_matching_ancestor(parent) {
+                return;
+            }
+            let mut owned_buf = Vec::new();
+            let folded: &[u8] = match name_opt {
+                Some(name) => name,
+                None => {
+                    fold_into(
+                        self.catalog.name(&self.catalog.entries[pos]),
+                        &mut owned_buf,
+                    );
+                    &owned_buf
+                }
+            };
+            if self.rev_name_heap.len() == self.limit
+                && let Some((Reverse(worst_name), worst_slot)) = self.rev_name_heap.peek()
+                && (folded < worst_name.as_ref()
+                    || (folded == worst_name.as_ref() && slot > *worst_slot))
+            {
+                return;
+            }
+            let key = (Reverse(folded.to_vec().into_boxed_slice()), slot);
+            if self.rev_name_heap.len() < self.limit {
+                self.rev_name_heap.push(key);
+            } else {
+                self.rev_name_heap.pop();
+                self.rev_name_heap.push(key);
+            }
+            return;
+        }
+        let mut owned_buf = Vec::new();
+        let folded: &[u8] = match name_opt {
+            Some(name) => name,
+            None => {
+                fold_into(
+                    self.catalog.name(&self.catalog.entries[pos]),
+                    &mut owned_buf,
+                );
+                &owned_buf
+            }
+        };
+        let tier = tier_of(folded, self.matcher.needle(), directory);
+        let len = folded.len().min(usize::from(u16::MAX)) as u16;
+        let floor = if self.catalog.stale { 0 } else { entry.noise };
+        let worst = (self.name_heap.len() == self.limit)
+            .then(|| self.name_heap.peek().copied())
+            .flatten();
+        if worst.is_some_and(|worst| (floor, tier, len, slot) > worst) {
+            return;
+        }
+        if !self.passes_scope_and_exclude(pos) || self.has_matching_ancestor(parent) {
+            return;
+        }
+        let Ok(folded_str) = std::str::from_utf8(folded) else {
+            return;
+        };
+        let leaf = file_noise(folded_str).max(segment_noise(folded_str));
+        let noise = if leaf == 2 || !self.catalog.stale {
+            leaf.max(floor)
+        } else {
+            if worst.is_some_and(|worst| (leaf, tier, len, slot) > worst) {
+                return;
+            }
+            leaf.max(self.catalog.dir_noise(parent, &mut self.noise_cache))
+        };
+        let key = (noise, tier, len, slot);
+        if self.name_heap.len() < self.limit {
+            self.name_heap.push(key);
+        } else if let Some(&worst) = self.name_heap.peek()
+            && key < worst
+        {
+            self.name_heap.pop();
+            self.name_heap.push(key);
+        }
+    }
+
+    fn scan_segment(&mut self, finder: &Finder<'_>, (from, first, to): Segment) {
+        let catalog = self.catalog;
+        let names = &catalog.names;
+        let (mut position, mut row, mut start) = (from, first, from);
+        while position < to {
+            let Some(offset) = finder.find(&names[position..to]) else {
+                break;
+            };
+            let found = position + offset;
+            (row, start) = catalog.locate(found, row, start);
+            let end = catalog.row_end(found);
+            if !catalog.is_dirty(row) {
+                self.consider(Some(&names[start..end]), row as u32);
+            }
+            row += 1;
+            start = end + 1;
+            position = start;
+        }
+    }
+
+    fn walk_segment(&mut self, (from, first, to): Segment) {
+        let catalog = self.catalog;
+        let names = &catalog.names;
+        let (mut row, mut start) = (first, from);
+        while start < to {
+            let end = catalog.row_end(start);
+            if !catalog.is_dirty(row) {
+                self.consider(Some(&names[start..end]), row as u32);
+            }
+            row += 1;
+            start = end + 1;
+        }
+    }
+
+    fn run(&mut self, index: &SearchIndex) {
+        let catalog = self.catalog;
+        match self.matcher {
+            NameMatcher::Any => {
+                for pos in 0..catalog.entries.len() {
+                    self.consider(None, pos as u32);
+                }
+            }
+            NameMatcher::Exact(needle) => {
+                for &(slot, start, end) in &index.delta {
+                    let name = &index.delta_names[start as usize..end as usize];
+                    if name == needle.as_slice() {
+                        self.consider(Some(name), slot);
+                    }
+                }
+                let (mut row, mut start) = catalog.first_row_at_least(needle);
+                while row < catalog.rows {
+                    let end = catalog.row_end(start);
+                    let name = &catalog.names[start..end];
+                    if name != needle.as_slice() {
+                        break;
+                    }
+                    if !catalog.is_dirty(row) {
+                        self.consider(Some(name), row as u32);
+                    }
+                    row += 1;
+                    start = end + 1;
+                }
+            }
+            NameMatcher::Pattern {
+                parsed,
+                pattern,
+                finder,
+            } => {
+                let single = pattern.len() == 1 && parsed.extensions.is_empty();
+                for &(slot, start, end) in &index.delta {
+                    let name = &index.delta_names[start as usize..end as usize];
+                    if finder.find(name).is_some() {
+                        self.consider(Some(name), slot);
+                    }
+                }
+                if single {
+                    let (low, low_start) = catalog.first_row_at_least(pattern);
+                    let (high, high_start) = match successor(pattern) {
+                        Some(next) => catalog.first_row_at_least(&next),
+                        None => (catalog.rows, catalog.text),
+                    };
+                    let _ = high;
+                    self.walk_segment((low_start, low, high_start));
+                    return;
+                }
+                let mut parts = vec![pattern.as_slice()];
+                if let [extension] = parsed.extensions.as_slice() {
+                    parts.push(extension.as_bytes());
+                }
+                let pieces = catalog.pieces(&[(0, 0, catalog.text)], &gram_mask(&parts));
+                for &(_, segment) in &pieces {
+                    self.scan_segment(finder, segment);
+                }
+            }
+        }
+    }
+
+    fn finish(self) -> Vec<Slot> {
+        let catalog = self.catalog;
+        if self.filter.sort != SortBy::Name {
+            let mut ranked = self.meta_heap.into_vec();
+            ranked.sort_unstable_by(|a, b| {
+                (a.0, a.1).cmp(&(b.0, b.1)).then_with(|| {
+                    let left = &catalog.entries[a.2 as usize];
+                    let right = &catalog.entries[b.2 as usize];
+                    catalog
+                        .name(left)
+                        .cmp(catalog.name(right))
+                        .then(left.id.cmp(&right.id))
+                })
+            });
+            return ranked.into_iter().map(|(_, _, slot)| Slot(slot)).collect();
+        }
+        if self.filter.reverse {
+            let mut ranked = self.rev_name_heap.into_vec();
+            ranked.sort_unstable_by(|a, b| {
+                b.0.0.cmp(&a.0.0).then_with(|| {
+                    let left = &catalog.entries[a.1 as usize];
+                    let right = &catalog.entries[b.1 as usize];
+                    catalog
+                        .name(right)
+                        .cmp(catalog.name(left))
+                        .then(left.id.cmp(&right.id))
+                })
+            });
+            return ranked.into_iter().map(|(_, slot)| Slot(slot)).collect();
+        }
+        let mut ranked = self.name_heap.into_vec();
+        ranked.sort_unstable_by(|a, b| {
+            (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)).then_with(|| {
+                let left = &catalog.entries[a.3 as usize];
+                let right = &catalog.entries[b.3 as usize];
+                catalog
+                    .name(left)
+                    .cmp(catalog.name(right))
+                    .then(left.id.cmp(&right.id))
+            })
+        });
+        ranked
+            .into_iter()
+            .map(|(_, _, _, slot)| Slot(slot))
+            .collect()
     }
 }
 
@@ -2291,6 +3469,27 @@ mod tests {
             reason,
             directory,
             name: name.encode_utf16().collect(),
+            size: 0,
+            modified: 0,
+        }
+    }
+
+    fn record_meta(
+        id: u64,
+        parent: u64,
+        directory: bool,
+        name: &str,
+        size: u64,
+        modified: u32,
+    ) -> Record {
+        Record {
+            id,
+            parent,
+            reason: 0,
+            directory,
+            name: name.encode_utf16().collect(),
+            size,
+            modified,
         }
     }
 
@@ -2400,8 +3599,15 @@ mod tests {
     #[test]
     fn writes_and_reads_the_same_catalog() {
         let mut catalog = Catalog::new(7, 42);
-        catalog.insert(record(21, 5, true, "Thư mục", 0));
-        catalog.insert(record(22, 21, false, "Đồ án.docx", 0));
+        catalog.insert(record_meta(21, 5, true, "Thư mục", 0, 1_790_000_000));
+        catalog.insert(record_meta(
+            22,
+            21,
+            false,
+            "Đồ án.docx",
+            4_294_967_500,
+            1_796_688_000,
+        ));
         let path = std::env::temp_dir().join(format!("gonavo-catalog-{}.bin", std::process::id()));
         catalog
             .write(&std::fs::File::create(&path).unwrap())
@@ -2415,6 +3621,13 @@ mod tests {
         let index = loaded.search_index();
         let found = index.search(&loaded, "D:\\", "do an", 20);
         assert_eq!(found.paths, [PathBuf::from(r"D:\Thư mục\Đồ án.docx")]);
+        let file_slot = loaded.slot_of_id(22).unwrap();
+        assert_eq!(
+            loaded.entry_meta(file_slot),
+            Some((false, 4_294_967_500, 1_796_688_000))
+        );
+        let dir_slot = loaded.slot_of_id(21).unwrap();
+        assert_eq!(loaded.entry_meta(dir_slot), Some((true, 0, 1_790_000_000)));
     }
 
     fn full(catalog: &mut Catalog, root: &str, query: &str, limit: usize) -> Matches {
@@ -2805,5 +4018,272 @@ mod tests {
             .filter_map(|slot| catalog.path("D:\\", slot))
             .collect();
         assert_eq!(folders, [PathBuf::from(r"D:\alpha\launcher_widgets")]);
+    }
+
+    #[test]
+    fn sorts_by_size_and_modified_without_query_and_computes_folder_sizes_with_hardlinks() {
+        let mut catalog = Catalog::new(1, 0);
+        catalog.insert_link(record_meta(20, 5, true, "Games", 0, 1_700_000_000));
+        catalog.insert_link(record_meta(
+            21,
+            20,
+            true,
+            "Genshin Impact",
+            0,
+            1_700_000_000,
+        ));
+        catalog.insert_link(record_meta(
+            22,
+            21,
+            false,
+            "audio.pck",
+            5_000,
+            1_710_000_000,
+        ));
+        catalog.insert_link(record_meta(23, 5, true, "Projects", 0, 1_750_000_000));
+        catalog.insert_link(record_meta(24, 23, true, "gonavo", 0, 1_760_000_000));
+        catalog.insert_link(record_meta(25, 24, true, "target", 0, 1_790_000_000));
+        catalog.insert_link(record_meta(26, 25, true, "release", 0, 1_790_000_000));
+        catalog.insert_link(record_meta(27, 25, true, "deps", 0, 1_790_000_000));
+        // Hard-linked binary inside target\release and target\deps (1,000 bytes physical!)
+        catalog.insert_link(record_meta(
+            28,
+            26,
+            false,
+            "gonavo.exe",
+            1_000,
+            1_795_000_000,
+        ));
+        catalog.insert_link(record_meta(28, 27, false, "gonavo-abc.exe", 0, 0));
+        // Extensionless big file (3,000 bytes)
+        catalog.insert_link(record_meta(29, 24, false, "BIGBLOB", 3_000, 1_720_000_000));
+        // Old temp file (2,000 bytes)
+        catalog.insert_link(record_meta(30, 5, true, "Temp", 0, 1_600_000_000));
+        catalog.insert_link(record_meta(31, 30, false, "old.vmrs", 2_000, 1_650_000_000));
+        let index = catalog.search_index();
+
+        // 1. Top files by size with empty query (includes extensionless BIGBLOB!)
+        let top_files: Vec<PathBuf> = index
+            .query_filtered(
+                &catalog,
+                "",
+                10,
+                &QueryFilter {
+                    kind: EntryKind::Files,
+                    sort: SortBy::Size,
+                    ..Default::default()
+                },
+                None,
+            )
+            .into_iter()
+            .filter_map(|s| catalog.path("D:\\", s))
+            .collect();
+        assert_eq!(
+            top_files,
+            [
+                PathBuf::from(r"D:\Games\Genshin Impact\audio.pck"),
+                PathBuf::from(r"D:\Projects\gonavo\BIGBLOB"),
+                PathBuf::from(r"D:\Temp\old.vmrs"),
+                PathBuf::from(r"D:\Projects\gonavo\target\release\gonavo.exe"),
+                PathBuf::from(r"D:\Projects\gonavo\target\deps\gonavo-abc.exe"),
+            ]
+        );
+
+        // 2. Exclude Genshin Impact -> BIGBLOB becomes #1!
+        let excluded_files: Vec<PathBuf> = index
+            .query_filtered(
+                &catalog,
+                "",
+                3,
+                &QueryFilter {
+                    kind: EntryKind::Files,
+                    exclude: vec![21],
+                    sort: SortBy::Size,
+                    ..Default::default()
+                },
+                None,
+            )
+            .into_iter()
+            .filter_map(|s| catalog.path("D:\\", s))
+            .collect();
+        assert_eq!(
+            excluded_files,
+            [
+                PathBuf::from(r"D:\Projects\gonavo\BIGBLOB"),
+                PathBuf::from(r"D:\Temp\old.vmrs"),
+                PathBuf::from(r"D:\Projects\gonavo\target\release\gonavo.exe"),
+            ]
+        );
+
+        // 3. Folder sizes deduplicate hard links (target = 1000, Projects = 4000, Games = 5000, Temp = 2000)
+        let fsizes = catalog.folder_sizes(None, &[]);
+        assert_eq!(fsizes.get(catalog.slot_of_id(25).unwrap()), 1_000);
+        assert_eq!(fsizes.get(catalog.slot_of_id(23).unwrap()), 4_000);
+        assert_eq!(fsizes.get(catalog.slot_of_id(20).unwrap()), 5_000);
+        assert_eq!(fsizes.get(catalog.slot_of_id(30).unwrap()), 2_000);
+
+        // Folder sizes with Genshin excluded: Games becomes 0!
+        let fsizes_ex = catalog.folder_sizes(None, &[21]);
+        assert_eq!(fsizes_ex.get(catalog.slot_of_id(20).unwrap()), 0);
+        assert_eq!(fsizes_ex.get(catalog.slot_of_id(23).unwrap()), 4_000);
+
+        // 4. Top-level folders (--max-depth 1 --folders --sort size)
+        let top_dirs: Vec<PathBuf> = index
+            .query_filtered(
+                &catalog,
+                "",
+                10,
+                &QueryFilter {
+                    kind: EntryKind::Folders,
+                    max_depth: Some(1),
+                    sort: SortBy::Size,
+                    ..Default::default()
+                },
+                Some(&fsizes),
+            )
+            .into_iter()
+            .filter_map(|s| catalog.path("D:\\", s))
+            .collect();
+        assert_eq!(
+            top_dirs,
+            [
+                PathBuf::from(r"D:\Games"),
+                PathBuf::from(r"D:\Projects"),
+                PathBuf::from(r"D:\Temp"),
+            ]
+        );
+
+        // 5. Filter by modified date (--older-than 1_715_000_000 --files --sort modified --reverse)
+        let old_files: Vec<PathBuf> = index
+            .query_filtered(
+                &catalog,
+                "",
+                10,
+                &QueryFilter {
+                    kind: EntryKind::Files,
+                    modified_before: Some(1_715_000_000),
+                    sort: SortBy::Modified,
+                    reverse: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .into_iter()
+            .filter_map(|s| catalog.path("D:\\", s))
+            .collect();
+        assert_eq!(
+            old_files,
+            [
+                PathBuf::from(r"D:\Temp\old.vmrs"),
+                PathBuf::from(r"D:\Games\Genshin Impact\audio.pck"),
+            ]
+        );
+    }
+
+    #[test]
+    fn exact_match_and_no_nested_suppress_substrings_and_nested_node_modules() {
+        let mut catalog = Catalog::new(1, 0);
+        catalog.insert_link(record_meta(20, 5, true, "app", 0, 1_700_000_000));
+        catalog.insert_link(record_meta(21, 20, true, "node_modules", 0, 1_700_000_000));
+        catalog.insert_link(record_meta(22, 21, true, "pkg", 0, 1_700_000_000));
+        catalog.insert_link(record_meta(23, 22, true, "node_modules", 0, 1_700_000_000));
+        catalog.insert_link(record_meta(24, 23, false, "a.js", 500, 1_700_000_000));
+        catalog.insert_link(record_meta(25, 21, false, "b.js", 1_500, 1_700_000_000));
+        catalog.insert_link(record_meta(
+            26,
+            20,
+            true,
+            "my_node_modules_backup",
+            0,
+            1_700_000_000,
+        ));
+        catalog.insert_link(record_meta(27, 5, true, "web", 0, 1_700_000_000));
+        catalog.insert_link(record_meta(28, 27, true, "node_modules", 0, 1_700_000_000));
+        catalog.insert_link(record_meta(29, 28, false, "c.js", 5_000, 1_700_000_000));
+        // Dotfile exact match (must NOT treat .gitignore as extension filter!)
+        catalog.insert_link(record_meta(30, 20, false, ".gitignore", 100, 1_700_000_000));
+        catalog.insert_link(record_meta(
+            31,
+            20,
+            false,
+            "foo.gitignore",
+            200,
+            1_700_000_000,
+        ));
+        let index = catalog.search_index();
+        let fsizes = catalog.folder_sizes(None, &[]);
+
+        let nm: Vec<PathBuf> = index
+            .query_filtered(
+                &catalog,
+                "node_modules",
+                20,
+                &QueryFilter {
+                    kind: EntryKind::Folders,
+                    exact: true,
+                    no_nested: true,
+                    sort: SortBy::Size,
+                    ..Default::default()
+                },
+                Some(&fsizes),
+            )
+            .into_iter()
+            .filter_map(|s| catalog.path("D:\\", s))
+            .collect();
+        assert_eq!(
+            nm,
+            [
+                PathBuf::from(r"D:\web\node_modules"),
+                PathBuf::from(r"D:\app\node_modules"),
+            ]
+        );
+        assert_eq!(fsizes.get(catalog.slot_of_id(21).unwrap()), 2_000);
+        assert_eq!(fsizes.get(catalog.slot_of_id(28).unwrap()), 5_000);
+
+        let exact_dotfile: Vec<PathBuf> = index
+            .query_filtered(
+                &catalog,
+                ".gitignore",
+                10,
+                &QueryFilter {
+                    exact: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .into_iter()
+            .filter_map(|s| catalog.path("D:\\", s))
+            .collect();
+        assert_eq!(exact_dotfile, [PathBuf::from(r"D:\app\.gitignore")]);
+    }
+
+    #[test]
+    fn rename_preserves_metadata_and_stale_meta_bitset_survives_relayout() {
+        let mut catalog = Catalog::new(1, 0);
+        catalog.insert(record_meta(
+            20,
+            5,
+            false,
+            "movie.mkv",
+            4_000_000_000,
+            1_790_000_000,
+        ));
+        let mut index = catalog.search_index();
+
+        // Rename via USN (size=0, modified=0) must preserve size and modified!
+        assert!(catalog.apply(record(20, 5, false, "film.mkv", RENAME_NEW_NAME)));
+        index.update(&mut catalog);
+        let slot = catalog.slot_of_id(20).unwrap();
+        assert_eq!(
+            catalog.entry_meta(slot),
+            Some((false, 4_000_000_000, 1_790_000_000))
+        );
+
+        // Mark stale, force relayout, then drain stale IDs -> still resolves to 20!
+        catalog.mark_meta_stale(20);
+        assert_eq!(catalog.stale_meta_count(), 1);
+        catalog.remove_unreachable();
+        assert_eq!(catalog.take_stale_meta_ids(), vec![20]);
+        assert_eq!(catalog.stale_meta_count(), 0);
     }
 }

@@ -160,21 +160,39 @@ pub fn fallback_user_files(extensions: &[String]) -> Vec<PathBuf> {
 }
 
 pub fn files_in(root: &Path, extensions: &[String]) -> Vec<PathBuf> {
+    files_in_excluding(root, extensions, &[])
+}
+
+pub fn files_in_excluding(root: &Path, extensions: &[String], exclude: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    collect_dir_scoped(root, 0, extensions, &mut seen, &mut out);
+    let excluded: Vec<String> = exclude.iter().map(|p| normalize_exclude_path(p)).collect();
+    collect_dir_scoped(root, 0, extensions, &excluded, &mut seen, &mut out);
     out
+}
+
+fn normalize_exclude_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    let stripped = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    stripped.trim_end_matches(['\\', '/']).to_ascii_lowercase()
 }
 
 fn collect_dir_scoped(
     dir: &Path,
     depth: usize,
     extensions: &[String],
+    excluded: &[String],
     seen: &mut HashSet<String>,
     out: &mut Vec<PathBuf>,
 ) {
     if depth > MAX_SCOPED_DEPTH || out.len() >= MAX_FALLBACK_FILES {
         return;
+    }
+    if !excluded.is_empty() {
+        let current = normalize_exclude_path(dir);
+        if excluded.iter().any(|ex| ex == &current) {
+            return;
+        }
     }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -192,7 +210,7 @@ fn collect_dir_scoped(
             if IGNORED_SEGMENTS.contains(&name.as_str()) {
                 continue;
             }
-            collect_dir_scoped(&path, depth + 1, extensions, seen, out);
+            collect_dir_scoped(&path, depth + 1, extensions, excluded, seen, out);
         } else if meta.is_file() && matches_extension(&path, extensions) {
             let lower = path.to_string_lossy().to_ascii_lowercase();
             if seen.insert(lower) {
@@ -800,8 +818,10 @@ mod tests {
         fs::write(&other, "hello").unwrap();
 
         let found = files_in(&root, &["rs".to_owned()]);
-        let _ = fs::remove_dir_all(&root);
+        assert_eq!(found, vec![wanted.clone()]);
 
-        assert_eq!(found, vec![wanted]);
+        let excluded = files_in_excluding(&root, &["rs".to_owned()], &[root.join("src")]);
+        let _ = fs::remove_dir_all(&root);
+        assert!(excluded.is_empty());
     }
 }

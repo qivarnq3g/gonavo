@@ -2,6 +2,80 @@
 
 Each version starts with a short summary, followed by a list of changes, written in every interface language: Vietnamese, English, Simplified Chinese, Japanese, Russian, Korean, Spanish, French and German. Gonavo shows the section that matches its interface language in Settings > Updates, and the release workflow publishes the same section on GitHub Releases.
 
+## v0.2.33
+
+### Tiếng Việt
+
+Lệnh dòng lệnh `gonavo q` giờ hỗ trợ xếp hạng và lọc theo dung lượng, tổng dung lượng thư mục, khớp chính xác tên, ngày sửa và loại trừ thư mục.
+
+- Đọc dung lượng tệp và thời gian sửa đổi trực tiếp từ bảng MFT của NTFS (kèm cập nhật lười qua nhật ký USN để giữ nguyên tốc độ gõ `Alt+Space`), cho phép dùng `--sort size|modified`, `--reverse`, `--min-size`, `--max-size`, `--older-than` và `--newer-than` ngay cả khi không nhập tên hay đuôi tệp.
+- Tính tổng dung lượng đệ quy của từng thư mục theo yêu cầu (khử đếm trùng liên kết cứng, không tốn thêm RAM thường trực), trả thẳng trong trường `size` của `--json` và hỗ trợ `--max-depth <N>` để soi dung lượng từng tầng thư mục.
+- Thêm `--exact` để khớp chính xác trọn tên, `--no-nested` để bỏ các thư mục lồng trùng khớp bên trong (như `node_modules`) và `--exclude <thư mục>` (lặp lại được) để loại trừ thư mục khỏi kết quả, khỏi tổng dung lượng và cả khi tìm nội dung `in:`.
+
+### English
+
+Command-line search with `gonavo q` now supports size and date sorting/filtering, recursive folder sizes, exact name matching, nested-match pruning and folder exclusions.
+
+- Reads file sizes and modification timestamps directly from the NTFS Master File Table (with lazy USN updates so `Alt+Space` latency stays unaffected), enabling `--sort size|modified`, `--reverse`, `--min-size`, `--max-size`, `--older-than` and `--newer-than` even without typing a filename or extension.
+- Computes recursive folder totals on demand (deduplicating hard links with zero permanent RAM overhead), outputs them in the `--json` `size` field, and adds `--max-depth <N>` to inspect folder sizes level by level.
+- Added `--exact` for exact full-name matching, `--no-nested` to skip matches nested inside another matched folder (such as `node_modules`), and repeatable `--exclude <dir>` to skip folders from results, folder totals and `in:` content searches.
+
+### 简体中文
+
+命令行搜索 `gonavo q` 现已支持按大小和修改日期排序筛选、计算文件夹总大小、精确名称匹配、跳过嵌套重复目录以及排除指定文件夹。
+
+- 直接从 NTFS 主文件表读取文件大小和修改时间（配合 USN 日志按需同步，不影响 `Alt+Space` 搜索速度），无需输入文件名或扩展名即可使用 `--sort size|modified`、`--reverse`、`--min-size`、`--max-size`、`--older-than` 和 `--newer-than`。
+- 按需递归汇总每个文件夹的总大小（自动去重硬链接，不增加常驻内存占用），在 `--json` 的 `size` 字段中直接返回，并新增 `--max-depth <N>` 按目录层级查看占用空间。
+- 新增 `--exact` 精确匹配完整名称、`--no-nested` 跳过已匹配目录内的嵌套重复项（如 `node_modules`），以及可重复使用的 `--exclude <目录>` 选项，从结果、目录汇总和 `in:` 内容搜索中排除指定目录。
+
+### 日本語
+
+コマンド ライン検索 `gonavo q` が、サイズや更新日時での並び替え・絞り込み、フォルダーの合計サイズ計算、完全一致検索、ネスト除外、フォルダー除外に対応しました。
+
+- NTFS の MFT からファイル サイズと更新日時を直接読み取り（USN ジャーナルによる遅延更新で `Alt+Space` の応答速度を維持）、ファイル名や拡張子を指定しなくても `--sort size|modified`、`--reverse`、`--min-size`、`--max-size`、`--older-than`、`--newer-than` を利用できます。
+- フォルダーごとの再帰合計サイズを要求時に計算し（ハードリンクの重複を除外、常駐メモリ増加なし）、`--json` の `size` に出力するほか、`--max-depth <N>` で階層ごとの容量確認にも対応しました。
+- 名称の完全一致を行う `--exact`、一致したフォルダー内の入れ子結果を省く `--no-nested`（`node_modules` などに有効）、複数指定できる `--exclude <フォルダー>`（検索結果・フォルダー合計・`in:` 内容検索から除外）を追加しました。
+
+### Русский
+
+Поиск из командной строки `gonavo q` теперь поддерживает сортировку и фильтрацию по размеру и дате изменения, подсчёт суммарного размера папок, точное совпадение имени, пропуск вложенных совпадений и исключение папок.
+
+- Размеры файлов и время последнего изменения считываются напрямую из таблицы MFT NTFS (с отложенным обновлением по журналу USN, чтобы скорость `Alt+Space` не снижалась), позволяя использовать `--sort size|modified`, `--reverse`, `--min-size`, `--max-size`, `--older-than` и `--newer-than` даже без указания имени или расширения.
+- Рекурсивный размер папок вычисляется по запросу (с учётом жёстких ссылок без двойного подсчёта и без дополнительного расхода постоянной ОЗУ), возвращается в поле `size` вывода `--json`, а `--max-depth <N>` позволяет просматривать объём папок по уровням.
+- Добавлены `--exact` для точного совпадения полного имени, `--no-nested` для пропуска совпадений внутри уже найденной папки (например `node_modules`) и повторяемый `--exclude <папка>` для исключения папок из результатов, сумм размеров и поиска по содержимому `in:`.
+
+### 한국어
+
+명령줄 검색 `gonavo q`가 크기 및 수정 날짜 정렬·필터링, 폴더 총 용량 계산, 정확한 이름 일치, 중첩 결과 제외, 폴더 제외 기능을 지원합니다.
+
+- NTFS MFT에서 파일 크기와 수정 시간을 직접 읽어오고(USN 저널 기반 지연 동기화로 `Alt+Space` 속도를 유지), 파일 이름이나 확장자를 입력하지 않아도 `--sort size|modified`, `--reverse`, `--min-size`, `--max-size`, `--older-than`, `--newer-than`을 사용할 수 있습니다.
+- 요청 시 폴더별 재귀 총 용량을 계산해(하드 링크 중복 제거, 상주 메모리 추가 부담 없음) `--json`의 `size` 필드로 반환하며, `--max-depth <N>`으로 깊이별 폴더 크기를 확인할 수 있습니다.
+- 전체 이름과 정확히 일치하는 항목만 찾는 `--exact`, 이미 일치한 폴더 안의 중첩 항목(`node_modules` 등)을 건너뛰는 `--no-nested`, 결과·폴더 합계·`in:` 내용 검색에서 지정 폴더를 제외하는 반복 가능한 `--exclude <폴더>`를 추가했습니다.
+
+### Español
+
+La búsqueda por línea de comandos `gonavo q` ahora permite ordenar y filtrar por tamaño o fecha, calcular el tamaño total de carpetas, buscar coincidencias exactas de nombre, omitir carpetas anidadas y excluir directorios.
+
+- Lee los tamaños de archivo y las fechas de modificación directamente de la tabla MFT de NTFS (con actualización diferida mediante el registro USN para no afectar la velocidad de `Alt+Space`), permitiendo usar `--sort size|modified`, `--reverse`, `--min-size`, `--max-size`, `--older-than` y `--newer-than` incluso sin escribir un nombre ni una extensión.
+- Calcula bajo demanda el tamaño recursivo total de cada carpeta (sin contar dos veces enlaces duros y sin ocupar RAM permanente), lo incluye en el campo `size` de `--json` y añade `--max-depth <N>` para revisar el espacio por niveles.
+- Se añadieron `--exact` para coincidir con el nombre completo exacto, `--no-nested` para omitir resultados dentro de otra carpeta coincidente (como `node_modules`) y `--exclude <carpeta>` (repetible) para excluir carpetas de los resultados, de los totales y de la búsqueda de contenido `in:`.
+
+### Français
+
+La recherche en ligne de commande `gonavo q` prend désormais en charge le tri et le filtrage par taille ou date, le calcul de la taille totale des dossiers, la correspondance exacte, l'exclusion des doublons imbriqués et l'exclusion de dossiers.
+
+- Lit la taille des fichiers et la date de modification directement depuis la table MFT NTFS (avec mise à jour différée via le journal USN pour préserver la réactivité d'`Alt+Space`), permettant d'utiliser `--sort size|modified`, `--reverse`, `--min-size`, `--max-size`, `--older-than` et `--newer-than` même sans saisir de nom ni d'extension.
+- Calcule à la demande la taille récursive totale des dossiers (sans double comptage des liens physiques et sans surcoût permanent en RAM), l'affiche dans le champ `size` de `--json` et ajoute `--max-depth <N>` pour explorer l'espace par niveau.
+- Ajout de `--exact` pour correspondre exactement au nom complet, de `--no-nested` pour ignorer les résultats imbriqués dans un autre dossier correspondant (comme `node_modules`) et de `--exclude <dossier>` (répétable) pour exclure des dossiers des résultats, des totaux et de la recherche de contenu `in:`.
+
+### Deutsch
+
+Die Befehlszeilensuche `gonavo q` unterstützt jetzt Sortierung und Filterung nach Größe und Änderungsdatum, rekursive Ordnergrößen, exakte Namenssuche, das Ausblenden verschachtelter Treffer und das Ausschließen von Ordnern.
+
+- Liest Dateigrößen und Änderungszeiten direkt aus der NTFS-MFT (mit verzögerter Aktualisierung über das USN-Journal, damit `Alt+Space` genauso schnell bleibt) und ermöglicht `--sort size|modified`, `--reverse`, `--min-size`, `--max-size`, `--older-than` und `--newer-than` auch ohne Dateinamen oder Erweiterung.
+- Berechnet rekursive Gesamtgrößen für Ordner bei Bedarf (ohne Doppelzählung von Hardlinks und ohne dauerhaften RAM-Mehrverbrauch), gibt sie im Feld `size` von `--json` aus und ergänzt `--max-depth <N>` für eine ebenenweise Speicheranalyse.
+- Neu sind `--exact` für exakte vollständige Namensübereinstimmung, `--no-nested` zum Überspringen verschachtelter Treffer in bereits passenden Ordnern (wie `node_modules`) sowie das mehrfach nutzbare `--exclude <Ordner>` für Ergebnisse, Ordnersummen und die Inhaltssuche `in:`.
+
 ## v0.2.32
 
 ### Tiếng Việt

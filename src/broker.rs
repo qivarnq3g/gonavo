@@ -1,4 +1,6 @@
-use crate::catalog::{Catalog, EntryKind, Filter, Scope, SearchIndex};
+use crate::catalog::{
+    Catalog, EntryKind, Filter, FolderSizes, QueryFilter, Scope, SearchIndex, SortBy,
+};
 use crate::ntfs::Volume;
 use crate::pipe::{Endpoint, IO_TIMEOUT, REQUEST_LIMIT, RESPONSE_LIMIT, read_frame, write_frame};
 use crate::visibility::Root;
@@ -22,7 +24,20 @@ pub const CLI_MAX_LIMIT: usize = 1000;
 const DRIVE_LIMIT: usize = 26;
 const CONTENT_PREFIX: &str = "\x01content\t";
 const CLI_PREFIX: &str = "\0query\t";
+const CLI_V2_PREFIX: &str = "\0query2\t";
+const EXCLUDE_SEP: char = '\x1f';
+const MAX_EXCLUDES: usize = 64;
+const HIT_FLAG_DIR: u8 = 1;
+const HIT_FLAG_SIZE: u8 = 2;
 const CONTENT_LIMIT: usize = 320;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CliHit {
+    pub path: PathBuf,
+    pub folder: bool,
+    pub size: Option<u64>,
+    pub modified: Option<u32>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CliQuery<'a> {
@@ -30,6 +45,33 @@ pub struct CliQuery<'a> {
     pub limit: usize,
     pub kind: EntryKind,
     pub scope: Option<&'a Path>,
+    pub exclude: &'a [PathBuf],
+    pub exact: bool,
+    pub no_nested: bool,
+    pub max_depth: Option<u32>,
+    pub min_size: Option<u64>,
+    pub max_size: Option<u64>,
+    pub modified_after: Option<u32>,
+    pub modified_before: Option<u32>,
+    pub sort: SortBy,
+    pub reverse: bool,
+    pub want_meta: bool,
+}
+
+impl CliQuery<'_> {
+    fn is_v1_compatible(&self) -> bool {
+        !self.query.trim().is_empty()
+            && self.exclude.is_empty()
+            && !self.exact
+            && !self.no_nested
+            && self.max_depth.is_none()
+            && self.min_size.is_none()
+            && self.max_size.is_none()
+            && self.modified_after.is_none()
+            && self.modified_before.is_none()
+            && self.sort == SortBy::Name
+            && !self.reverse
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -38,6 +80,26 @@ struct ParsedCli<'a> {
     kind: EntryKind,
     scope: Option<(u8, Vec<&'a str>)>,
     query: &'a str,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedCliV2<'a> {
+    limit: usize,
+    filter: QueryFilter,
+    scope: Option<(u8, Vec<&'a str>)>,
+    excludes: Vec<(u8, Vec<&'a str>)>,
+    want_meta: bool,
+    query: &'a str,
+}
+
+impl ParsedCliV2<'_> {
+    fn allows_fuzzy(&self) -> bool {
+        !self.query.trim().is_empty()
+            && !self.filter.exact
+            && self.filter.sort == SortBy::Name
+            && !self.filter.reverse
+            && !self.filter.needs_meta()
+    }
 }
 
 pub fn compact_heap() {
@@ -256,6 +318,206 @@ pub fn serve(log: bool) -> io::Result<()> {
             }
             let measure = trace.is_some();
             let client = &*pipe;
+            if let Some(rest) = query.strip_prefix(CLI_V2_PREFIX) {
+                let parsed = decode_cli_v2_request(rest).ok_or_else(invalid_request)?;
+                let target_letter = parsed.scope.as_ref().map(|(letter, _)| *letter);
+                let drive_excluded = |letter: u8| {
+                    parsed
+                        .excludes
+                        .iter()
+                        .any(|(ex_letter, parts)| *ex_letter == letter && parts.is_empty())
+                };
+                let active_drives = drives
+                    .iter()
+                    .filter(|drive| {
+                        target_letter.is_none_or(|letter| drive.letter == letter)
+                            && !drive_excluded(drive.letter)
+                    })
+                    .count();
+                let drive_budget = RESPONSE_LIMIT / active_drives.max(1);
+                let needs_meta = parsed.want_meta || parsed.filter.needs_meta();
+                let needs_folder_sizes = parsed.filter.kind != EntryKind::Files
+                    && (parsed.want_meta || parsed.filter.needs_size());
+                let ranked = each_drive(&mut drives, |drive| -> io::Result<Found> {
+                    if target_letter.is_some_and(|letter| drive.letter != letter)
+                        || drive_excluded(drive.letter)
+                    {
+                        return Ok(Found::new(Duration::ZERO));
+                    }
+                    let began = Instant::now();
+                    let refreshed = refresh(drive);
+                    if refreshed.is_ok() && needs_meta {
+                        sync_meta_drive(drive, deadline);
+                    }
+                    let mut found = Found::new(began.elapsed());
+                    if refreshed.is_err() {
+                        return Ok(found);
+                    }
+                    let Some((catalog, index)) = drive.state.as_ref() else {
+                        return Ok(found);
+                    };
+                    let under = match &parsed.scope {
+                        None => None,
+                        Some((_, parts)) => match index.directory_scope(catalog, parts) {
+                            Scope::All => None,
+                            Scope::Under(id) => Some(id),
+                            Scope::Missing => return Ok(found),
+                        },
+                    };
+                    let _identity = endpoint.impersonate(client)?;
+                    let Ok(mut root) = Root::open(&drive.volume.key) else {
+                        return Ok(found);
+                    };
+                    if let Some(scope_id) = under {
+                        let visible_scope = catalog
+                            .slot_of_id(scope_id)
+                            .and_then(|slot| catalog.path_components(slot))
+                            .is_some_and(|components| root.visible(&components));
+                        if !visible_scope {
+                            found.root = Some(root);
+                            return Ok(found);
+                        }
+                    }
+                    let drive_filter =
+                        drive_query_filter(drive.letter, index, catalog, &parsed, under);
+                    let folder_sizes = needs_folder_sizes
+                        .then(|| catalog.folder_sizes(under, &drive_filter.exclude));
+                    let initial_budget = v2_candidate_budget(parsed.limit, drive_filter.sort);
+                    let slots = index.query_filtered(
+                        catalog,
+                        parsed.query,
+                        initial_budget,
+                        &drive_filter,
+                        folder_sizes.as_ref(),
+                    );
+                    let prefix = format!("{}\\", drive.name());
+                    let returned = visible_v2_response(
+                        &mut root,
+                        catalog,
+                        &slots,
+                        folder_sizes.as_ref(),
+                        &prefix,
+                        deadline,
+                        parsed.limit,
+                        drive_budget,
+                        measure,
+                        &mut found.access,
+                        &mut found.response,
+                    );
+                    if returned < parsed.limit
+                        && slots.len() == initial_budget
+                        && drive_filter.sort != SortBy::Name
+                        && Instant::now() < deadline
+                        && found.response.len() + 256 < drive_budget
+                    {
+                        let expanded = (initial_budget.saturating_mul(8)).min(65_536);
+                        let more = index.query_filtered(
+                            catalog,
+                            parsed.query,
+                            expanded,
+                            &drive_filter,
+                            folder_sizes.as_ref(),
+                        );
+                        if more.len() > initial_budget {
+                            visible_v2_response(
+                                &mut root,
+                                catalog,
+                                &more[initial_budget..],
+                                folder_sizes.as_ref(),
+                                &prefix,
+                                deadline,
+                                parsed.limit - returned,
+                                drive_budget,
+                                measure,
+                                &mut found.access,
+                                &mut found.response,
+                            );
+                        }
+                    }
+                    found.root = Some(root);
+                    Ok(found)
+                });
+                let mut roots = Vec::new();
+                for found in ranked {
+                    found?.collect(&mut response, &mut journal, &mut access_time, &mut roots);
+                }
+                if response.is_empty() && Instant::now() < deadline && parsed.allows_fuzzy() {
+                    let fuzzy = each_drive(&mut drives, |drive| -> io::Result<Found> {
+                        if target_letter.is_some_and(|letter| drive.letter != letter)
+                            || drive_excluded(drive.letter)
+                        {
+                            return Ok(Found::new(Duration::ZERO));
+                        }
+                        let mut found = Found::new(Duration::ZERO);
+                        if Instant::now() >= deadline {
+                            return Ok(found);
+                        }
+                        let Some((catalog, index)) = drive.state.as_ref() else {
+                            return Ok(found);
+                        };
+                        let under = match &parsed.scope {
+                            None => None,
+                            Some((_, parts)) => match index.directory_scope(catalog, parts) {
+                                Scope::All => None,
+                                Scope::Under(id) => Some(id),
+                                Scope::Missing => return Ok(found),
+                            },
+                        };
+                        let drive_filter =
+                            drive_query_filter(drive.letter, index, catalog, &parsed, under);
+                        let slots = index.fuzzy_ids_query_filtered(
+                            catalog,
+                            parsed.query,
+                            fuzzy_budget(parsed.limit),
+                            &drive_filter,
+                        );
+                        if slots.is_empty() {
+                            return Ok(found);
+                        }
+                        let _identity = endpoint.impersonate(client)?;
+                        if let Ok(mut root) = Root::open(&drive.volume.key) {
+                            let folder_sizes = needs_folder_sizes
+                                .then(|| catalog.folder_sizes(under, &drive_filter.exclude));
+                            visible_v2_response(
+                                &mut root,
+                                catalog,
+                                &slots,
+                                folder_sizes.as_ref(),
+                                &format!("{}\\", drive.name()),
+                                deadline,
+                                parsed.limit,
+                                drive_budget,
+                                measure,
+                                &mut found.access,
+                                &mut found.response,
+                            );
+                            found.root = Some(root);
+                        }
+                        Ok(found)
+                    });
+                    for found in fuzzy {
+                        found?.collect(&mut response, &mut journal, &mut access_time, &mut roots);
+                    }
+                }
+                let searched = start.elapsed();
+                write_frame(pipe, &response)?;
+                drop(roots);
+                read_frame(pipe, 0)?;
+                if let Some(trace) = trace.as_mut() {
+                    let _ = writeln!(
+                        trace,
+                        "{},{},{},{}",
+                        journal.as_micros(),
+                        0,
+                        access_time.as_micros(),
+                        searched
+                            .saturating_sub(journal)
+                            .saturating_sub(access_time)
+                            .as_micros()
+                    );
+                }
+                return Ok(());
+            }
             if let Some(rest) = query.strip_prefix(CLI_PREFIX) {
                 let parsed = decode_cli_request(rest).ok_or_else(invalid_request)?;
                 let target_letter = parsed.scope.as_ref().map(|(letter, _)| *letter);
@@ -469,6 +731,12 @@ fn refresh(drive: &mut Drive) -> io::Result<()> {
     Ok(())
 }
 
+fn sync_meta_drive(drive: &mut Drive, deadline: Instant) {
+    if let Some((catalog, _)) = drive.state.as_mut() {
+        drive.volume.sync_meta(catalog, deadline);
+    }
+}
+
 fn build(volume: &Volume) -> io::Result<(Catalog, SearchIndex)> {
     for _ in 0..3 {
         let mut catalog = volume.build(volume.journal()?)?;
@@ -560,6 +828,76 @@ fn visible_response_limit(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn visible_v2_response(
+    root: &mut Root,
+    catalog: &Catalog,
+    slots: &[crate::catalog::Slot],
+    folder_sizes: Option<&FolderSizes>,
+    prefix: &str,
+    deadline: Instant,
+    limit: usize,
+    byte_limit: usize,
+    measure_access: bool,
+    access_time: &mut Duration,
+    response: &mut Vec<u8>,
+) -> usize {
+    let mut returned = 0;
+    let has_mft_meta = catalog.has_mft_meta();
+    for &slot in slots {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let Some((directory, file_size, modified)) = catalog.entry_meta(slot) else {
+            continue;
+        };
+        let Some(components) = catalog.path_components(slot) else {
+            continue;
+        };
+        let start = measure_access.then(Instant::now);
+        let visible = root.visible(&components);
+        if let Some(start) = start {
+            *access_time += start.elapsed();
+        }
+        if !visible {
+            continue;
+        }
+        let mut path: Vec<u16> = prefix.encode_utf16().collect();
+        for (position, component) in components.iter().enumerate() {
+            if position > 0 {
+                path.push(u16::from(b'\\'));
+            }
+            path.extend_from_slice(&component.name);
+        }
+        if response.len() + 17 + path.len() * 2 > byte_limit {
+            break;
+        }
+        let (has_size, size) = if directory {
+            match folder_sizes {
+                Some(sizes) if has_mft_meta => (true, sizes.get(slot)),
+                _ => (false, 0),
+            }
+        } else if has_mft_meta {
+            (true, file_size)
+        } else {
+            (false, 0)
+        };
+        let flags = u8::from(directory) | if has_size { HIT_FLAG_SIZE } else { 0 };
+        response.push(flags);
+        response.extend_from_slice(&modified.to_le_bytes());
+        response.extend_from_slice(&size.to_le_bytes());
+        response.extend_from_slice(&(path.len() as u32).to_le_bytes());
+        for unit in path {
+            response.extend_from_slice(&unit.to_le_bytes());
+        }
+        returned += 1;
+        if returned == limit {
+            break;
+        }
+    }
+    returned
+}
+
 pub fn content_candidates(extensions: &[String]) -> io::Result<Vec<PathBuf>> {
     let request = format!("{CONTENT_PREFIX}{}", extensions.join(","));
     if request.len() > REQUEST_LIMIT {
@@ -593,22 +931,56 @@ pub fn query(query: &str) -> io::Result<Vec<PathBuf>> {
     decode_paths(&response)
 }
 
-pub fn query_cli(req: &CliQuery<'_>) -> io::Result<Vec<PathBuf>> {
-    let encoded = encode_cli_request(req)?;
+pub fn query_cli(req: &CliQuery<'_>) -> io::Result<Vec<CliHit>> {
+    let encoded = encode_cli_v2_request(req)?;
     let mut pipe = Endpoint::new().connect()?;
     write_frame(&mut pipe, encoded.as_bytes())?;
     let response = match read_frame(&mut pipe, RESPONSE_LIMIT) {
         Ok(response) => response,
         Err(error) if is_legacy_disconnect(&error) => {
-            if req.scope.is_some() {
-                return Err(io::Error::new(io::ErrorKind::Unsupported, "legacy service"));
+            if !req.is_v1_compatible() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "legacy service v2",
+                ));
             }
-            return query(req.query);
+            return query_cli_v1(req);
         }
         Err(error) => return Err(error),
     };
     write_frame(&mut pipe, &[])?;
-    decode_paths_limit(&response, CLI_MAX_LIMIT * DRIVE_LIMIT)
+    decode_cli_hits(&response, CLI_MAX_LIMIT * DRIVE_LIMIT)
+}
+
+fn query_cli_v1(req: &CliQuery<'_>) -> io::Result<Vec<CliHit>> {
+    let encoded = encode_cli_request(req)?;
+    let mut pipe = Endpoint::new().connect()?;
+    write_frame(&mut pipe, encoded.as_bytes())?;
+    let paths = match read_frame(&mut pipe, RESPONSE_LIMIT) {
+        Ok(response) => {
+            write_frame(&mut pipe, &[])?;
+            decode_paths_limit(&response, CLI_MAX_LIMIT * DRIVE_LIMIT)?
+        }
+        Err(error) if is_legacy_disconnect(&error) => {
+            if req.scope.is_some() {
+                return Err(io::Error::new(io::ErrorKind::Unsupported, "legacy service"));
+            }
+            query(req.query)?
+        }
+        Err(error) => return Err(error),
+    };
+    Ok(paths
+        .into_iter()
+        .map(|path| {
+            let folder = path.is_dir();
+            CliHit {
+                path,
+                folder,
+                size: None,
+                modified: None,
+            }
+        })
+        .collect())
 }
 
 fn is_legacy_disconnect(error: &io::Error) -> bool {
@@ -625,11 +997,41 @@ fn candidate_budget(limit: usize) -> usize {
         .min(4096)
 }
 
+fn v2_candidate_budget(limit: usize, sort: SortBy) -> usize {
+    if sort != SortBy::Name {
+        limit.saturating_mul(4).saturating_add(512).min(8192)
+    } else {
+        candidate_budget(limit)
+    }
+}
+
 fn fuzzy_budget(limit: usize) -> usize {
     limit
         .saturating_mul(4)
         .min(limit.saturating_mul(2).saturating_add(80))
         .min(2048)
+}
+
+fn drive_query_filter(
+    drive_letter: u8,
+    index: &SearchIndex,
+    catalog: &Catalog,
+    parsed: &ParsedCliV2<'_>,
+    under: Option<u64>,
+) -> QueryFilter {
+    let mut exclude = Vec::new();
+    for (letter, parts) in &parsed.excludes {
+        if *letter == drive_letter
+            && let Scope::Under(id) = index.directory_scope(catalog, parts)
+        {
+            exclude.push(id);
+        }
+    }
+    QueryFilter {
+        under,
+        exclude,
+        ..parsed.filter.clone()
+    }
 }
 
 fn cli_slots(
@@ -660,6 +1062,224 @@ fn cli_slots(
             filter,
         )
     }
+}
+
+fn encode_cli_v2_request(req: &CliQuery<'_>) -> io::Result<String> {
+    if req.limit == 0 || req.query.contains('\0') {
+        return Err(invalid_request());
+    }
+    if req.query.trim().is_empty() && (req.exact || !has_non_query_constraint(req)) {
+        return Err(invalid_request());
+    }
+    if req.max_depth == Some(0)
+        || req.exclude.len() > MAX_EXCLUDES
+        || (req.min_size.is_some() && req.max_size.is_some() && req.min_size > req.max_size)
+        || (req.modified_after.is_some()
+            && req.modified_before.is_some()
+            && req.modified_after > req.modified_before)
+    {
+        return Err(invalid_request());
+    }
+    let limit = req.limit.min(CLI_MAX_LIMIT);
+    let kind = match req.kind {
+        EntryKind::Any => 'a',
+        EntryKind::Files => 'f',
+        EntryKind::Folders => 'd',
+    };
+    let mut flags = String::with_capacity(4);
+    if req.exact {
+        flags.push('e');
+    }
+    if req.no_nested {
+        flags.push('n');
+    }
+    if req.reverse {
+        flags.push('r');
+    }
+    if req.want_meta {
+        flags.push('m');
+    }
+    let sort = match req.sort {
+        SortBy::Name => 'n',
+        SortBy::Size => 's',
+        SortBy::Modified => 'm',
+    };
+    let scope = match req.scope {
+        None => "",
+        Some(path) => {
+            let text = path.to_str().ok_or_else(invalid_request)?;
+            if text.bytes().any(|byte| byte < 0x20) || parse_scope(text).is_none() {
+                return Err(invalid_request());
+            }
+            text
+        }
+    };
+    let mut excludes = String::new();
+    for (idx, path) in req.exclude.iter().enumerate() {
+        let text = path.to_str().ok_or_else(invalid_request)?;
+        if text.bytes().any(|byte| byte < 0x20) || parse_scope(text).is_none() {
+            return Err(invalid_request());
+        }
+        if idx > 0 {
+            excludes.push(EXCLUDE_SEP);
+        }
+        excludes.push_str(text);
+    }
+    let min_size = req.min_size.map_or_else(String::new, |v| v.to_string());
+    let max_size = req.max_size.map_or_else(String::new, |v| v.to_string());
+    let mod_after = req
+        .modified_after
+        .map_or_else(String::new, |v| v.to_string());
+    let mod_before = req
+        .modified_before
+        .map_or_else(String::new, |v| v.to_string());
+    let max_depth = req.max_depth.map_or_else(String::new, |v| v.to_string());
+    let encoded = format!(
+        "{CLI_V2_PREFIX}{limit}\t{kind}\t{flags}\t{sort}\t{min_size}\t{max_size}\t{mod_after}\t{mod_before}\t{max_depth}\t{scope}\t{excludes}\t{}",
+        req.query
+    );
+    if encoded.len() > REQUEST_LIMIT {
+        return Err(invalid_request());
+    }
+    Ok(encoded)
+}
+
+fn has_non_query_constraint(req: &CliQuery<'_>) -> bool {
+    req.scope.is_some()
+        || !req.exclude.is_empty()
+        || req.kind != EntryKind::Any
+        || req.sort != SortBy::Name
+        || req.min_size.is_some()
+        || req.max_size.is_some()
+        || req.modified_after.is_some()
+        || req.modified_before.is_some()
+        || req.max_depth.is_some()
+}
+
+fn decode_cli_v2_request(rest: &str) -> Option<ParsedCliV2<'_>> {
+    if rest.contains('\0') {
+        return None;
+    }
+    let mut fields = rest.splitn(12, '\t');
+    let limit = fields.next()?.parse::<usize>().ok()?;
+    if limit == 0 || limit > CLI_MAX_LIMIT {
+        return None;
+    }
+    let kind = match fields.next()? {
+        "a" => EntryKind::Any,
+        "f" => EntryKind::Files,
+        "d" => EntryKind::Folders,
+        _ => return None,
+    };
+    let flags_text = fields.next()?;
+    let mut exact = false;
+    let mut no_nested = false;
+    let mut reverse = false;
+    let mut want_meta = false;
+    for byte in flags_text.bytes() {
+        match byte {
+            b'e' => exact = true,
+            b'n' => no_nested = true,
+            b'r' => reverse = true,
+            b'm' => want_meta = true,
+            _ => return None,
+        }
+    }
+    let sort = match fields.next()? {
+        "n" => SortBy::Name,
+        "s" => SortBy::Size,
+        "m" => SortBy::Modified,
+        _ => return None,
+    };
+    let parse_opt_u64 = |s: &str| -> Option<Option<u64>> {
+        if s.is_empty() {
+            Some(None)
+        } else {
+            Some(Some(s.parse::<u64>().ok()?))
+        }
+    };
+    let parse_opt_u32 = |s: &str| -> Option<Option<u32>> {
+        if s.is_empty() {
+            Some(None)
+        } else {
+            Some(Some(s.parse::<u32>().ok()?))
+        }
+    };
+    let min_size = parse_opt_u64(fields.next()?)?;
+    let max_size = parse_opt_u64(fields.next()?)?;
+    if min_size.is_some() && max_size.is_some() && min_size > max_size {
+        return None;
+    }
+    let modified_after = parse_opt_u32(fields.next()?)?;
+    let modified_before = parse_opt_u32(fields.next()?)?;
+    if modified_after.is_some() && modified_before.is_some() && modified_after > modified_before {
+        return None;
+    }
+    let max_depth = parse_opt_u32(fields.next()?)?;
+    if max_depth == Some(0) {
+        return None;
+    }
+    let scope_text = fields.next()?;
+    if scope_text.bytes().any(|byte| byte < 0x20) {
+        return None;
+    }
+    let scope = if scope_text.is_empty() {
+        None
+    } else {
+        Some(parse_scope(scope_text)?)
+    };
+    let excludes_text = fields.next()?;
+    let mut excludes = Vec::new();
+    if !excludes_text.is_empty() {
+        for item in excludes_text.split(EXCLUDE_SEP) {
+            if item.is_empty() || item.bytes().any(|byte| byte < 0x20) {
+                return None;
+            }
+            excludes.push(parse_scope(item)?);
+            if excludes.len() > MAX_EXCLUDES {
+                return None;
+            }
+        }
+    }
+    let query = fields.next()?;
+    if query.contains('\0') {
+        return None;
+    }
+    if query.trim().is_empty() {
+        let constrained = scope.is_some()
+            || !excludes.is_empty()
+            || kind != EntryKind::Any
+            || sort != SortBy::Name
+            || min_size.is_some()
+            || max_size.is_some()
+            || modified_after.is_some()
+            || modified_before.is_some()
+            || max_depth.is_some();
+        if exact || !constrained {
+            return None;
+        }
+    }
+    Some(ParsedCliV2 {
+        limit,
+        filter: QueryFilter {
+            kind,
+            under: None,
+            exclude: Vec::new(),
+            exact,
+            no_nested,
+            max_depth,
+            min_size,
+            max_size,
+            modified_after,
+            modified_before,
+            sort,
+            reverse,
+        },
+        scope,
+        excludes,
+        want_meta,
+        query,
+    })
 }
 
 fn encode_cli_request(req: &CliQuery<'_>) -> io::Result<String> {
@@ -897,9 +1517,49 @@ fn decode_paths_limit(mut response: &[u8], max_paths: usize) -> io::Result<Vec<P
     Ok(paths)
 }
 
+fn decode_cli_hits(mut response: &[u8], max_paths: usize) -> io::Result<Vec<CliHit>> {
+    let mut hits = Vec::new();
+    while !response.is_empty() {
+        let (header, rest) = response.split_at_checked(17).ok_or_else(invalid_request)?;
+        let flags = header[0];
+        if flags & !(HIT_FLAG_DIR | HIT_FLAG_SIZE) != 0 {
+            return Err(invalid_request());
+        }
+        let modified = u32::from_le_bytes(header[1..5].try_into().unwrap());
+        let size = u64::from_le_bytes(header[5..13].try_into().unwrap());
+        let length = u32::from_le_bytes(header[13..17].try_into().unwrap()) as usize;
+        if length == 0 || length > RESPONSE_LIMIT / 2 || hits.len() == max_paths {
+            return Err(invalid_request());
+        }
+        let (raw, rest) = rest
+            .split_at_checked(length * 2)
+            .ok_or_else(invalid_request)?;
+        let name = raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&unit| u16::from_le_bytes(unit))
+            .collect::<Vec<_>>();
+        if name.contains(&0) {
+            return Err(invalid_request());
+        }
+        hits.push(CliHit {
+            path: PathBuf::from(OsString::from_wide(&name)),
+            folder: flags & HIT_FLAG_DIR != 0,
+            size: (flags & HIT_FLAG_SIZE != 0).then_some(size),
+            modified: (modified != 0).then_some(modified),
+        });
+        response = rest;
+    }
+    Ok(hits)
+}
+
 fn valid_request(query: &str) -> bool {
     if query.len() > REQUEST_LIMIT {
         return false;
+    }
+    if let Some(rest) = query.strip_prefix(CLI_V2_PREFIX) {
+        return decode_cli_v2_request(rest).is_some();
     }
     if let Some(rest) = query.strip_prefix(CLI_PREFIX) {
         return decode_cli_request(rest).is_some();
@@ -944,13 +1604,25 @@ mod tests {
     #[test]
     fn encodes_and_decodes_cli_requests_with_scope_kind_and_limit() {
         let scope = PathBuf::from(r"D:\Projects\gonavo");
-        let encoded = encode_cli_request(&CliQuery {
-            query: "main.rs",
-            limit: 500,
-            kind: EntryKind::Files,
-            scope: Some(&scope),
-        })
-        .unwrap();
+        let base = |query, limit, kind, scope| CliQuery {
+            query,
+            limit,
+            kind,
+            scope,
+            exclude: &[],
+            exact: false,
+            no_nested: false,
+            max_depth: None,
+            min_size: None,
+            max_size: None,
+            modified_after: None,
+            modified_before: None,
+            sort: SortBy::Name,
+            reverse: false,
+            want_meta: false,
+        };
+        let encoded =
+            encode_cli_request(&base("main.rs", 500, EntryKind::Files, Some(&scope))).unwrap();
         assert!(valid_request(&encoded));
         let rest = encoded.strip_prefix(CLI_PREFIX).unwrap();
         let decoded = decode_cli_request(rest).unwrap();
@@ -960,12 +1632,12 @@ mod tests {
         assert_eq!(decoded.query, "main.rs");
 
         let root_scope = PathBuf::from(r"c:\");
-        let encoded_root = encode_cli_request(&CliQuery {
-            query: "foo\tbar",
-            limit: 5000,
-            kind: EntryKind::Folders,
-            scope: Some(&root_scope),
-        })
+        let encoded_root = encode_cli_request(&base(
+            "foo\tbar",
+            5000,
+            EntryKind::Folders,
+            Some(&root_scope),
+        ))
         .unwrap();
         let decoded_root =
             decode_cli_request(encoded_root.strip_prefix(CLI_PREFIX).unwrap()).unwrap();
@@ -974,17 +1646,101 @@ mod tests {
         assert_eq!(decoded_root.scope, Some((b'C', Vec::new())));
         assert_eq!(decoded_root.query, "foo\tbar");
 
-        let encoded_all = encode_cli_request(&CliQuery {
-            query: ".mp4",
-            limit: 1000,
-            kind: EntryKind::Any,
-            scope: None,
-        })
-        .unwrap();
+        let encoded_all = encode_cli_request(&base(".mp4", 1000, EntryKind::Any, None)).unwrap();
         let decoded_all =
             decode_cli_request(encoded_all.strip_prefix(CLI_PREFIX).unwrap()).unwrap();
         assert_eq!(decoded_all.scope, None);
         assert_eq!(decoded_all.query, ".mp4");
+    }
+
+    #[test]
+    fn encodes_and_decodes_cli_v2_requests_and_hits() {
+        let scope = PathBuf::from(r"D:\");
+        let excludes = vec![
+            PathBuf::from(r"D:\Games\Genshin Impact"),
+            PathBuf::from(r"D:\Backup"),
+        ];
+        let req = CliQuery {
+            query: "",
+            limit: 50,
+            kind: EntryKind::Files,
+            scope: Some(&scope),
+            exclude: &excludes,
+            exact: false,
+            no_nested: true,
+            max_depth: Some(2),
+            min_size: Some(100 * 1024 * 1024),
+            max_size: Some(10 * 1024 * 1024 * 1024),
+            modified_after: Some(1_700_000_000),
+            modified_before: Some(1_800_000_000),
+            sort: SortBy::Size,
+            reverse: true,
+            want_meta: true,
+        };
+        assert!(!req.is_v1_compatible());
+        let encoded = encode_cli_v2_request(&req).unwrap();
+        assert!(valid_request(&encoded));
+        let decoded = decode_cli_v2_request(encoded.strip_prefix(CLI_V2_PREFIX).unwrap()).unwrap();
+        assert_eq!(decoded.limit, 50);
+        assert_eq!(decoded.filter.kind, EntryKind::Files);
+        assert!(!decoded.filter.exact);
+        assert!(decoded.filter.no_nested);
+        assert!(decoded.filter.reverse);
+        assert_eq!(decoded.filter.max_depth, Some(2));
+        assert_eq!(decoded.filter.min_size, Some(100 * 1024 * 1024));
+        assert_eq!(decoded.filter.max_size, Some(10 * 1024 * 1024 * 1024));
+        assert_eq!(decoded.filter.modified_after, Some(1_700_000_000));
+        assert_eq!(decoded.filter.modified_before, Some(1_800_000_000));
+        assert_eq!(decoded.filter.sort, SortBy::Size);
+        assert!(decoded.want_meta);
+        assert_eq!(decoded.scope, Some((b'D', Vec::new())));
+        assert_eq!(
+            decoded.excludes,
+            vec![
+                (b'D', vec!["Games", "Genshin Impact"]),
+                (b'D', vec!["Backup"]),
+            ]
+        );
+        assert_eq!(decoded.query, "");
+
+        // Reject unconstrained empty query and invalid bounds
+        assert!(!valid_request("\0query2\t20\ta\t\tn\t\t\t\t\t\t\t\t"));
+        assert!(!valid_request("\0query2\t20\ta\te\tn\t\t\t\t\t\tD:\\\t\t"));
+        assert!(!valid_request(
+            "\0query2\t20\ta\t\tn\t200\t100\t\t\t\tD:\\\t\t"
+        ));
+        assert!(!valid_request(
+            "\0query2\t20\ta\t\tn\t\t\t\t\t0\tD:\\\t\tfoo"
+        ));
+
+        // Encode/decode CliHit binary frame
+        let mut frame = Vec::new();
+        let p1: Vec<u16> = r"D:\Games\big.iso".encode_utf16().collect();
+        frame.push(HIT_FLAG_SIZE);
+        frame.extend_from_slice(&1_796_688_000u32.to_le_bytes());
+        frame.extend_from_slice(&8_589_934_592u64.to_le_bytes());
+        frame.extend_from_slice(&(p1.len() as u32).to_le_bytes());
+        for u in p1 {
+            frame.extend_from_slice(&u.to_le_bytes());
+        }
+        let p2: Vec<u16> = r"D:\Projects\gonavo\target".encode_utf16().collect();
+        frame.push(HIT_FLAG_DIR | HIT_FLAG_SIZE);
+        frame.extend_from_slice(&0u32.to_le_bytes());
+        frame.extend_from_slice(&19_756_849_561u64.to_le_bytes());
+        frame.extend_from_slice(&(p2.len() as u32).to_le_bytes());
+        for u in p2 {
+            frame.extend_from_slice(&u.to_le_bytes());
+        }
+        let hits = decode_cli_hits(&frame, 100).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].path, PathBuf::from(r"D:\Games\big.iso"));
+        assert!(!hits[0].folder);
+        assert_eq!(hits[0].size, Some(8_589_934_592));
+        assert_eq!(hits[0].modified, Some(1_796_688_000));
+        assert_eq!(hits[1].path, PathBuf::from(r"D:\Projects\gonavo\target"));
+        assert!(hits[1].folder);
+        assert_eq!(hits[1].size, Some(19_756_849_561));
+        assert_eq!(hits[1].modified, None);
     }
 
     #[test]
@@ -1017,6 +1773,8 @@ mod tests {
             reason: 0,
             directory,
             name: name.encode_utf16().collect(),
+            size: 0,
+            modified: 0,
         };
         catalog.insert(rec(20, 5, true, "Projects"));
         catalog.insert(rec(21, 20, true, "gonavo"));

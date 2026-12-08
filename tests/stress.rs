@@ -15,6 +15,8 @@ fn make_record(id: u64, parent: u64, directory: bool, name: &str, reason: u32) -
         reason,
         directory,
         name: name.encode_utf16().collect(),
+        size: 0,
+        modified: 0,
     }
 }
 

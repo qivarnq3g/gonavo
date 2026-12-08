@@ -95,6 +95,8 @@ fn rec(id: u64, parent: u64, directory: bool, name: &str) -> Record {
         reason: 0,
         directory,
         name: name.encode_utf16().collect(),
+        size: 0,
+        modified: 0,
     }
 }
 

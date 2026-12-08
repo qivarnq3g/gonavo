@@ -73,7 +73,7 @@ fn help_exposes_service_install_and_regular_query() {
     assert!(help.contains("gonavo disable <"));
     assert!(help.contains("web-suggestions"));
     assert!(help.contains("update-check"));
-    assert!(help.contains("query <"));
+    assert!(help.contains("query ["));
     assert!(help.contains("launch [Alt+Space]"));
 }
 
@@ -145,6 +145,13 @@ fn query_rejects_bad_options_before_contacting_the_service() {
         &["q", "--files", "--folders", "x"],
         &["q", "-n"],
         &["q", "in:", "a"],
+        &["q", "--sort", "bogus"],
+        &["q", "--min-size", "10XB"],
+        &["q", "--max-depth", "0"],
+        &["q", "--older-than", "notadate"],
+        &["q", "--exact", "--folders"],
+        &["q", "--min-size", "20MB", "--max-size", "5MB"],
+        &["q", "in:", "hello", "--sort", "size"],
     ] {
         let output = gonavo_in("en", args);
         assert_eq!(output.status.code(), Some(2), "{args:?}");
@@ -159,7 +166,24 @@ fn query_help_lists_its_options() {
     let output = gonavo_in("en", &["query", "--help"]);
     assert!(output.status.success());
     let help = String::from_utf8_lossy(&output.stdout);
-    for option in ["--in", "--limit", "--files", "--folders", "--json", "in:"] {
+    for option in [
+        "--in",
+        "--exclude",
+        "--limit",
+        "--files",
+        "--folders",
+        "--exact",
+        "--no-nested",
+        "--max-depth",
+        "--min-size",
+        "--max-size",
+        "--older-than",
+        "--newer-than",
+        "--sort",
+        "--reverse",
+        "--json",
+        "in:",
+    ] {
         assert!(help.contains(option), "{option}");
     }
 }
@@ -198,6 +222,7 @@ fn query_content_with_in_scope_searches_only_the_given_folder() {
     std::fs::write(&target, "const UNIQUE_SCOPED_TOKEN_9482: u32 = 1;").unwrap();
 
     let scope = root.to_string_lossy().into_owned();
+    let exclude = root.join("sub").to_string_lossy().into_owned();
     let output = gonavo_in(
         "en",
         &[
@@ -209,11 +234,25 @@ fn query_content_with_in_scope_searches_only_the_given_folder() {
             ".rs",
         ],
     );
+    let excluded = gonavo_in(
+        "en",
+        &[
+            "q",
+            "--in",
+            &scope,
+            "--exclude",
+            &exclude,
+            "in:",
+            "UNIQUE_SCOPED_TOKEN_9482",
+            ".rs",
+        ],
+    );
     let _ = std::fs::remove_dir_all(&root);
 
     assert_eq!(output.status.code(), Some(0), "stderr: {}", stderr(&output));
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("needle.rs"), "stdout: {stdout}");
+    assert_eq!(excluded.status.code(), Some(1));
 }
 
 #[test]

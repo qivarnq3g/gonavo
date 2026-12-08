@@ -1,5 +1,6 @@
 use crate::catalog::{
-    CHANGE_REASONS, Catalog, HARD_LINK_CHANGE, Record, invalid_data, is_indexable, validate_name,
+    CHANGE_REASONS, Catalog, FILE_CREATE, FILE_DELETE, HARD_LINK_CHANGE, META_CHANGE_REASONS,
+    Record, invalid_data, is_indexable, validate_name,
 };
 use std::collections::HashSet;
 use std::ffi::c_void;
@@ -8,6 +9,7 @@ use std::io;
 use std::os::windows::fs::{FileExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, RawHandle};
 use std::ptr::{null, null_mut};
+use std::time::Instant;
 
 const GET_NTFS_VOLUME_DATA: u32 = 0x90064;
 const GET_NTFS_FILE_RECORD: u32 = 0x90068;
@@ -20,6 +22,7 @@ const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 const MFT_RECORD_MASK: u64 = (1 << 48) - 1;
 const MFT_FLAG_IN_USE: u16 = 0x0001;
 const MFT_FLAG_DIRECTORY: u16 = 0x0002;
+const ATTR_STANDARD_INFO: u32 = 0x10;
 const ATTR_ATTRIBUTE_LIST: u32 = 0x20;
 const ATTR_FILE_NAME: u32 = 0x30;
 const ATTR_DATA: u32 = 0x80;
@@ -27,6 +30,8 @@ const ATTR_END: u32 = 0xFFFF_FFFF;
 const NAMESPACE_DOS: u8 = 2;
 const USA_STRIDE: usize = 512;
 const READ_CHUNK: usize = 4 * 1024 * 1024;
+const WINDOWS_EPOCH_DIFF_SECS: u64 = 11_644_473_600;
+const FULL_META_REFRESH_THRESHOLD: usize = 25_000;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -87,6 +92,8 @@ struct ParsedRecord {
     sequence: u16,
     base_record: u64,
     names: Vec<(u64, Vec<u16>)>,
+    size: Option<u64>,
+    modified: u32,
 }
 
 pub struct Volume {
@@ -319,6 +326,47 @@ impl Volume {
         Ok(segments.into_iter().flat_map(|(_, runs)| runs).collect())
     }
 
+    fn read_extension_size(&self, raw: &[u8], id: u64, number: u64) -> Option<u64> {
+        let list = self.read_attr_list_bytes(raw)?;
+        let mut seen = HashSet::new();
+        seen.insert(number);
+        for ext_num in attribute_list_records(&list, ATTR_DATA) {
+            if seen.insert(ext_num)
+                && let Ok(Some(ext)) = self.read_mft_record(ext_num)
+                && let Some(ext_parsed) = parse_mft_record(&ext)
+                && ext_parsed.in_use
+                && ext_parsed.base_record == id
+                && let Some(size) = ext_parsed.size
+            {
+                return Some(size);
+            }
+        }
+        None
+    }
+
+    fn read_file_meta(&self, id: u64) -> io::Result<Option<(Option<u64>, u32)>> {
+        let number = id & MFT_RECORD_MASK;
+        let expected_seq = (id >> 48) as u16;
+        let Some(raw) = self.read_mft_record(number)? else {
+            return Ok(None);
+        };
+        let Some(parsed) = parse_mft_record(&raw) else {
+            return Ok(None);
+        };
+        if !parsed.in_use || parsed.base_record != 0 || parsed.sequence != expected_seq {
+            return Ok(None);
+        }
+        let size = if parsed.directory {
+            Some(0)
+        } else {
+            parsed
+                .size
+                .or_else(|| self.read_extension_size(&raw, id, number))
+                .or(Some(0))
+        };
+        Ok(Some((size, parsed.modified)))
+    }
+
     fn read_file_links(&self, id: u64) -> io::Result<Vec<Record>> {
         let number = id & MFT_RECORD_MASK;
         let expected_seq = (id >> 48) as u16;
@@ -332,6 +380,11 @@ impl Volume {
             return Ok(Vec::new());
         }
         let mut names = parsed.names;
+        let mut size = if parsed.directory {
+            Some(0)
+        } else {
+            parsed.size
+        };
         if let Some(list) = self.read_attr_list_bytes(&raw) {
             let mut seen = HashSet::new();
             seen.insert(number);
@@ -343,9 +396,28 @@ impl Volume {
                     && ext_parsed.base_record == id
                 {
                     names.extend(ext_parsed.names);
+                    if size.is_none() {
+                        size = ext_parsed.size;
+                    }
+                }
+            }
+            if size.is_none() {
+                for ext_num in attribute_list_records(&list, ATTR_DATA) {
+                    if seen.insert(ext_num)
+                        && let Ok(Some(ext)) = self.read_mft_record(ext_num)
+                        && let Some(ext_parsed) = parse_mft_record(&ext)
+                        && ext_parsed.in_use
+                        && ext_parsed.base_record == id
+                        && let Some(ext_size) = ext_parsed.size
+                    {
+                        size = Some(ext_size);
+                        break;
+                    }
                 }
             }
         }
+        let size = size.unwrap_or(0);
+        let modified = parsed.modified;
         Ok(names
             .into_iter()
             .map(|(parent, name)| Record {
@@ -354,6 +426,8 @@ impl Volume {
                 reason: 0,
                 directory: parsed.directory,
                 name,
+                size,
+                modified,
             })
             .collect())
     }
@@ -383,17 +457,15 @@ impl Volume {
         Ok(catalog)
     }
 
-    fn build_mft(&self, journal: Journal) -> io::Result<Catalog> {
+    fn scan_mft(&self, mut visit: impl FnMut(u64, &mut [u8])) -> io::Result<()> {
         let data = self.volume_data()?;
         let runs = self.mft_runs()?;
-        let mut catalog = Catalog::new(journal.id, journal.next);
         let record_size = data.bytes_per_record;
         let cluster_size = data.bytes_per_cluster;
         let chunk_clusters = (READ_CHUNK as u64 / cluster_size).max(1);
         let mut buffer = vec![0u8; (chunk_clusters * cluster_size) as usize];
         let mut mft_offset: u64 = 0;
         let mut carry = Vec::new();
-        let mut extensions: Vec<(u64, u64, Vec<u16>)> = Vec::new();
 
         for run in runs {
             if mft_offset >= data.mft_valid_length {
@@ -422,18 +494,13 @@ impl Volume {
                     if carry.len() == record_size {
                         let rec_num =
                             (mft_offset + cursor as u64 - record_size as u64) / record_size as u64;
-                        process_raw_record(rec_num, &mut carry, &mut catalog, &mut extensions);
+                        visit(rec_num, &mut carry);
                         carry.clear();
                     }
                 }
                 while cursor + record_size <= valid {
                     let rec_num = (mft_offset + cursor as u64) / record_size as u64;
-                    process_raw_record(
-                        rec_num,
-                        &mut slice[cursor..cursor + record_size],
-                        &mut catalog,
-                        &mut extensions,
-                    );
+                    visit(rec_num, &mut slice[cursor..cursor + record_size]);
                     cursor += record_size;
                 }
                 if cursor < valid {
@@ -444,6 +511,17 @@ impl Volume {
                 remaining -= take_clusters;
             }
         }
+        Ok(())
+    }
+
+    fn build_mft(&self, journal: Journal) -> io::Result<Catalog> {
+        let mut catalog = Catalog::new(journal.id, journal.next);
+        let mut extensions: Vec<(u64, u64, Vec<u16>)> = Vec::new();
+        let mut ext_sizes: Vec<(u64, u64)> = Vec::new();
+
+        self.scan_mft(|rec_num, raw| {
+            process_raw_record(rec_num, raw, &mut catalog, &mut extensions, &mut ext_sizes);
+        })?;
 
         for (base_id, parent, name) in extensions {
             if let Some(directory) = catalog.is_directory(base_id) {
@@ -453,14 +531,80 @@ impl Volume {
                     reason: 0,
                     directory,
                     name,
+                    size: 0,
+                    modified: 0,
                 });
             }
+        }
+        for (base_id, size) in ext_sizes {
+            catalog.set_size(base_id, size);
         }
         Ok(catalog)
     }
 
+    fn refresh_all_meta(&self, catalog: &mut Catalog) -> io::Result<()> {
+        let mut ext_sizes: Vec<(u64, u64)> = Vec::new();
+        self.scan_mft(|rec_num, raw| {
+            if !apply_usa_fixup(raw) {
+                return;
+            }
+            let Some(parsed) = parse_mft_record(raw) else {
+                return;
+            };
+            if !parsed.in_use {
+                return;
+            }
+            if parsed.base_record == 0 {
+                let id = (u64::from(parsed.sequence) << 48) | rec_num;
+                if !is_indexable(id) {
+                    return;
+                }
+                let size = if parsed.directory {
+                    Some(0)
+                } else {
+                    parsed.size
+                };
+                catalog.set_meta(id, size, (parsed.modified != 0).then_some(parsed.modified));
+            } else if is_indexable(parsed.base_record)
+                && let Some(size) = parsed.size
+            {
+                ext_sizes.push((parsed.base_record, size));
+            }
+        })?;
+        for (base_id, size) in ext_sizes {
+            catalog.set_size(base_id, size);
+        }
+        Ok(())
+    }
+
+    pub fn sync_meta(&self, catalog: &mut Catalog, deadline: Instant) {
+        if catalog.stale_meta_count() == 0 {
+            return;
+        }
+        if catalog.stale_meta_count() > FULL_META_REFRESH_THRESHOLD
+            && catalog.has_mft_meta()
+            && self.refresh_all_meta(catalog).is_ok()
+        {
+            catalog.clear_all_stale_meta();
+            return;
+        }
+        let ids = catalog.take_stale_meta_ids();
+        for (index, &id) in ids.iter().enumerate() {
+            if index & 0xFF == 0 && Instant::now() >= deadline {
+                for &remaining in &ids[index..] {
+                    catalog.mark_meta_stale(remaining);
+                }
+                break;
+            }
+            if let Ok(Some((size, modified))) = self.read_file_meta(id) {
+                catalog.set_meta(id, size, (modified != 0).then_some(modified));
+            }
+        }
+    }
+
     fn build_enum_usn(&self, journal: Journal) -> io::Result<Catalog> {
         let mut catalog = Catalog::new(journal.id, journal.next);
+        catalog.set_has_mft_meta(false);
         let mut input = [0u8; 24];
         input[16..24].copy_from_slice(&i64::MAX.to_le_bytes());
         let mut output = vec![0; 1024 * 1024];
@@ -494,7 +638,7 @@ impl Volume {
             return Ok(Some(false));
         }
         let mut input = [0u8; 48];
-        input[8..12].copy_from_slice(&CHANGE_REASONS.to_le_bytes());
+        input[8..12].copy_from_slice(&(CHANGE_REASONS | META_CHANGE_REASONS).to_le_bytes());
         input[32..40].copy_from_slice(&journal.id.to_le_bytes());
         input[40..42].copy_from_slice(&2u16.to_le_bytes());
         input[42..44].copy_from_slice(&2u16.to_le_bytes());
@@ -524,12 +668,25 @@ impl Volume {
                 return Err(invalid_data());
             }
             walk_records(&batch[8..], |record| {
-                if record.reason & HARD_LINK_CHANGE != 0 || catalog.is_multi_link(record.id) {
+                let structural = record.reason & CHANGE_REASONS != 0;
+                let meta_changed = record.reason & (FILE_CREATE | META_CHANGE_REASONS) != 0;
+                if record.reason & HARD_LINK_CHANGE != 0
+                    || (structural && catalog.is_multi_link(record.id))
+                {
                     if resync_seen.insert(record.id) {
                         resync.push(record.id);
                     }
-                } else {
+                } else if structural {
+                    let id = record.id;
+                    let deleted = record.reason & FILE_DELETE != 0;
                     changed |= catalog.apply(record);
+                    if deleted {
+                        catalog.clear_meta_stale(id);
+                    } else if meta_changed {
+                        catalog.mark_meta_stale(id);
+                    }
+                } else if meta_changed {
+                    catalog.mark_meta_stale(record.id);
                 }
             })?;
             catalog.cursor = next;
@@ -537,6 +694,7 @@ impl Volume {
         for id in resync {
             if let Ok(links) = self.read_file_links(id) {
                 changed |= catalog.replace_links(id, links);
+                catalog.clear_meta_stale(id);
             }
         }
         Ok((self.journal()?.id == journal.id).then_some(changed))
@@ -548,6 +706,7 @@ fn process_raw_record(
     raw: &mut [u8],
     catalog: &mut Catalog,
     extensions: &mut Vec<(u64, u64, Vec<u16>)>,
+    ext_sizes: &mut Vec<(u64, u64)>,
 ) {
     if !apply_usa_fixup(raw) {
         return;
@@ -563,6 +722,12 @@ fn process_raw_record(
         if !is_indexable(id) {
             return;
         }
+        let size = if parsed.directory {
+            0
+        } else {
+            parsed.size.unwrap_or(0)
+        };
+        let modified = parsed.modified;
         for (parent, name) in parsed.names {
             catalog.insert_link(Record {
                 id,
@@ -570,11 +735,16 @@ fn process_raw_record(
                 reason: 0,
                 directory: parsed.directory,
                 name,
+                size,
+                modified,
             });
         }
     } else if is_indexable(parsed.base_record) {
         for (parent, name) in parsed.names {
             extensions.push((parsed.base_record, parent, name));
+        }
+        if let Some(size) = parsed.size {
+            ext_sizes.push((parsed.base_record, size));
         }
     }
 }
@@ -616,6 +786,14 @@ fn used_size(record: &[u8]) -> usize {
     (u32_at(record, 24) as usize).min(record.len())
 }
 
+fn filetime_to_unix_secs(filetime: u64) -> u32 {
+    let secs = filetime / 10_000_000;
+    if secs <= WINDOWS_EPOCH_DIFF_SECS {
+        return 0;
+    }
+    (secs - WINDOWS_EPOCH_DIFF_SECS).min(u64::from(u32::MAX)) as u32
+}
+
 fn parse_mft_record(record: &[u8]) -> Option<ParsedRecord> {
     let mut offset = first_attr_offset(record)?;
     let sequence = u16_at(record, 16);
@@ -625,6 +803,8 @@ fn parse_mft_record(record: &[u8]) -> Option<ParsedRecord> {
     let base_record = u64_at(record, 32);
     let used = used_size(record);
     let mut names = Vec::new();
+    let mut size = None;
+    let mut modified = 0u32;
     if in_use {
         while offset + 16 <= used {
             let kind = u32_at(record, offset);
@@ -635,7 +815,14 @@ fn parse_mft_record(record: &[u8]) -> Option<ParsedRecord> {
             if len < 16 || offset + len > used {
                 break;
             }
-            if kind == ATTR_FILE_NAME && record[offset + 8] == 0 {
+            if kind == ATTR_STANDARD_INFO && record[offset + 8] == 0 && len >= 24 {
+                let content_len = u32_at(record, offset + 16) as usize;
+                let content_off = usize::from(u16_at(record, offset + 20));
+                if content_len >= 16 && content_off + content_len <= len {
+                    let data = &record[offset + content_off..offset + content_off + content_len];
+                    modified = filetime_to_unix_secs(u64_at(data, 8));
+                }
+            } else if kind == ATTR_FILE_NAME && record[offset + 8] == 0 && len >= 24 {
                 let content_len = u32_at(record, offset + 16) as usize;
                 let content_off = usize::from(u16_at(record, offset + 20));
                 if content_len >= 66 && content_off + content_len <= len {
@@ -655,6 +842,12 @@ fn parse_mft_record(record: &[u8]) -> Option<ParsedRecord> {
                         }
                     }
                 }
+            } else if kind == ATTR_DATA && record[offset + 9] == 0 {
+                if record[offset + 8] == 0 && len >= 24 {
+                    size = Some(u64::from(u32_at(record, offset + 16)));
+                } else if record[offset + 8] == 1 && len >= 56 && i64_at(record, offset + 16) == 0 {
+                    size = Some(u64_at(record, offset + 48));
+                }
             }
             offset += len;
         }
@@ -665,6 +858,8 @@ fn parse_mft_record(record: &[u8]) -> Option<ParsedRecord> {
         sequence,
         base_record,
         names,
+        size,
+        modified,
     })
 }
 
@@ -791,6 +986,8 @@ fn walk_records(mut batch: &[u8], mut visit: impl FnMut(Record)) -> io::Result<(
             reason: u32_at(record, 40),
             directory: u32_at(record, 52) & FILE_ATTRIBUTE_DIRECTORY != 0,
             name,
+            size: 0,
+            modified: 0,
         });
     }
     Ok(())
@@ -910,12 +1107,15 @@ mod tests {
         );
         let mut catalog = Catalog::new(1, 0);
         let mut extensions = Vec::new();
+        let mut ext_sizes = Vec::new();
         catalog.insert_link(Record {
             id: 20,
             parent: 5,
             reason: 0,
             directory: true,
             name: "release".encode_utf16().collect(),
+            size: 0,
+            modified: 0,
         });
         catalog.insert_link(Record {
             id: 21,
@@ -923,9 +1123,12 @@ mod tests {
             reason: 0,
             directory: true,
             name: "deps".encode_utf16().collect(),
+            size: 0,
+            modified: 0,
         });
-        process_raw_record(30, &mut raw, &mut catalog, &mut extensions);
+        process_raw_record(30, &mut raw, &mut catalog, &mut extensions, &mut ext_sizes);
         assert!(extensions.is_empty());
+        assert!(ext_sizes.is_empty());
         assert_eq!(catalog.counts(), (2, 2));
         let index = catalog.search_index();
         assert_eq!(
@@ -937,5 +1140,161 @@ mod tests {
             [std::path::PathBuf::from(r"D:\release\deps\my_tool.exe")]
         );
         assert_eq!(index.search(&catalog, "D:\\", "MYTOOL~1", 20).total, 0);
+    }
+
+    fn standard_info_attr(modified_filetime: u64) -> Vec<u8> {
+        let content_len = 48usize;
+        let attr_len = 24 + content_len;
+        let mut out = vec![0u8; attr_len];
+        out[0..4].copy_from_slice(&ATTR_STANDARD_INFO.to_le_bytes());
+        out[4..8].copy_from_slice(&(attr_len as u32).to_le_bytes());
+        out[8] = 0;
+        out[16..20].copy_from_slice(&(content_len as u32).to_le_bytes());
+        out[20..22].copy_from_slice(&24u16.to_le_bytes());
+        out[24 + 8..24 + 16].copy_from_slice(&modified_filetime.to_le_bytes());
+        out
+    }
+
+    fn resident_data_attr(name: &str, size: u32) -> Vec<u8> {
+        let name_units: Vec<u16> = name.encode_utf16().collect();
+        let name_off = 24usize;
+        let content_off = (name_off + name_units.len() * 2).div_ceil(8) * 8;
+        let attr_len = (content_off + size as usize).div_ceil(8) * 8;
+        let mut out = vec![0u8; attr_len];
+        out[0..4].copy_from_slice(&ATTR_DATA.to_le_bytes());
+        out[4..8].copy_from_slice(&(attr_len as u32).to_le_bytes());
+        out[8] = 0;
+        out[9] = name_units.len() as u8;
+        out[10..12].copy_from_slice(&(name_off as u16).to_le_bytes());
+        out[16..20].copy_from_slice(&size.to_le_bytes());
+        out[20..22].copy_from_slice(&(content_off as u16).to_le_bytes());
+        for (i, u) in name_units.iter().enumerate() {
+            let at = name_off + i * 2;
+            out[at..at + 2].copy_from_slice(&u.to_le_bytes());
+        }
+        out
+    }
+
+    fn nonresident_data_attr(name: &str, lowest_vcn: i64, data_size: u64) -> Vec<u8> {
+        let name_units: Vec<u16> = name.encode_utf16().collect();
+        let attr_len = (64 + name_units.len() * 2 + 8).div_ceil(8) * 8;
+        let mut out = vec![0u8; attr_len];
+        out[0..4].copy_from_slice(&ATTR_DATA.to_le_bytes());
+        out[4..8].copy_from_slice(&(attr_len as u32).to_le_bytes());
+        out[8] = 1;
+        out[9] = name_units.len() as u8;
+        out[10..12].copy_from_slice(&64u16.to_le_bytes());
+        out[16..24].copy_from_slice(&lowest_vcn.to_le_bytes());
+        out[48..56].copy_from_slice(&data_size.to_le_bytes());
+        for (i, u) in name_units.iter().enumerate() {
+            let at = 64 + i * 2;
+            out[at..at + 2].copy_from_slice(&u.to_le_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn parses_mft_sizes_timestamps_ignores_ads_and_handles_extension_data() {
+        let unix_ts = 1_796_688_000u64; // 2026-12-08T00:00:00Z
+        let filetime = (WINDOWS_EPOCH_DIFF_SECS + unix_ts) * 10_000_000;
+        assert_eq!(filetime_to_unix_secs(filetime), unix_ts as u32);
+        assert_eq!(filetime_to_unix_secs(0), 0);
+
+        let mut catalog = Catalog::new(1, 0);
+        let mut extensions = Vec::new();
+        let mut ext_sizes = Vec::new();
+
+        // Resident file (42 bytes) + named ADS (should be ignored!)
+        let mut resident = build_record(
+            1,
+            MFT_FLAG_IN_USE,
+            0,
+            &[
+                standard_info_attr(filetime),
+                file_name_attr(5, 1, "tiny.txt"),
+                resident_data_attr("", 42),
+                resident_data_attr("Zone.Identifier", 128),
+            ],
+            false,
+        );
+        process_raw_record(
+            20,
+            &mut resident,
+            &mut catalog,
+            &mut extensions,
+            &mut ext_sizes,
+        );
+
+        // Non-resident big file (8.5 GiB) + secondary extent (lowest_vcn=100, size=0 should not overwrite!)
+        let big_size = 9_126_805_504u64;
+        let mut big = build_record(
+            2,
+            MFT_FLAG_IN_USE,
+            0,
+            &[
+                standard_info_attr(filetime + 3600 * 10_000_000),
+                file_name_attr(5, 1, "win11.iso"),
+                nonresident_data_attr("", 0, big_size),
+                nonresident_data_attr("", 100, 0),
+                nonresident_data_attr("ads", 0, 999),
+            ],
+            false,
+        );
+        process_raw_record(21, &mut big, &mut catalog, &mut extensions, &mut ext_sizes);
+
+        // Fragmented file whose unnamed $DATA lives in an extension record!
+        let frag_id = (3u64 << 48) | 22;
+        let mut frag_base = build_record(
+            3,
+            MFT_FLAG_IN_USE,
+            0,
+            &[
+                standard_info_attr(filetime),
+                file_name_attr(5, 1, "vm.vmrs"),
+            ],
+            false,
+        );
+        let mut frag_ext = build_record(
+            1,
+            MFT_FLAG_IN_USE,
+            frag_id,
+            &[nonresident_data_attr("", 0, 1_793_148_928)],
+            false,
+        );
+        process_raw_record(
+            22,
+            &mut frag_base,
+            &mut catalog,
+            &mut extensions,
+            &mut ext_sizes,
+        );
+        process_raw_record(
+            23,
+            &mut frag_ext,
+            &mut catalog,
+            &mut extensions,
+            &mut ext_sizes,
+        );
+        for (base_id, size) in ext_sizes {
+            catalog.set_size(base_id, size);
+        }
+
+        let s_tiny = catalog.slot_of_id((1u64 << 48) | 20).unwrap();
+        assert_eq!(
+            catalog.entry_meta(s_tiny),
+            Some((false, 42, unix_ts as u32))
+        );
+
+        let s_big = catalog.slot_of_id((2u64 << 48) | 21).unwrap();
+        assert_eq!(
+            catalog.entry_meta(s_big),
+            Some((false, big_size, (unix_ts + 3600) as u32))
+        );
+
+        let s_frag = catalog.slot_of_id(frag_id).unwrap();
+        assert_eq!(
+            catalog.entry_meta(s_frag),
+            Some((false, 1_793_148_928, unix_ts as u32))
+        );
     }
 }

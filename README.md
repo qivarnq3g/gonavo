@@ -241,21 +241,31 @@ Setup adds `C:\Program Files\Gonavo` to `PATH`, so `gonavo` works in any termina
 | `gonavo q report .pdf` | The best matching PDF files across all indexed drives, one path per line |
 | `gonavo q --in . main.rs` | Files named `main.rs` inside the current folder |
 | `gonavo q .mp4 -n 1000` | Up to 1,000 `.mp4` files per drive across the PC |
-| `gonavo q -n 1 settings.json` | Only the best match |
-| `gonavo q --folders projects` | Only folders |
+| `gonavo q --in D:\ --files --sort size -n 50 --json` | The 50 largest files on `D:` (no filename or extension needed) |
+| `gonavo q --in D:\ --folders --max-depth 1 --sort size --json` | Top-level folders on `D:` ranked by recursive total size |
+| `gonavo q --folders --exact node_modules --no-nested --sort size --json` | Outermost `node_modules` folders ranked by total size, skipping nested duplicates |
+| `gonavo q --in D:\ --files --exclude "D:\Games" --min-size 100MB --older-than 30d --sort size` | Large files older than 30 days on `D:`, excluding `D:\Games` |
 | `gonavo q --in . in: invoice .docx` | Word documents inside the current folder that contain the text |
 | `gonavo q report .pdf --json` | A JSON array with size and modification time for scripts |
 
-`q` is short for `query`. Search words need no quotes, and options can go before or after them.
+`q` is short for `query`. Search words need no quotes, options can go before or after them, and search words can be omitted when using `--in`, `--exclude`, `--files`, `--folders`, `--sort`, `--max-depth`, size or date filters.
 
 | Option | Effect |
 |---|---|
 | `.pdf .docx` | Keep only these extensions. Several extensions mean any of them |
 | `in: <text>` | Look inside documents (Office, text and source code). Best effort: reads a limited set of likely files (Desktop, Documents and Downloads first, or the folder given to `--in`) for up to 2.5 seconds |
 | `--in <dir>` | Limit search to one local NTFS folder (supports relative paths such as `.`; filtered inside the service before applying `-n`) |
+| `--exclude <dir>` | Skip a local NTFS folder and everything inside it (repeatable; excluded folders are also omitted from parent folder size totals) |
 | `-n`, `--limit <N>` | Print at most N results. The default is 20 (up to 1,000 per drive) |
 | `--files`, `--folders` | Print only files, or only folders (filtered inside the service) |
-| `--json` | Print a JSON array of objects with `path`, `name`, `type` (`file` or `folder`), `size` in bytes (`null` for folders), `modified` in UTC (ISO 8601) and, for `in:`, `snippet`. Characters outside ASCII are written as `\uXXXX`, so every JSON reader gets the names right |
+| `--exact` | Match the full file or folder name exactly (case- and accent-insensitive; no substring or fuzzy fallback) |
+| `--no-nested` | Skip matches nested inside another matched folder (useful for `node_modules`, `target` and cache folders) |
+| `--max-depth <N>` | Limit folder depth relative to `--in` (or the drive root); `1` means direct children only |
+| `--min-size <size>`, `--max-size <size>` | Filter by byte size (`1KB = 1024`, e.g. `500KB`, `50MB`, `1.5GB`; applies to recursive total size for folders) |
+| `--older-than <age\|date>`, `--newer-than <age\|date>` | Filter by last modification time (`12h`, `30d`, `4w`, `6mo`, `1y` or UTC `YYYY-MM-DD`) |
+| `--sort <name\|size\|modified>` | Sort by relevance (`name`, default), `size` (largest first) or `modified` (newest first) |
+| `--reverse` | Reverse the sort order (smallest first, oldest first, or Z-A) |
+| `--json` | Print a JSON array of objects with `path`, `name`, `type` (`file` or `folder`), `size` in bytes (recursive total for folders, hard-link deduplicated), `modified` in UTC (ISO 8601) and, for `in:`, `snippet`. Characters outside ASCII are written as `\uXXXX`, so every JSON reader gets the names right |
 | `--` | Treat everything after it as search words, for names that start with `-` |
 
 Results come best match first, up to 1,000 per drive, keeping duplicate filenames and ranking cleaner paths ahead of build or cache folders. Drives excluded in Settings are skipped unless `--in` points to a folder on them. The exit status is `0` when something was found, `1` when nothing matched and `2` on an error, such as the service not running. `gonavo --help` lists everything, in English or Vietnamese to match the interface language.
@@ -274,20 +284,20 @@ Plain output is UTF-8. PowerShell decodes the output of other programs with `[Co
 
 `gonavo q` is built to complement, not replace, repository search tools:
 
-- Use `gonavo q` to locate files or folders across drives, search large directory trees, list files by extension, match Vietnamese names without accents, or look inside Office documents (`--in <dir> in: <text> .docx`).
+- Use `gonavo q` to locate files or folders across drives, search large directory trees, list files by extension, inspect disk usage (`--sort size`, `--max-depth 1`, `--min-size`, `--older-than`, `--exclude`, `--exact --no-nested`), match Vietnamese names without accents, or look inside Office documents (`--in <dir> in: <text> .docx`).
 - Keep using `ripgrep` or built-in glob and grep tools for `.gitignore`-aware path globs inside small repositories and regex content search inside source code.
 
 To let an AI coding agent know how to use it, add a line like this to its instructions file, such as `AGENTS.md`:
 
 ```text
-To find files or folders by name across drives or large directory trees (or with accent-insensitive Vietnamese names), run `gonavo q <words> [.ext] [--in <dir>] [-n N] [--files | --folders] [--json]` instead of walking the disk with Get-ChildItem, dir /s or find. It queries a live NTFS index in about 15 to 65 ms and returns up to 1,000 matches per drive; exit status 1 means nothing matched. Use built-in glob and grep tools for .gitignore-aware globs and source-code content search inside a small repository.
+To find files or folders by name, size or date across drives or large directory trees (or audit disk usage without walking the disk), run `gonavo q [words] [.ext] [--in <dir>] [--exclude <dir>] [-n N] [--files | --folders] [--exact] [--no-nested] [--max-depth N] [--min-size <size>] [--older-than <age|date>] [--sort name|size|modified] [--reverse] [--json]` instead of Get-ChildItem, dir /s, robocopy or find. It queries a live NTFS index in milliseconds, computes recursive folder sizes in `--json`, and returns up to 1,000 matches per drive; exit status 1 means nothing matched. Use built-in glob and grep tools for .gitignore-aware globs and source-code content search inside a small repository.
 ```
 
 ### All commands
 
 | Command | What it does | Administrator |
 |---|---|---|
-| `query <words>...`, `q` | Searches through the running service as the current user and prints the matching paths, best first | No |
+| `query [words]...`, `q` | Searches through the running service as the current user by name, size or date | No |
 | `launch [shortcut]` | Starts the search window, optionally with a shortcut for this run, such as `Ctrl+Shift+J` | No |
 | `update` | Checks GitHub Releases, shows the release notes and installs a newer version | Setup asks when needed |
 | `disable <feature>...` | Turns off `web-suggestions`, `update-check` or both for your account. A running search window applies the change at once | No |
@@ -309,7 +319,7 @@ cd gonavo
 cargo build --release
 ```
 
-The build produces `target\release\gonavo.exe` (command line and service) and `target\release\gonavo-launcher.exe` (the search window). To install your build, run `.\target\release\gonavo.exe install` in PowerShell as administrator. To try the search window without installing, run `cargo run --release -- launch`.
+The build produces `target\release\gonavo.exe` (command line and service) and `target\release\gonavo-launcher.exe` (the search window). Run `cargo build --release` in a regular (non-administrator) terminal first so build outputs in `target\` stay owned by your account, then run `.\target\release\gonavo.exe install` in PowerShell as administrator. To try the search window without installing, run `cargo run --release -- launch`.
 
 Before you open a pull request, run the same checks as CI:
 

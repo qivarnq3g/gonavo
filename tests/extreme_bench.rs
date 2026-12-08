@@ -1,6 +1,9 @@
 use gonavo::actions;
 use gonavo::calc;
-use gonavo::catalog::{Catalog, FILE_CREATE, FILE_DELETE, Query, RENAME_NEW_NAME, Record};
+use gonavo::catalog::{
+    Catalog, EntryKind, FILE_CREATE, FILE_DELETE, Query, QueryFilter, RENAME_NEW_NAME, Record,
+    SortBy,
+};
 use gonavo::fuzzy;
 use gonavo::i18n::{ALL_SETTINGS, LanguageSetting};
 use gonavo::launcher::{self, Candidate, Kind};
@@ -20,6 +23,8 @@ fn make_record(id: u64, parent: u64, directory: bool, name: &str, reason: u32) -
         reason,
         directory,
         name: name.encode_utf16().collect(),
+        size: 0,
+        modified: 0,
     }
 }
 
@@ -467,4 +472,78 @@ fn bench_memory_footprint_by_scale() {
         drop(index);
         drop(catalog);
     }
+}
+
+#[test]
+#[ignore]
+fn bench_1m_disk_cleanup_queries() {
+    let mut catalog = build_synthetic_catalog(1_000_000);
+    // Assign realistic varying sizes and modified timestamps across 1M entries
+    for i in 0..1_000_000u64 {
+        let size = match i % 10_000 {
+            0 => 500_000_000 + (i % 7) * 100_000_000,
+            1..=10 => 20_000_000 + (i % 50) * 1_000_000,
+            _ => (i * 2654435761 % 256_000) + 128,
+        };
+        let modified = 1_700_000_000u32 + (i % 90_000_000) as u32;
+        catalog.set_meta(100 + i, Some(size), Some(modified));
+    }
+    let index = catalog.search_index();
+
+    let t_top_files = Instant::now();
+    let top_files = index.query_filtered(
+        &catalog,
+        "",
+        50,
+        &QueryFilter {
+            kind: EntryKind::Files,
+            sort: SortBy::Size,
+            ..Default::default()
+        },
+        None,
+    );
+    let top_files_us = t_top_files.elapsed().as_micros();
+    assert_eq!(top_files.len(), 50);
+
+    let t_folder_sizes = Instant::now();
+    let fsizes = catalog.folder_sizes(None, &[]);
+    let folder_sizes_us = t_folder_sizes.elapsed().as_micros();
+
+    let t_top_dirs = Instant::now();
+    let top_dirs = index.query_filtered(
+        &catalog,
+        "",
+        20,
+        &QueryFilter {
+            kind: EntryKind::Folders,
+            max_depth: Some(1),
+            sort: SortBy::Size,
+            ..Default::default()
+        },
+        Some(&fsizes),
+    );
+    let top_dirs_us = t_top_dirs.elapsed().as_micros();
+    assert!(!top_dirs.is_empty());
+
+    let t_exact = Instant::now();
+    let exact_nm = index.query_filtered(
+        &catalog,
+        "node_modules",
+        50,
+        &QueryFilter {
+            kind: EntryKind::Folders,
+            exact: true,
+            no_nested: true,
+            sort: SortBy::Size,
+            ..Default::default()
+        },
+        Some(&fsizes),
+    );
+    let exact_us = t_exact.elapsed().as_micros();
+    assert_eq!(exact_nm.len(), 1);
+
+    eprintln!(
+        "[CLEANUP 1M] top50_files={}us folder_sizes={}us top_dirs_d1={}us exact_no_nested={}us",
+        top_files_us, folder_sizes_us, top_dirs_us, exact_us
+    );
 }
