@@ -1157,6 +1157,20 @@ fn i64_at(bytes: &[u8], offset: usize) -> i64 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn snapshot_requires_the_same_journal_and_a_readable_cursor() {
+        let journal = Journal {
+            id: 51,
+            first: 100,
+            next: 200,
+        };
+        assert!(journal.covers(&Catalog::new(51, 100)));
+        assert!(journal.covers(&Catalog::new(51, 200)));
+        assert!(!journal.covers(&Catalog::new(51, 99)));
+        assert!(!journal.covers(&Catalog::new(51, 201)));
+        assert!(!journal.covers(&Catalog::new(52, 150)));
+    }
+
     fn file_name_attr(parent: u64, namespace: u8, name: &str) -> Vec<u8> {
         let utf16: Vec<u16> = name.encode_utf16().collect();
         let content_len = 66 + utf16.len() * 2;

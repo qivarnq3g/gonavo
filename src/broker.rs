@@ -133,6 +133,7 @@ fn prefer_performance() {
 struct Drive {
     letter: u8,
     volume: Volume,
+    snapshot: Option<PathBuf>,
     state: Option<(Catalog, SearchIndex)>,
 }
 
@@ -252,7 +253,7 @@ impl DriveWatcher {
     }
 }
 
-fn sync_drives(drives: &mut Vec<Drive>, mask: u32, log: bool) {
+fn sync_drives(drives: &mut Vec<Drive>, mask: u32, log: bool, cache: Option<&Path>) {
     drives.retain(|drive| mask & (1 << (drive.letter - b'A')) != 0);
     for index in 0..26u8 {
         let letter = b'A' + index;
@@ -261,10 +262,12 @@ fn sync_drives(drives: &mut Vec<Drive>, mask: u32, log: bool) {
         }
         let name = format!("{}:", letter as char);
         let opened = Volume::open(&name).and_then(|volume| {
-            let state = build(&volume)?;
+            let snapshot = cache.map(|dir| dir.join(format!("{}.bin", volume.key)));
+            let state = load_or_build(&volume, snapshot.as_deref())?;
             Ok(Drive {
                 letter,
                 volume,
+                snapshot,
                 state: Some(state),
             })
         });
@@ -288,13 +291,17 @@ fn sync_drives(drives: &mut Vec<Drive>, mask: u32, log: bool) {
 }
 
 pub fn serve(log: bool) -> io::Result<()> {
+    serve_with_cache(log, None)
+}
+
+pub(crate) fn serve_with_cache(log: bool, cache: Option<&Path>) -> io::Result<()> {
     prefer_performance();
     let endpoint = Endpoint::new();
     let mut server = endpoint.listen()?;
     let mut watcher = DriveWatcher::new();
     let mut mask = watcher.fixed_mask;
     let mut drives = Vec::new();
-    sync_drives(&mut drives, mask, log);
+    sync_drives(&mut drives, mask, log, cache);
     let mut trace = std::env::var_os("GONAVO_BROKER_TIMING_FILE")
         .map(|path| OpenOptions::new().append(true).create(true).open(path))
         .transpose()?;
@@ -312,7 +319,7 @@ pub fn serve(log: bool) -> io::Result<()> {
             let current = watcher.current();
             if current != mask {
                 mask = current;
-                sync_drives(&mut drives, mask, log);
+                sync_drives(&mut drives, mask, log, cache);
             }
             let start = Instant::now();
             let deadline = start + IO_TIMEOUT / 2;
@@ -810,7 +817,7 @@ pub fn serve(log: bool) -> io::Result<()> {
 fn refresh(drive: &mut Drive) -> io::Result<()> {
     let mut current = match drive.state.take() {
         Some(previous) => previous,
-        None => build(&drive.volume)?,
+        None => load_or_build(&drive.volume, drive.snapshot.as_deref())?,
     };
     let changes = drive
         .volume
@@ -819,7 +826,8 @@ fn refresh(drive: &mut Drive) -> io::Result<()> {
         Ok(Some(true)) => current.1.update(&mut current.0),
         Ok(Some(false)) => {}
         Ok(None) => {
-            current = build(&drive.volume)?;
+            drop(current);
+            current = build(&drive.volume, drive.snapshot.as_deref())?;
             compact_heap();
         }
         Err(error) => return Err(error),
@@ -834,13 +842,40 @@ fn sync_meta_drive(drive: &mut Drive, deadline: Instant) {
     }
 }
 
-fn build(volume: &Volume) -> io::Result<(Catalog, SearchIndex)> {
+fn load_or_build(volume: &Volume, path: Option<&Path>) -> io::Result<(Catalog, SearchIndex)> {
+    if let Some(path) = path
+        && let Ok(file) = std::fs::File::open(path)
+    {
+        let journal = volume.journal()?;
+        if let Ok(mut catalog) = Catalog::read_if_current(file, |catalog| journal.covers(catalog)) {
+            let mut index = catalog.search_index();
+            let cursor = catalog.cursor;
+            if let Ok(Some(changed)) = volume.refresh(&mut catalog, volume.journal()?) {
+                if catalog.cursor.saturating_sub(cursor) >= 8 * 1024 * 1024 {
+                    if changed {
+                        catalog.remove_unreachable();
+                        index = catalog.search_index();
+                    }
+                    let _ = catalog.store(path);
+                } else if changed {
+                    index.update(&mut catalog);
+                }
+                return Ok((catalog, index));
+            }
+        }
+    }
+    build(volume, path)
+}
+
+fn build(volume: &Volume, path: Option<&Path>) -> io::Result<(Catalog, SearchIndex)> {
     for _ in 0..3 {
         let mut catalog = volume.build(volume.journal()?)?;
         if volume.refresh(&mut catalog, volume.journal()?)?.is_some() {
             catalog.remove_unreachable();
             let index = catalog.search_index();
-            compact_heap();
+            if let Some(path) = path {
+                let _ = catalog.store(path);
+            }
             return Ok((catalog, index));
         }
     }
@@ -1550,7 +1585,7 @@ impl LocalIndex {
         let current = self.current_drives();
         if current != self.mask || self.drives.is_empty() {
             self.mask = current;
-            sync_drives(&mut self.drives, self.mask, false);
+            sync_drives(&mut self.drives, self.mask, false, None);
         }
         if self.drives.is_empty() {
             return Err(io::Error::new(
@@ -1597,7 +1632,7 @@ impl LocalIndex {
         let current = self.current_drives();
         if current != self.mask || self.drives.is_empty() {
             self.mask = current;
-            sync_drives(&mut self.drives, self.mask, false);
+            sync_drives(&mut self.drives, self.mask, false, None);
         }
         if self.drives.is_empty() {
             return Err(io::Error::new(

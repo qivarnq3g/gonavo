@@ -171,6 +171,8 @@ Settings are stored in `%APPDATA%\Gonavo`, or in the `data` folder of the portab
 
 Gonavo has no accounts, telemetry, analytics or crash reporting. Your file index, search history, learned choices and settings stay on your PC.
 
+The installed service keeps a local index snapshot for each fixed NTFS volume. It contains names, file and parent IDs, sizes and modification times. File contents and search queries stay out of these snapshots. The service creates the snapshot folder under the Windows system profile with access restricted to LocalSystem and administrators. Uninstalling the service removes its snapshots.
+
 Gonavo connects to the internet only in these cases:
 
 | When | What is sent, and where | How to turn it off |
@@ -240,17 +242,19 @@ flowchart LR
         mft[("NTFS Master<br>File Table")]
         usn[("USN change<br>journal")]
         index["In-memory index"]
+        saved[("Local index snapshot")]
     end
     window -- "named pipe" --> acl
     cli -- "named pipe" --> acl
     acl --> index
-    mft -- "scan at start" --> index
+    mft -->|first scan or rebuild| index
+    saved -->|restore at startup| index
     usn -- "live changes" --> index
 ```
 
-- The service scans the Master File Table of every fixed NTFS drive when it starts, then applies changes from the USN journal, so the index stays current without rescanning. A file with several hard links is listed under each of its names.
+- On the first run, the service scans the Master File Table of each fixed NTFS volume. On later starts it checks the saved index and replays changes from the NTFS change journal. If the snapshot is damaged or the journal no longer covers the saved position, Gonavo rescans that volume. A file with several hard links is listed under each of its names.
 - The search window and the `gonavo query` command run under your own account and send queries to the service over a named pipe. The service impersonates the caller and returns only the files that account is allowed to see.
-- Apps come from the Start menu and the Windows apps folder, so app search works even when the service is not running.
+- Gonavo loads the Start menu and Windows apps folder separately from file search. Apps and calculator results can appear while the service prepares the file index. When started in the background, the launcher waits until the first time you open the search window to initialize its graphics device.
 - The interface is drawn with Direct2D and DirectWrite over a Windows.UI.Composition backdrop, with a Direct3D 11 refracting glass lens for Liquid Glass on hardware GPUs. Without backdrop blur or a hardware GPU, it falls back to Composition blur, plain translucent colors and software rendering (WARP). Release builds link the C runtime statically, so no runtime needs to be installed.
 
 Source layout, all under `src/`:
