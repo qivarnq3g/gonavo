@@ -341,8 +341,10 @@ impl Builder<'_> {
             }
             let attributes = u32_at(offset_of!(FILE_DIRECTORY_INFORMATION, FileAttributes));
             let name: Vec<u16> = bytes[name_offset..name_offset + len]
-                .chunks_exact(2)
-                .map(|s| u16::from_le_bytes([s[0], s[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&s| u16::from_le_bytes(s))
                 .collect();
             if attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0 && validate_name(&name).is_ok() {
                 let actual = self.ids.as_mut().map(|ids| {
