@@ -971,7 +971,13 @@ fn run_window(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
                     ))
                 }
             } else {
-                let raw = match query_files(&job, &worker_generation) {
+                let raw = match query_files(
+                    &job,
+                    &worker_generation,
+                    broker::query_launcher,
+                    crate::service::running,
+                ) {
+                    _ if worker_generation.load(Ordering::Relaxed) != job.generation => continue,
                     Ok(items) => Ok(items),
                     Err(error) if crate::pipe::process_elevated().unwrap_or(false) => local_index
                         .get_or_insert_with(broker::LocalIndex::new)
@@ -1042,21 +1048,39 @@ fn run_window(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
     }
 }
 
-fn query_files(job: &Work, latest: &AtomicU64) -> io::Result<Vec<(PathBuf, bool)>> {
-    let mut result = broker::query_launcher(&job.query);
-    for _ in 0..5 {
-        let Err(error) = &result else { break };
-        if latest.load(Ordering::Relaxed) != job.generation
-            || !(error.kind() == io::ErrorKind::TimedOut
-                || error.raw_os_error()
-                    == Some(windows_sys::Win32::Foundation::ERROR_SEM_TIMEOUT as i32))
-            || crate::service::running() != Some(true)
-        {
-            break;
-        }
-        result = broker::query_launcher(&job.query);
+fn can_retry_file_query(error: &io::Error, elapsed: Duration) -> bool {
+    if error.kind() == io::ErrorKind::NotFound {
+        return elapsed < Duration::from_secs(2);
     }
-    result
+    elapsed < Duration::from_secs(90)
+        && (error.kind() == io::ErrorKind::TimedOut
+            || error.raw_os_error()
+                == Some(windows_sys::Win32::Foundation::ERROR_SEM_TIMEOUT as i32))
+}
+
+fn query_files<T>(
+    job: &Work,
+    latest: &AtomicU64,
+    mut query: impl FnMut(&str) -> io::Result<T>,
+    running: impl Fn() -> Option<bool>,
+) -> io::Result<T> {
+    while latest.load(Ordering::Relaxed) == job.generation {
+        let attempt = Instant::now();
+        let error = match query(&job.query) {
+            Ok(items) => return Ok(items),
+            Err(error) => error,
+        };
+        if !can_retry_file_query(&error, job.start.elapsed())
+            || latest.load(Ordering::Relaxed) != job.generation
+            || running() != Some(true)
+        {
+            return Err(error);
+        }
+        if let Some(delay) = Duration::from_millis(50).checked_sub(attempt.elapsed()) {
+            thread::sleep(delay);
+        }
+    }
+    Err(io::ErrorKind::Interrupted.into())
 }
 
 fn word_start(text: &[u16], caret: usize) -> usize {
@@ -2212,7 +2236,7 @@ impl Ui {
             }
             self.add_tray();
         }
-        self.generation.set(self.generation.get() + 1);
+        self.next_generation();
         if self.mode.get() == Mode::Search && !self.field.borrow().text.is_empty() {
             self.changed();
         } else if lang_changed {
@@ -2523,6 +2547,8 @@ impl Ui {
         if self.presence.get() != Presence::Hidden || self.dragging.get() {
             return;
         }
+        self.next_generation();
+        self.finish_search();
         self.file_matches.take();
         {
             let mut found = self.found.borrow_mut();
@@ -2698,14 +2724,19 @@ impl Ui {
         }
     }
 
+    fn next_generation(&self) -> u64 {
+        let generation = self.generation.get().wrapping_add(1);
+        self.generation.set(generation);
+        self.latest_generation.store(generation, Ordering::Relaxed);
+        generation
+    }
+
     fn changed(&self) {
         self.cancel_pending_drag();
         self.file_matches.borrow_mut().clear();
         let start = Instant::now();
         self.sync_field();
-        let generation = self.generation.get().wrapping_add(1);
-        self.generation.set(generation);
-        self.latest_generation.store(generation, Ordering::Relaxed);
+        let generation = self.next_generation();
         let raw_query = self.query();
         let query = raw_query.trim();
         self.dict_loading.set(false);
@@ -6993,9 +7024,69 @@ fn composing(edit: HWND) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        CopyAction, ctrl_c_action, direct_path_candidate, expand_path_variables, file_drop,
-        notice_with_summary, word_start,
+        CopyAction, Work, can_retry_file_query, ctrl_c_action, direct_path_candidate,
+        expand_path_variables, file_drop, notice_with_summary, query_files, word_start,
     };
+    use std::io;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn file_query_survives_six_timeouts_during_first_indexing() {
+        let job = Work {
+            generation: 1,
+            query: "startup.txt".into(),
+            start: Instant::now(),
+            recent: false,
+        };
+        let mut attempts = 0;
+        let result = query_files(
+            &job,
+            &AtomicU64::new(1),
+            |query| {
+                attempts += 1;
+                match attempts {
+                    1 => Err(io::ErrorKind::NotFound.into()),
+                    2..=7 => Err(io::ErrorKind::TimedOut.into()),
+                    _ => Ok(query.to_owned()),
+                }
+            },
+            || Some(true),
+        );
+        assert_eq!(result.unwrap(), job.query);
+        assert_eq!(attempts, 8);
+    }
+
+    #[test]
+    fn file_query_stops_retrying_on_change_expiry_or_service_stop() {
+        let latest = AtomicU64::new(1);
+        let job = Work {
+            generation: 1,
+            query: "startup.txt".into(),
+            start: Instant::now(),
+            recent: false,
+        };
+        let mut attempts = 0;
+        let mut busy = |_: &str| -> io::Result<()> {
+            attempts += 1;
+            Err(io::ErrorKind::TimedOut.into())
+        };
+        assert!(query_files(&job, &latest, &mut busy, || Some(false)).is_err());
+        latest.store(2, Ordering::Relaxed);
+        assert!(query_files(&job, &latest, &mut busy, || Some(true)).is_err());
+        assert_eq!(attempts, 1);
+        let timeout = io::Error::from(io::ErrorKind::TimedOut);
+        assert!(can_retry_file_query(&timeout, Duration::from_secs(27)));
+        assert!(!can_retry_file_query(&timeout, Duration::from_secs(90)));
+        assert!(!can_retry_file_query(
+            &io::ErrorKind::NotFound.into(),
+            Duration::from_secs(2)
+        ));
+        assert!(!can_retry_file_query(
+            &io::ErrorKind::PermissionDenied.into(),
+            Duration::ZERO
+        ));
+    }
 
     #[test]
     fn ctrl_c_copies_selected_item_unless_user_explicitly_selected_text() {
