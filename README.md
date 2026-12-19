@@ -39,11 +39,11 @@ Press `Alt+Space` anywhere in Windows, type a few letters and press `Enter`. Gon
 
 - Fast file search on internal NTFS drives. A small Windows service reads the NTFS Master File Table directly and follows the USN change journal, so new, renamed and deleted files show up within a fraction of a second, with no slow rescans.
 - Search USB drives, memory cards and external disks formatted as NTFS, exFAT, FAT32 or FAT. Gonavo detects mounted drives and builds a separate in-memory index in the background. Internal results can appear while a new drive is being scanned.
-- Quick Switch. Press `Alt+Space` in standard Windows or WacOS Finder Open, Save or Select Folder dialogs to jump to a folder open in File Explorer or WacOS Finder, or search your NTFS index. Save dialogs keep the filename you typed.
+- Quick Switch. Press `Alt+Space` in standard Windows or WacOS Finder Open, Save or Select Folder dialogs to jump to a folder open in File Explorer or WacOS Finder, or search your indexed drives. Save dialogs keep the filename you typed.
 - Forgiving search. Initials and fragments work (`vsc` finds Visual Studio Code, `ae` finds Adobe After Effects), accents are optional (`bao cao` finds "Báo cáo"), a dotted extension filters by file type (`report .pdf`), and Gonavo remembers which result you chose for each search.
 - One box for everyday tasks. Calculate, convert units and number bases, look up and translate words (`dict`, `ev`, `ve`, `tr`, with offline StarDict support), open websites and folders, search YouTube, Google Maps, Wikipedia or GitHub, lock or restart the PC, drag files out, and search inside documents.
 - Works from the terminal. `gonavo q` searches the same live index in about 20 to 35 ms from any terminal, with `--in <dir>` folder scoping, up to 1,000 results per drive, ASCII-safe JSON output and grep-style exit codes for scripts and automation.
-- Respects Windows permissions. The service checks every result against your account's NTFS permissions, so a standard user only sees files that account is allowed to see.
+- Respects Windows permissions. The service checks that your account can access each result before showing it.
 - Native and light. Built with Rust on Win32, Direct2D and Windows.UI.Composition: two executables of 2.9 to 3.5 MiB (3.0 to 3.7 MB, with a 3.7 MiB installer or 1.2 MiB portable zip), no .NET or Visual C++ runtime to install, and a Liquid Glass look that falls back to plain colors and software rendering on machines without blur or a GPU.
 - Speaks your language. English, Tiếng Việt, 简体中文, 日本語, Русский, 한국어, Español, Français and Deutsch, following the Windows display language by default.
 

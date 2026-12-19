@@ -1,9 +1,9 @@
 [package]
 name = "gonavo"
-version = "0.2.55"
+version = "0.2.56"
 edition = "2024"
 authors = ["Hoàng Việt Quang <qivarnq3g@gmail.com>"]
-description = "Fast Windows 10/11 NTFS file indexer and keyboard launcher written in Rust"
+description = "Fast Windows 10/11 file indexer and keyboard launcher written in Rust"
 license = "GPL-3.0-only"
 repository = "https://github.com/qivarnq3g/gonavo"
 readme = "README.md"
