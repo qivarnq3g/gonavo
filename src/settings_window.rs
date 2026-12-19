@@ -2636,6 +2636,7 @@ impl Window {
 
     fn receive_updates(&mut self) {
         let events: Vec<UpdateEvent> = self.update_rx.try_iter().collect();
+        let mut changed_status = false;
         for event in events {
             self.update_state = match (event, &self.update_state) {
                 (UpdateEvent::Drives(drives), _) => {
@@ -2647,6 +2648,7 @@ impl Window {
                         self.drives = drives;
                         self.hovered = None;
                         self.hits.clear();
+                        self.invalidate();
                     }
                     continue;
                 }
@@ -2658,8 +2660,11 @@ impl Window {
                 }
                 (UpdateEvent::Installed(false), state) => state.clone(),
             };
+            changed_status = true;
         }
-        self.sync_update();
+        if changed_status {
+            self.sync_update();
+        }
     }
 
     fn sync_update(&mut self) {
@@ -4375,6 +4380,37 @@ mod tests {
         let label = fonts.layout(note, &fonts.body, 400.0, 40.0).unwrap();
         assert_ne!(first.as_raw(), narrow.as_raw());
         assert_ne!(first.as_raw(), label.as_raw());
+    }
+
+    #[test]
+    fn drive_updates_preserve_search_page_and_exclusions() {
+        let settings = Settings {
+            excluded: "E".to_owned(),
+            ..Settings::default()
+        };
+        let mut window = Window::new(null_mut(), 0, settings).unwrap();
+        window.select_page(1);
+        let fixed = ('C', "Windows".to_owned());
+        let usb = ('E', "USB".to_owned());
+        for drives in [
+            vec![fixed.clone(), usb.clone()],
+            vec![fixed.clone()],
+            vec![fixed, usb],
+        ] {
+            window.listing_drives = true;
+            assert!(
+                window
+                    .update_tx
+                    .send(UpdateEvent::Drives(drives.clone()))
+                    .is_ok()
+            );
+            window.receive_updates();
+            assert_eq!(window.drives, drives);
+            assert!(!window.listing_drives);
+            assert_eq!(window.page, 1);
+            assert!(window.switch_on(Switch::Drive('C')));
+            assert!(!window.switch_on(Switch::Drive('E')));
+        }
     }
 
     #[test]

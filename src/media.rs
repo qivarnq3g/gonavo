@@ -465,6 +465,27 @@ struct Slot {
     revision: Arc<AtomicU64>,
 }
 
+#[derive(Default)]
+struct PendingChanges {
+    first: Option<Duration>,
+    last: Duration,
+}
+
+impl PendingChanges {
+    fn record(&mut self, elapsed: Duration) {
+        self.first.get_or_insert(elapsed);
+        self.last = elapsed;
+    }
+
+    fn ready(&self, elapsed: Duration, scan_time: Duration) -> bool {
+        self.first.is_some_and(|first| {
+            elapsed >= scan_time.min(Duration::from_secs(30))
+                && (elapsed.saturating_sub(self.last) >= Duration::from_millis(650)
+                    || elapsed.saturating_sub(first) >= Duration::from_secs(5))
+        })
+    }
+}
+
 impl Slot {
     fn update(&self, index: Option<Index>) {
         let previous = {
@@ -482,8 +503,12 @@ impl Slot {
         background();
         while !self.stop.load(Ordering::Acquire) {
             let watch = Changes::new(&self.mount);
+            let scanning = Instant::now();
             let Ok(index) = scan(&self.mount, &self.stop) else {
                 if self.stop.load(Ordering::Acquire) {
+                    return;
+                }
+                if Mount::detect(self.mount.letter).as_ref() != Some(&self.mount) {
                     return;
                 }
                 self.update(None);
@@ -494,24 +519,20 @@ impl Slot {
                 return;
             }
             self.update(Some(index));
+            let scan_time = scanning.elapsed();
             let started = Instant::now();
-            let mut changed = None;
+            let mut changes = PendingChanges::default();
             loop {
                 if self.stop.load(Ordering::Acquire) {
                     return;
                 }
                 match watch.as_ref().map(Changes::changed) {
-                    Some(Ok(true)) => {
-                        changed.get_or_insert_with(Instant::now);
-                    }
-                    Some(Err(_)) => {
-                        thread::park_timeout(Duration::from_secs(2));
-                        break;
-                    }
+                    Some(Ok(true)) => changes.record(started.elapsed()),
+                    Some(Err(_)) => return,
                     None if started.elapsed() >= Duration::from_secs(60) => break,
                     _ => {}
                 }
-                if changed.is_some_and(|at| at.elapsed() >= Duration::from_millis(650)) {
+                if changes.ready(started.elapsed(), scan_time) {
                     break;
                 }
                 thread::park_timeout(Duration::from_millis(300));
@@ -532,7 +553,9 @@ impl Drop for Worker {
         unsafe {
             CancelSynchronousIo(self.thread.as_raw_handle());
         }
+        let previous = self.slot.data.lock().unwrap().take();
         self.slot.revision.fetch_add(1, Ordering::Release);
+        drop(previous);
     }
 }
 
@@ -569,7 +592,8 @@ impl Media {
                                 && !w.thread.is_finished()
                                 && volume_key(m.letter).as_ref() == Some(&m.key)
                         });
-                        let mut changed = before != workers.len();
+                        let mut changed =
+                            before != workers.len() || shared.revision.load(Ordering::Acquire) == 0;
                         for i in 0..26 {
                             let letter = b'A' + i;
                             if mask & (1 << i) == 0
@@ -609,10 +633,12 @@ impl Media {
     }
 
     pub(crate) fn revision(&self) -> u64 {
-        if self.state.slots.lock().unwrap().is_empty() {
+        let slots = self.state.slots.lock().unwrap();
+        let revision = self.state.revision.load(Ordering::Acquire);
+        if slots.is_empty() && revision != 0 {
             0
         } else {
-            self.state.revision.load(Ordering::Acquire) + 1
+            revision + 1
         }
     }
 
@@ -640,6 +666,65 @@ mod tests {
     use super::*;
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+
+    #[test]
+    fn batches_writes_and_limits_repeated_full_walks() {
+        let ms = Duration::from_millis;
+        let mut changes = PendingChanges::default();
+        assert!(!changes.ready(ms(10000), ms(0)));
+        changes.record(ms(0));
+        changes.record(ms(500));
+        assert!(!changes.ready(ms(700), ms(20)));
+        assert!(changes.ready(ms(1150), ms(20)));
+        changes.record(ms(4900));
+        assert!(changes.ready(ms(5000), ms(20)));
+        assert!(!changes.ready(ms(5000), ms(10000)));
+        assert!(changes.ready(ms(10000), ms(10000)));
+        assert!(changes.ready(ms(30000), ms(60000)));
+    }
+
+    #[test]
+    fn unplug_cancels_worker_and_releases_index_even_with_a_live_slot() {
+        let slot = Arc::new(Slot {
+            mount: Mount {
+                letter: b'X',
+                key: String::new(),
+                serial: 1,
+                ntfs: false,
+                label: String::new(),
+            },
+            stop: AtomicBool::new(false),
+            data: Mutex::default(),
+            revision: Arc::default(),
+        });
+        let publish = || {
+            let mut catalog = Catalog::new(0, 0);
+            let index = catalog.search_index();
+            slot.update(Some(Index {
+                mount: slot.mount.clone(),
+                ids: FileIds::Fat,
+                data: (catalog, index),
+            }));
+        };
+        publish();
+        let weak = Arc::downgrade(slot.data.lock().unwrap().as_ref().unwrap());
+        let waiting = slot.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = Worker {
+            slot: slot.clone(),
+            thread: thread::spawn(move || {
+                while !waiting.stop.load(Ordering::Acquire) {
+                    thread::park();
+                }
+                tx.send(()).unwrap();
+            }),
+        };
+        drop(worker);
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(weak.upgrade().is_none());
+        publish();
+        assert!(slot.data.lock().unwrap().is_none());
+    }
 
     #[test]
     fn supports_ntfs_fat_and_exfat_but_not_network_filesystems() {

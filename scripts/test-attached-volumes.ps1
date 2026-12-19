@@ -70,6 +70,14 @@ function Invoke-VolumeTest([string]$Format, [string]$Letter) {
         Measure-InternalLookup
         $found = & $Exe q ([IO.Path]::GetFileName($Internal)) --files --exact
         if ($LASTEXITCODE -ne 0 -or $found -ne $Internal) { throw 'Không tìm thấy tệp nội bộ khi ổ ngoài bận.' }
+        $volume = mountvol.exe $root /L
+        if ($volume -notmatch '\{([0-9a-f-]{36})\}') { throw 'Không xác định được mã ổ thử.' }
+        $cache = Join-Path ([Environment]::SystemDirectory) 'config\systemprofile\AppData\Local\GonavoService'
+        $snapshot = Join-Path $cache "$($Matches[1]).bin"
+        Restart-Service -Name Gonavo
+        Wait-VolumeResult $last (Join-Path $folder.FullName $last) $root
+        if (Test-Path -LiteralPath $snapshot) { throw 'Dịch vụ đã lưu chỉ mục của ổ ngoài xuống đĩa.' }
+        Write-Host "Đã nhận lại ổ $Format sau khi khởi động dịch vụ và không ghi bản lưu."
     } finally {
         if (Test-Path -LiteralPath $image) {
             if ((Get-DiskImage -ImagePath $image).Attached) { Dismount-DiskImage -ImagePath $image | Out-Null }

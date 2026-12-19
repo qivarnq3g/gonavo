@@ -353,6 +353,12 @@ struct Work {
     recent: bool,
 }
 
+struct MediaWork {
+    generation: u64,
+    query: String,
+    learned: Vec<String>,
+}
+
 enum WebJob {
     Suggest(u64, String, Language),
     Dict(u64, String, dict::DictQuery, Language, bool),
@@ -621,7 +627,7 @@ struct Ui {
     icons: RefCell<HashMap<String, Icon>>,
     icon_channel: RefCell<Option<(Sender<Request>, Receiver<Image>)>>,
     outgoing: Sender<Work>,
-    media_outgoing: Sender<(u64, String)>,
+    media_outgoing: Sender<MediaWork>,
     incoming: Receiver<Update>,
     updates: Sender<Update>,
     web_outgoing: Sender<WebJob>,
@@ -1059,7 +1065,7 @@ fn run_window(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
 }
 
 fn media_worker(
-    work: Receiver<(u64, String)>,
+    work: Receiver<MediaWork>,
     updates: Sender<Update>,
     latest: Arc<AtomicU64>,
     hwnd: usize,
@@ -1067,10 +1073,17 @@ fn media_worker(
     crate::pool::isolate_worker();
     let mut local = None;
     let mut pending = None;
+    let mut displayed = None;
     while let Some(job) = pending.take().or_else(|| work.recv().ok()) {
-        let (generation, query) = work.try_iter().last().unwrap_or(job);
+        let MediaWork {
+            generation,
+            query,
+            learned,
+        } = work.try_iter().last().unwrap_or(job);
         let mut previous = None;
+        let started = Instant::now();
         while latest.load(Ordering::Relaxed) == generation {
+            let mut retry = false;
             let revision = match broker::media_revision() {
                 Ok(value) => {
                     local = None;
@@ -1088,7 +1101,15 @@ fn media_worker(
                     };
                     registry.revision()
                 }
-                Err(_) => break,
+                Err(error) => {
+                    retry = started.elapsed() < Duration::from_secs(90)
+                        && matches!(
+                            error.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::TimedOut
+                        )
+                        && crate::service::running() == Some(true);
+                    0
+                }
             };
             if previous != Some(revision) {
                 let paths = if revision == 0 {
@@ -1100,18 +1121,34 @@ fn media_worker(
                     if latest.load(Ordering::Relaxed) != generation {
                         break;
                     }
-                    let files = paths
+                    let mut files: Vec<_> = paths
                         .into_iter()
                         .filter_map(|(path, folder)| launcher::from_path_kind(path, folder))
                         .collect();
-                    if updates.send(Update::Media(generation, files)).is_err() {
-                        return;
+                    for target in &learned {
+                        if latest.load(Ordering::Relaxed) != generation {
+                            break;
+                        }
+                        let path = Path::new(target);
+                        if !files.iter().any(|file| file.target == target.as_str())
+                            && let Ok(meta) = std::fs::metadata(path)
+                            && let Some(item) =
+                                launcher::from_path_kind(path.to_owned(), meta.is_dir())
+                        {
+                            files.push(item);
+                        }
                     }
-                    unsafe { PostMessageW(hwnd as HWND, WORK_DONE, 0, 0) };
+                    if !files.is_empty() || displayed == Some(generation) {
+                        displayed = (!files.is_empty()).then_some(generation);
+                        if updates.send(Update::Media(generation, files)).is_err() {
+                            return;
+                        }
+                        unsafe { PostMessageW(hwnd as HWND, WORK_DONE, 0, 0) };
+                    }
                     previous = Some(revision);
                 }
             }
-            if revision == 0 && local.is_none() {
+            if revision == 0 && !retry {
                 break;
             }
             match work.recv_timeout(Duration::from_millis(900)) {
@@ -2534,6 +2571,9 @@ impl Ui {
             self.enter(Mode::Files);
         } else if self.mode.get() != Mode::Search || self.slots.borrow().is_empty() {
             self.enter(Mode::Search);
+        } else if was_hidden {
+            self.refresh_local_results();
+            self.search_media(self.generation.get(), self.query().trim());
         }
         self.auto_selected
             .set(!in_dialog && select && self.field_has_selection());
@@ -2928,7 +2968,17 @@ impl Ui {
             && !content::is_content_query(query)
             && !dict::is_dict_query(query)
         {
-            let _ = self.media_outgoing.send((generation, query.to_owned()));
+            let mut learned = self.learned.borrow().targets_for(query);
+            let settings = self.settings.borrow();
+            learned.retain(|target| {
+                let path = Path::new(target);
+                path.is_absolute() && settings.searches(path)
+            });
+            let _ = self.media_outgoing.send(MediaWork {
+                generation,
+                query: query.to_owned(),
+                learned,
+            });
         }
     }
 
@@ -3126,23 +3176,10 @@ impl Ui {
                         .into_iter()
                         .filter(|file| settings.searches(Path::new(&file.target)))
                         .collect();
+                    drop(settings);
                     let found = if content::is_content_query(&job.query) {
-                        drop(settings);
                         files
                     } else {
-                        let learned = self.learned.borrow();
-                        for saved in learned.targets_for(&job.query) {
-                            let path = Path::new(&saved);
-                            if path.is_absolute()
-                                && settings.searches(path)
-                                && !files.iter().any(|file| file.target == saved.as_str())
-                                && std::fs::symlink_metadata(path).is_ok()
-                                && let Some(candidate) = launcher::from_path(path.to_path_buf())
-                            {
-                                files.push(candidate);
-                            }
-                        }
-                        drop(settings);
                         if self.mode.get() == Mode::Files {
                             if self.active_dialog.borrow().is_some() {
                                 for folder in self.explorer_folders.borrow().iter() {
