@@ -107,6 +107,7 @@ const WEB_DEBOUNCE_TIMER: usize = 6;
 const IDLE_TRIM_TIMER: usize = 7;
 const LIVE_RETRY_TIMER: usize = 8;
 const SCENE_RETRY_TIMER: usize = 9;
+const MEDIA_TIMER: usize = 10;
 const LIVE_INTERVAL: Duration = Duration::from_micros(16_667);
 const LIVE_MIN_INTERVAL: Duration = Duration::from_micros(14_500);
 const LIVE_RETRIES: u32 = 5;
@@ -362,6 +363,7 @@ enum Update {
     Bookmarks(Vec<Candidate>),
     Recent(Vec<Candidate>),
     Results(Work, Duration, io::Result<Vec<Candidate>>),
+    Media(u64, Vec<Candidate>),
     Web(u64, String, Vec<String>),
     Dict(u64, String, Vec<Candidate>),
     ReleaseStatus,
@@ -601,6 +603,7 @@ struct Ui {
     actions: RefCell<Vec<Candidate>>,
     found: RefCell<Vec<Candidate>>,
     file_matches: RefCell<Vec<Candidate>>,
+    attached_matches: RefCell<Vec<Candidate>>,
     items: RefCell<Vec<Candidate>>,
     items_query: RefCell<String>,
     row_cache: RefCell<HashMap<(usize, i32), RowLayouts>>,
@@ -618,6 +621,7 @@ struct Ui {
     icons: RefCell<HashMap<String, Icon>>,
     icon_channel: RefCell<Option<(Sender<Request>, Receiver<Image>)>>,
     outgoing: Sender<Work>,
+    media_outgoing: Sender<(u64, String)>,
     incoming: Receiver<Update>,
     updates: Sender<Update>,
     web_outgoing: Sender<WebJob>,
@@ -713,6 +717,7 @@ fn run_window(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
         .or_else(|| Hotkey::parse(crate::settings::DEFAULT_HOTKEY))
         .ok_or_else(|| io::Error::other("Invalid default hotkey"))?;
     let (outgoing, work) = mpsc::channel();
+    let (media_outgoing, media_work) = mpsc::channel();
     let (updates, incoming) = mpsc::channel();
     let (web_outgoing, web_work) = mpsc::channel::<WebJob>();
     let (live_wake, live_woken) = mpsc::channel::<()>();
@@ -799,6 +804,7 @@ fn run_window(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
         actions: RefCell::new(crate::actions::candidates(lang)),
         found: RefCell::new(Vec::new()),
         file_matches: RefCell::new(Vec::new()),
+        attached_matches: RefCell::new(Vec::new()),
         items: RefCell::new(Vec::new()),
         items_query: RefCell::new(String::new()),
         row_cache: RefCell::new(HashMap::new()),
@@ -816,6 +822,7 @@ fn run_window(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
         icons: RefCell::new(HashMap::new()),
         icon_channel: RefCell::new(None),
         outgoing,
+        media_outgoing,
         incoming,
         updates: updates.clone(),
         web_outgoing,
@@ -903,6 +910,9 @@ fn run_window(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
             }
         }
     });
+    let media_updates = updates.clone();
+    let media_generation = worker_generation.clone();
+    thread::spawn(move || media_worker(media_work, media_updates, media_generation, handle));
     let web_updates = updates.clone();
     thread::spawn(move || {
         while let Ok(job) = web_work.recv() {
@@ -1044,6 +1054,74 @@ fn run_window(hotkey: Option<Hotkey>, visible: bool) -> io::Result<()> {
         }
         if message.hwnd == ui.edit.get() {
             ui.sync_field();
+        }
+    }
+}
+
+fn media_worker(
+    work: Receiver<(u64, String)>,
+    updates: Sender<Update>,
+    latest: Arc<AtomicU64>,
+    hwnd: usize,
+) {
+    crate::pool::isolate_worker();
+    let mut local = None;
+    let mut pending = None;
+    while let Some(job) = pending.take().or_else(|| work.recv().ok()) {
+        let (generation, query) = work.try_iter().last().unwrap_or(job);
+        let mut previous = None;
+        while latest.load(Ordering::Relaxed) == generation {
+            let revision = match broker::media_revision() {
+                Ok(value) => {
+                    local = None;
+                    value
+                }
+                Err(_)
+                    if crate::pipe::process_elevated().unwrap_or(false)
+                        && crate::service::running() != Some(true) =>
+                {
+                    if local.is_none() {
+                        local = crate::media::Media::start(crate::media::internal_mask()).ok();
+                    }
+                    let Some(registry) = &local else {
+                        break;
+                    };
+                    registry.revision()
+                }
+                Err(_) => break,
+            };
+            if previous != Some(revision) {
+                let paths = if revision == 0 {
+                    Ok(Vec::new())
+                } else {
+                    broker::attached_files(&query, local.as_ref())
+                };
+                if let Ok(paths) = paths {
+                    if latest.load(Ordering::Relaxed) != generation {
+                        break;
+                    }
+                    let files = paths
+                        .into_iter()
+                        .filter_map(|(path, folder)| launcher::from_path_kind(path, folder))
+                        .collect();
+                    if updates.send(Update::Media(generation, files)).is_err() {
+                        return;
+                    }
+                    unsafe { PostMessageW(hwnd as HWND, WORK_DONE, 0, 0) };
+                    previous = Some(revision);
+                }
+            }
+            if revision == 0 && local.is_none() {
+                break;
+            }
+            match work.recv_timeout(Duration::from_millis(900)) {
+                Ok(next) => {
+                    pending = Some(next);
+                    break;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(_) => return,
+            }
         }
     }
 }
@@ -1255,7 +1333,16 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
             _ => {}
         },
         _ if message == ui.taskbar_created && message != 0 => ui.add_tray(),
+        WM_DEVICECHANGE => {
+            unsafe { SetTimer(hwnd, MEDIA_TIMER, 1100, None) };
+        }
         WM_TIMER => match w {
+            MEDIA_TIMER => {
+                unsafe { KillTimer(hwnd, MEDIA_TIMER) };
+                if !matches!(ui.presence.get(), Presence::Hidden | Presence::Closing(_)) {
+                    ui.search_media(ui.generation.get(), ui.query().trim());
+                }
+            }
             SEARCH_STATUS_TIMER => {
                 unsafe { KillTimer(hwnd, SEARCH_STATUS_TIMER) };
                 if ui.searching.get() && !ui.refresh_local_results() && !ui.panel_visible() {
@@ -2550,6 +2637,7 @@ impl Ui {
         self.next_generation();
         self.finish_search();
         self.file_matches.take();
+        self.attached_matches.take();
         {
             let mut found = self.found.borrow_mut();
             found.clear();
@@ -2734,6 +2822,7 @@ impl Ui {
     fn changed(&self) {
         self.cancel_pending_drag();
         self.file_matches.borrow_mut().clear();
+        self.attached_matches.borrow_mut().clear();
         let start = Instant::now();
         self.sync_field();
         let generation = self.next_generation();
@@ -2821,6 +2910,7 @@ impl Ui {
             self.arrange(false);
         } else {
             self.schedule_web(generation, query);
+            self.search_media(generation, query);
             self.searching.set(true);
             unsafe { SetTimer(self.hwnd.get(), SEARCH_STATUS_TIMER, 50, None) };
             let _ = self.outgoing.send(Work {
@@ -2829,6 +2919,16 @@ impl Ui {
                 start,
                 recent: false,
             });
+        }
+    }
+
+    fn search_media(&self, generation: u64, query: &str) {
+        if matches!(self.mode.get(), Mode::Files | Mode::Search)
+            && !query.is_empty()
+            && !content::is_content_query(query)
+            && !dict::is_dict_query(query)
+        {
+            let _ = self.media_outgoing.send((generation, query.to_owned()));
         }
     }
 
@@ -2924,7 +3024,20 @@ impl Ui {
                 .iter()
                 .chain(self.actions.borrow().iter())
                 .chain(self.bookmarks.borrow().iter())
-                .chain(self.file_matches.borrow().iter()),
+                .chain(self.file_matches.borrow().iter())
+                .chain(self.attached_matches.borrow().iter()),
+            &self.learned.borrow(),
+            &self.usage.borrow(),
+        )
+    }
+
+    fn ranked_files(&self, query: &str) -> Vec<Candidate> {
+        launcher::ranked_with(
+            query,
+            self.file_matches
+                .borrow()
+                .iter()
+                .chain(self.attached_matches.borrow().iter()),
             &self.learned.borrow(),
             &self.usage.borrow(),
         )
@@ -2986,6 +3099,22 @@ impl Ui {
                         self.arrange(false);
                     }
                 }
+                Update::Media(generation, mut files) if generation == self.generation.get() => {
+                    files.retain(|file| self.settings.borrow().searches(Path::new(&file.target)));
+                    if *self.attached_matches.borrow() == files {
+                        continue;
+                    }
+                    self.attached_matches.replace(files);
+                    if self.mode.get() == Mode::Files {
+                        let raw = self.query();
+                        let query = raw.trim();
+                        self.found.replace(self.ranked_files(query));
+                        self.items_query.replace(query.to_owned());
+                        self.arrange(false);
+                    } else {
+                        self.refresh_local_results();
+                    }
+                }
                 Update::Results(job, worker, result) if job.generation == self.generation.get() => {
                     let paint_start = Instant::now();
                     let (files, unavailable) = match result {
@@ -3026,12 +3155,8 @@ impl Ui {
                                     }
                                 }
                             }
-                            launcher::ranked_with(
-                                &job.query,
-                                files.iter(),
-                                &learned,
-                                &self.usage.borrow(),
-                            )
+                            self.file_matches.replace(files);
+                            self.ranked_files(&job.query)
                         } else {
                             self.file_matches.replace(files);
                             self.combined_matches(&job.query)

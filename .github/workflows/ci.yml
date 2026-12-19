@@ -30,9 +30,11 @@ jobs:
       - name: Build release
         run: cargo build --release --locked
 
-      - name: Verify index reuse across a service restart
+      - name: Verify service restart and attached volumes
         if: github.event_name == 'push' && runner.environment == 'github-hosted'
-        timeout-minutes: 4
+        timeout-minutes: 8
+        env:
+          GONAVO_TEST_RUNNER: ${{ runner.environment }}
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -74,6 +76,7 @@ jobs:
               if ((Get-Item -LiteralPath $snapshot).LastWriteTimeUtc -ne $saved.LastWriteTimeUtc) {
                   throw 'Dịch vụ đã ghi lại chỉ mục sau một lần đổi tên.'
               }
+              & .\scripts\test-attached-volumes.ps1 -Exe $exe -Internal $after
           } finally {
               foreach ($file in $before, $after) {
                   if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file }

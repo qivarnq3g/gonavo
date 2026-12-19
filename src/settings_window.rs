@@ -1,4 +1,3 @@
-use crate::broker::fixed_drives;
 use crate::i18n::{
     ALL_SETTINGS, CheckedDay, Language, format_drive, format_update_available, format_update_done,
     format_update_last_checked, format_whats_new, strings,
@@ -49,7 +48,6 @@ use windows_sys::Win32::Graphics::Gdi::{
     COLOR_WINDOWTEXT, ClientToScreen, EndPaint, GetSysColor, InvalidateRect, PAINTSTRUCT,
     SYS_COLOR_INDEX, ValidateRect,
 };
-use windows_sys::Win32::Storage::FileSystem::GetVolumeInformationW;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
@@ -71,6 +69,7 @@ const CLASS: &str = "GonavoSettingsWindow";
 const STYLE: u32 = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
 const FRAME_TICK: u32 = WM_APP + 12;
 const COPY_TIMER: usize = 2;
+const DRIVE_TIMER: usize = 3;
 const COPY_MS: u32 = 1800;
 const WHEEL_STEP: f32 = 48.0;
 const PAGE_UPDATES: usize = 2;
@@ -170,6 +169,7 @@ impl UpdateState {
 }
 
 enum UpdateEvent {
+    Drives(Vec<(char, String)>),
     Checked(bool),
     Installed(bool),
 }
@@ -341,6 +341,8 @@ struct Window {
     settings: Settings,
     startup: bool,
     drives: Vec<(char, String)>,
+    listing_drives: bool,
+    drives_pending: bool,
     service: Option<bool>,
     hits: Vec<(Hit, D2D_RECT_F)>,
     hovered: Option<Hit>,
@@ -615,31 +617,6 @@ fn system_dark() -> bool {
     status == 0 && value == 0
 }
 
-fn drive_volume_name(letter: char) -> String {
-    let root = wide(&format!("{letter}:\\"));
-    let mut name = [0u16; 128];
-    let ok = unsafe {
-        GetVolumeInformationW(
-            root.as_ptr(),
-            name.as_mut_ptr(),
-            name.len() as u32,
-            null_mut(),
-            null_mut(),
-            null_mut(),
-            null_mut(),
-            0,
-        )
-    };
-    if ok == 0 {
-        return String::new();
-    }
-    let end = name
-        .iter()
-        .position(|&unit| unit == 0)
-        .unwrap_or(name.len());
-    String::from_utf16_lossy(&name[..end])
-}
-
 fn pick(collection: &IDWriteFontCollection, names: &[&str]) -> String {
     names
         .iter()
@@ -776,14 +753,6 @@ impl Window {
         let factory: ID2D1Factory =
             unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) }?;
         let lang = settings.resolved_language();
-        let mask = fixed_drives();
-        let drives = (0..26u8)
-            .filter(|index| mask & (1 << index) != 0)
-            .map(|index| {
-                let letter = (b'A' + index) as char;
-                (letter, drive_volume_name(letter))
-            })
-            .collect();
         let (update_tx, update_rx) = mpsc::channel();
         let status = update::status();
         let still = reduced_motion();
@@ -810,7 +779,9 @@ impl Window {
             page,
             settings,
             startup: settings::startup_enabled(),
-            drives,
+            drives: Vec::new(),
+            listing_drives: false,
+            drives_pending: false,
             service: crate::service::running(),
             hits: Vec::new(),
             hovered: None,
@@ -865,6 +836,28 @@ impl Window {
             SetWindowPos(hwnd, null_mut(), x, y, width, height, SWP_NOZORDER);
         }
         self.frame();
+        self.refresh_drives();
+    }
+
+    fn refresh_drives(&mut self) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        if self.listing_drives {
+            self.drives_pending = true;
+            return;
+        }
+        self.listing_drives = true;
+        let sender = self.update_tx.clone();
+        let hwnd = self.hwnd as usize;
+        thread::spawn(move || {
+            if sender
+                .send(UpdateEvent::Drives(crate::media::list()))
+                .is_ok()
+            {
+                unsafe { PostMessageW(hwnd as HWND, UPDATE_DONE, 0, 0) };
+            }
+        });
     }
 
     fn frame(&self) {
@@ -2329,6 +2322,7 @@ impl Window {
         self.set_page(page);
         if page == 1 {
             self.service = crate::service::running();
+            self.refresh_drives();
             self.search_scroll.set(0.0);
             self.search_drawn.set(Spring::at(0.0));
         }
@@ -2644,6 +2638,18 @@ impl Window {
         let events: Vec<UpdateEvent> = self.update_rx.try_iter().collect();
         for event in events {
             self.update_state = match (event, &self.update_state) {
+                (UpdateEvent::Drives(drives), _) => {
+                    self.listing_drives = false;
+                    if std::mem::take(&mut self.drives_pending) {
+                        self.refresh_drives();
+                    }
+                    if self.drives != drives {
+                        self.drives = drives;
+                        self.hovered = None;
+                        self.hits.clear();
+                    }
+                    continue;
+                }
                 (UpdateEvent::Checked(true), _) => UpdateState::settled(&update::status()),
                 (UpdateEvent::Checked(false), _) => UpdateState::CheckFailed,
                 (UpdateEvent::Installed(true), _) => UpdateState::Launched,
@@ -3628,6 +3634,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, w: WPARAM, l: LP
         WM_ERASEBKGND => 1,
         FRAME_TICK => {
             with(|window| window.tick());
+            0
+        }
+        WM_DEVICECHANGE => {
+            unsafe { SetTimer(hwnd, DRIVE_TIMER, 450, None) };
+            1
+        }
+        WM_TIMER if w == DRIVE_TIMER => {
+            unsafe { KillTimer(hwnd, DRIVE_TIMER) };
+            with(|window| window.refresh_drives());
             0
         }
         WM_TIMER if w == COPY_TIMER => {

@@ -930,7 +930,7 @@ fn used_size(record: &[u8]) -> usize {
     (u32_at(record, 24) as usize).min(record.len())
 }
 
-fn filetime_to_unix_secs(filetime: u64) -> u32 {
+pub(crate) fn filetime_to_unix_secs(filetime: u64) -> u32 {
     let secs = filetime / 10_000_000;
     if secs <= WINDOWS_EPOCH_DIFF_SECS {
         return 0;
